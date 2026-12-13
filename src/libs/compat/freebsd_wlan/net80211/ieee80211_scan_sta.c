@@ -491,13 +491,11 @@ add_channels(struct ieee80211vap *vap,
 			break;
 
 		c = ieee80211_find_channel(ic, freq[i], modeflags);
+		if (c == NULL && mode == IEEE80211_MODE_AUTO)
+			c = ieee80211_find_channel(ic, freq[i], IEEE80211_CHAN_G);
 		if (c == NULL || isexcluded(vap, c))
 			continue;
-		if (mode == IEEE80211_MODE_AUTO) {
-			KASSERT(IEEE80211_IS_CHAN_B(c),
-			    ("%s: wrong channel for 'auto' mode %u / %u\n",
-			    __func__, c->ic_freq, c->ic_flags));
-
+		if (mode == IEEE80211_MODE_AUTO && IEEE80211_IS_CHAN_B(c)) {
 			/*
 			 * XXX special-case 11b/g channels so we select
 			 *     the g channel if both are present.
@@ -841,6 +839,11 @@ maxrate(const struct ieee80211_scan_entry *se)
 			else
 				rmax = ieee80211_htrates[i].ht20_rate_800ns;
 		}
+	}
+	if (se->se_ies.vhtcap_ie != NULL && IEEE80211_IS_CHAN_5GHZ(se->se_chan)) {
+		/* Prefer 802.11ac VHT APs over 802.11n HT APs when RSSI is comparable */
+		if (rmax < 1000)
+			rmax = 1000;
 	}
 	for (i = 0; i < se->se_rates[1]; i++) {
 		r = se->se_rates[2+i] & IEEE80211_RATE_VAL;

@@ -144,9 +144,20 @@ amrr_node_init_vht(struct ieee80211_node *ni)
 {
 	struct ieee80211_amrr_node *amn = ni->ni_rctls;
 
-	/* Default to VHT NSS 1 MCS 2; should be reliable! */
-	amn->amn_vht_mcs = 2;
-	amn->amn_vht_nss = 1;
+	/*
+	 * Start at 2SS MCS 3 (16-QAM, reliable) when 2+ streams are negotiated,
+	 * otherwise 1SS MCS 4, to avoid a multi-second ramp from low 1SS rates.
+	 */
+	if (ieee80211_vht_node_check_tx_valid_mcs(ni, ni->ni_chw, 2, 3)) {
+		amn->amn_vht_nss = 2;
+		amn->amn_vht_mcs = 3;
+	} else if (ieee80211_vht_node_check_tx_valid_mcs(ni, ni->ni_chw, 1, 4)) {
+		amn->amn_vht_nss = 1;
+		amn->amn_vht_mcs = 4;
+	} else {
+		amn->amn_vht_mcs = 2;
+		amn->amn_vht_nss = 1;
+	}
 	ieee80211_node_set_txrate_vht_rate(ni, amn->amn_vht_nss,
 	    amn->amn_vht_mcs);
 
@@ -288,9 +299,13 @@ amrr_update_vht_inc(struct ieee80211_node *ni)
 	mcs = amn->amn_vht_mcs;
 
 	while (nss <= 8 && mcs <= 9) {
-		/* Increment MCS 0..9, NSS 1..8 */
+		/*
+		 * Increment MCS 0..9; when stepping up to a higher spatial
+		 * stream count, start at MCS 5 (avoids a throughput cliff from
+		 * 1SS MCS 9 down to 2SS MCS 0).
+		 */
 		if (mcs == 9) {
-			mcs = 0;
+			mcs = 5;
 			nss++;
 		} else
 			mcs++;
@@ -322,9 +337,12 @@ amrr_update_vht_dec(struct ieee80211_node *ni)
 	nss = amn->amn_vht_nss;
 	mcs = amn->amn_vht_mcs;
 
-	while (nss >= 1 && mcs >= 0) {
-
-		if (mcs == 0) {
+	while (nss >= 1) {
+		if (nss > 1 && mcs <= 4) {
+			/* Step down to previous stream count at strictly lower rate */
+			mcs = 5;
+			nss--;
+		} else if (mcs == 0) {
 			mcs = 9;
 			nss--;
 		} else
@@ -555,8 +573,10 @@ amrr_rate_vht(struct ieee80211_node *ni)
 	struct ieee80211_amrr *amrr = ni->ni_vap->iv_rs;
 	struct ieee80211_amrr_node *amn = ni->ni_rctls;
 
-	if (is_enough(amn) && (ticks - amn->amn_ticks) > amrr->amrr_interval)
+	if (is_enough(amn) && (ticks - amn->amn_ticks) > amrr->amrr_interval) {
 		amrr_update_vht(ni);
+		amn->amn_ticks = ticks;
+	}
 
 	ieee80211_node_set_txrate_vht_rate(ni, amn->amn_vht_nss,
 	    amn->amn_vht_mcs);

@@ -323,6 +323,7 @@ SYSTEM_ADD_ONS_DRIVERS_NET += [ FFilterByBuildFeatures
 	x86,x86_64,riscv64,arm64 @{
 		aironetwifi
 		atheroswifi
+		b43ac
 		broadcom43xx
 		broadcom43xxn
 		iaxwifi200
