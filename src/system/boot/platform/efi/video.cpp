@@ -19,6 +19,7 @@
 #include <util/list.h>
 
 #include "efi_platform.h"
+#include "../../loader/load_driver_settings.h"
 #ifdef __aarch64__
 #	include "arch/arm64/pinephone_display.h"
 #endif
@@ -297,18 +298,14 @@ platform_init_video(void)
 uint64_t gFrameBufferAliasOffset = 0;
 
 
-extern "C" void
-platform_switch_to_logo(void)
+/*!	Switches to the chosen graphics mode, describes it in the kernel args and
+	clears it. Returns false if there is no usable graphics output.
+*/
+static bool
+set_kernel_graphics_mode()
 {
-#ifdef __aarch64__
-	if (pinephone_display_active()) {
-		video_display_splash(gKernelArgs.frame_buffer.physical_buffer.start);
-		pinephone_display_flush();
-		return;
-	}
-#endif
 	if (sGraphicsOutput == NULL || !gKernelArgs.frame_buffer.enabled)
-		return;
+		return false;
 
 	efi_guid consoleControlGuid = EFI_CONSOLE_CONTROL_PROTOCOL_GUID;
 	efi_console_control_protocol* consoleControl = NULL;
@@ -343,7 +340,42 @@ platform_switch_to_logo(void)
 	sGraphicsOutput->Blt(sGraphicsOutput, &black, EfiBltVideoFill, 0, 0, 0, 0,
 		gKernelArgs.frame_buffer.width, gKernelArgs.frame_buffer.height, 0);
 
+	// Some firmware (Apple's) ignores the fill; clear the memory as well.
+	memset((void*)(addr_t)gKernelArgs.frame_buffer.physical_buffer.start, 0,
+		(size_t)gKernelArgs.frame_buffer.bytes_per_row
+			* gKernelArgs.frame_buffer.height);
+
+	return true;
+}
+
+
+extern "C" void
+platform_switch_to_logo(void)
+{
+#ifdef __aarch64__
+	if (pinephone_display_active()) {
+		video_display_splash(gKernelArgs.frame_buffer.physical_buffer.start);
+		pinephone_display_flush();
+		return;
+	}
+#endif
+	if (!set_kernel_graphics_mode())
+		return;
+
 	video_display_splash(gKernelArgs.frame_buffer.physical_buffer.start);
+}
+
+
+void
+video_switch_to_debug_screen()
+{
+	// The kernel only prints on a frame buffer it was told about, and only
+	// does so instead of the splash when asked to.
+	if (!set_kernel_graphics_mode())
+		return;
+
+	add_safe_mode_settings("debug_screen true\n"
+		"disable_onscreen_paging true\n");
 }
 
 
