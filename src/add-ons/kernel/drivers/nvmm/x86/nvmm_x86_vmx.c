@@ -28,6 +28,7 @@
 
 #include "../nvmm.h"
 #include "../nvmm_internal.h"
+#include "../nvmm_irqchip.h"
 #include "nvmm_x86_internal.h"
 
 int vmx_vmlaunch(uint64_t *gprs);
@@ -1267,7 +1268,7 @@ error:
 }
 
 #define VMX_CPUID_MAX_BASIC		0x16
-#define VMX_CPUID_MAX_HYPERVISOR	0x40000000
+#define VMX_CPUID_MAX_HYPERVISOR	0x40000001
 #define VMX_CPUID_MAX_EXTENDED		0x80000008
 static uint32_t vmx_cpuid_max_basic __read_mostly;
 static uint32_t vmx_cpuid_max_extended __read_mostly;
@@ -1491,12 +1492,16 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	case 0x40000000: /* Hypervisor Information */
 		cpudata->gprs[NVMM_X64_GPR_RAX] = VMX_CPUID_MAX_HYPERVISOR;
+		cpudata->gprs[NVMM_X64_GPR_RBX] = KVM_SIGNATURE_EBX;
+		cpudata->gprs[NVMM_X64_GPR_RCX] = KVM_SIGNATURE_ECX;
+		cpudata->gprs[NVMM_X64_GPR_RDX] = KVM_SIGNATURE_EDX;
+		break;
+
+	case 0x40000001: /* KVM Features */
+		cpudata->gprs[NVMM_X64_GPR_RAX] = 0x1 | (1 << 3);
 		cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RBX], "___ ", 4);
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RCX], "NVMM", 4);
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RDX], " ___", 4);
 		break;
 
 	case 0x80000000:
@@ -1596,7 +1601,7 @@ vmx_exit_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	vmx_inkernel_exec_cpuid(cpudata, eax, ecx);
 	vmx_inkernel_handle_cpuid(mach, vcpu, eax, ecx);
 
-	if (__predict_false(cpuid != NULL)) {
+	if (__predict_false(cpuid != NULL) && !(eax == 0x0D && ecx != 0)) {
 		/* del */
 		cpudata->gprs[NVMM_X64_GPR_RAX] &= ~cpuid->u.mask.del.eax;
 		cpudata->gprs[NVMM_X64_GPR_RBX] &= ~cpuid->u.mask.del.ebx;
@@ -1856,6 +1861,36 @@ vmx_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	exit->u.io.in = (qual & VMX_QUAL_IO_IN) != 0;
 	exit->u.io.port = __SHIFTOUT(qual, VMX_QUAL_IO_PORT);
+
+	if (!(qual & (VMX_QUAL_IO_STR | VMX_QUAL_IO_REP))) {
+		struct vmx_cpudata *cpudata = vcpu->cpudata;
+		uint8_t val;
+		int handled = 0;
+		uint64_t rax = cpudata->gprs[NVMM_X64_GPR_RAX];
+
+		if (exit->u.io.in) {
+			if (nvmm_vpic_handle_io(mach, exit->u.io.port, true, &val, 1) == 0) {
+				cpudata->gprs[NVMM_X64_GPR_RAX] = (rax & ~0xFFULL) | val;
+				handled = 1;
+			} else if (nvmm_vpit_handle_io(mach, exit->u.io.port, true, &val, 1) == 0) {
+				cpudata->gprs[NVMM_X64_GPR_RAX] = (rax & ~0xFFULL) | val;
+				handled = 1;
+			}
+		} else {
+			val = (uint8_t)rax;
+			if (nvmm_vpic_handle_io(mach, exit->u.io.port, false, &val, 1) == 0) {
+				handled = 1;
+			} else if (nvmm_vpit_handle_io(mach, exit->u.io.port, false, &val, 1) == 0) {
+				handled = 1;
+			}
+		}
+
+		if (handled) {
+			vmx_inkernel_advance();
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return;
+		}
+	}
 
 	if (__SHIFTOUT(info, VMX_INFO_IO_ADRSIZE) == IO_ADRSIZE_64) {
 		exit->u.io.address_size = 8;
@@ -2396,11 +2431,16 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCS_EXITCODE_XSETBV:
 			vmx_exit_xsetbv(mach, vcpu, exit);
 			break;
+		case VMCS_EXITCODE_VMCALL:
+			cpudata->gprs[NVMM_X64_GPR_RAX] = nvmm_x86_handle_hypercall(
+			    cpudata->gprs[NVMM_X64_GPR_RAX]);
+			vmx_inkernel_advance();
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			break;
 		case VMCS_EXITCODE_RDPMC:
 		case VMCS_EXITCODE_RDTSCP:
 		case VMCS_EXITCODE_INVVPID:
 		case VMCS_EXITCODE_INVEPT:
-		case VMCS_EXITCODE_VMCALL:
 		case VMCS_EXITCODE_VMCLEAR:
 		case VMCS_EXITCODE_VMLAUNCH:
 		case VMCS_EXITCODE_VMPTRLD:
@@ -2431,6 +2471,13 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 		/* If no reason to return to userland, keep rolling. */
 		if (os_return_needed()) {
+			if (exit->reason == NVMM_VCPU_EXIT_NONE) {
+				vmx_vcpu_guest_misc_leave(vcpu);
+				vmx_vcpu_guest_dbregs_leave(vcpu);
+				cpudata->vmcs_launched = launched;
+				vmx_vmcs_leave(vcpu);
+				return EINTR;
+			}
 			break;
 		}
 		if (exit->reason != NVMM_VCPU_EXIT_NONE) {
@@ -3690,6 +3737,21 @@ vmx_capability(struct nvmm_capability *cap)
 	cap->arch.conf_cpuid_maxops = VMX_NCPUIDS;
 }
 
+static void
+vmx_vcpu_intwin(struct nvmm_cpu *vcpu, uint32_t flags)
+{
+	vmx_vmcs_enter(vcpu);
+
+	if (flags & 0x01) { /* NVMM_INTWIN_INT */
+		vmx_event_waitexit_enable(vcpu, false);
+	}
+	if (flags & 0x02) { /* NVMM_INTWIN_NMI */
+		vmx_event_waitexit_enable(vcpu, true);
+	}
+
+	vmx_vmcs_leave(vcpu);
+}
+
 const struct nvmm_impl nvmm_x86_vmx = {
 	.name = "x86-vmx",
 	.ident = vmx_ident,
@@ -3709,5 +3771,6 @@ const struct nvmm_impl nvmm_x86_vmx = {
 	.vcpu_configure = vmx_vcpu_configure,
 	.vcpu_setstate = vmx_vcpu_setstate,
 	.vcpu_getstate = vmx_vcpu_getstate,
+	.vcpu_intwin = vmx_vcpu_intwin,
 	.vcpu_run = vmx_vcpu_run
 };

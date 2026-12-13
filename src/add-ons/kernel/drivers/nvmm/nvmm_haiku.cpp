@@ -179,6 +179,16 @@ os_ipi_unicast(os_cpu_t *cpu, void (*func)(void *, int), void *arg)
 }
 
 
+extern "C" void
+haiku_vcpu_kick(int hcpu)
+{
+	if (hcpu >= 0 && hcpu < smp_get_num_cpus() && hcpu != smp_get_current_cpu()) {
+		smp_send_ici((int32)hcpu, SMP_MSG_CALL_FUNCTION, 0, 0, 0, NULL,
+			SMP_MSG_FLAG_ASYNC);
+	}
+}
+
+
 extern "C" int
 haiku_thread_pin()
 {
