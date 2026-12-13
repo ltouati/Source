@@ -22,6 +22,7 @@
 #ifdef __aarch64__
 #	include "arch/arm64/pinephone_display.h"
 #endif
+#include <efi/protocol/console-control.h>
 #include <efi/protocol/edid.h>
 #include <efi/protocol/graphics-output.h>
 
@@ -264,6 +265,21 @@ platform_init_video(void)
 	sModeChosen = false;
 	sSettingsLoaded = false;
 
+	if (sGraphicsOutput->Mode != NULL && sGraphicsOutput->Mode->Info != NULL) {
+		int curDepth = depth_from_mode_info(sGraphicsOutput->Mode->Info);
+		if (curDepth > 0) {
+			gKernelArgs.frame_buffer.physical_buffer.start =
+				sGraphicsOutput->Mode->FrameBufferBase;
+			gKernelArgs.frame_buffer.physical_buffer.size =
+				sGraphicsOutput->Mode->FrameBufferSize;
+			gKernelArgs.frame_buffer.width = sGraphicsOutput->Mode->Info->HorizontalResolution;
+			gKernelArgs.frame_buffer.height = sGraphicsOutput->Mode->Info->VerticalResolution;
+			gKernelArgs.frame_buffer.depth = curDepth;
+			gKernelArgs.frame_buffer.bytes_per_row =
+				sGraphicsOutput->Mode->Info->PixelsPerScanLine * ((curDepth + 7) / 8);
+		}
+	}
+
 	status = kBootServices->LocateProtocol(&sEdidActiveGuid, NULL, (void **)&sEdidActiveProtocol);
 	if ((sEdidActiveProtocol != NULL) && (status == EFI_SUCCESS)
 		&& (sEdidActiveProtocol->SizeOfEdid) != 0) {
@@ -293,6 +309,13 @@ platform_switch_to_logo(void)
 #endif
 	if (sGraphicsOutput == NULL || !gKernelArgs.frame_buffer.enabled)
 		return;
+
+	efi_guid consoleControlGuid = EFI_CONSOLE_CONTROL_PROTOCOL_GUID;
+	efi_console_control_protocol* consoleControl = NULL;
+	if (kBootServices->LocateProtocol(&consoleControlGuid, NULL,
+			(void**)&consoleControl) == EFI_SUCCESS && consoleControl != NULL) {
+		consoleControl->SetMode(consoleControl, EfiConsoleControlScreenGraphics);
+	}
 
 	if (!sModeChosen)
 		get_mode_from_settings();
