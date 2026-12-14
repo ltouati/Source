@@ -374,7 +374,29 @@ static inline bool b43ac_scan_needs_bss_restore(bool associated,
 	return associated && offchannel_ending;
 }
 
+static inline bool b43ac_core_tx_allowed(bool started, bool chan_switching,
+		bool offchannel, bool is_mgmt)
+{
+	/*
+	 * Reject all TX while stopped or mid channel/bandwidth switch (so no
+	 * frame can slip into DMA while flushing and retuning the PHY), and
+	 * reject non-management data frames while off-channel scanning.
+	 */
+	if (!started || chan_switching)
+		return false;
+	if (offchannel && !is_mgmt)
+		return false;
+	return true;
+}
+
+static inline bool b43ac_chandef_changed(int old_freq, int old_bw, int old_cf1,
+		int new_freq, int new_bw, int new_cf1)
+{
+	return old_freq != new_freq || old_bw != new_bw || old_cf1 != new_cf1;
+}
+
 /* Frame transmission */
+bool b43ac_core_tx_paused(void *handle);
 bool b43ac_core_tx_busy(void *handle);
 int  b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
 		const struct b43ac_tx_params *txp, void *tx_cookie);

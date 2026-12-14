@@ -6,6 +6,7 @@
 #include "b43ac_internal.h"
 #include "haiku_os_shim.h"
 
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/etherdevice.h>
 #include <linux/workqueue.h>
@@ -938,6 +939,15 @@ static void b43ac_clear_all_keys(struct b43ac_pci_ctx *ctx)
 	}
 }
 
+static void b43ac_wait_tx_submitters(struct b43ac_pci_ctx *ctx)
+{
+	for (int i = 0;
+	     i < 1000 && __atomic_load_n(&ctx->tx_submitting, __ATOMIC_ACQUIRE) > 0;
+	     i++) {
+		usleep_range(50, 100);
+	}
+}
+
 void b43ac_core_stop(void *handle)
 {
 	struct b43ac_pci_ctx *ctx = (struct b43ac_pci_ctx *)handle;
@@ -957,13 +967,28 @@ void b43ac_core_stop(void *handle)
 		ctx->ap_sta_added = false;
 	}
 	/* Reject new TX submissions before tearing down rings/queues */
-	__atomic_store_n(&ctx->started, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&ctx->started, false, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&ctx->offchannel, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&ctx->chan_switching, false, __ATOMIC_RELEASE);
+	b43ac_wait_tx_submitters(ctx);
 	ctx->need_bss_restore = false;
 	if (ctx->vif && hw->ops->remove_interface)
 		hw->ops->remove_interface(hw, ctx->vif);
 	if (hw->ops->stop)
 		hw->ops->stop(hw, false);
 	__atomic_store_n(&ctx->tx_inflight, 0, __ATOMIC_RELEASE);
+}
+
+static int b43ac_chandef_bw_mhz(enum nl80211_chan_width width)
+{
+	switch (width) {
+	case NL80211_CHAN_WIDTH_80:
+		return 80;
+	case NL80211_CHAN_WIDTH_40:
+		return 40;
+	default:
+		return 20;
+	}
 }
 
 int b43ac_core_set_channel(void *handle, int freq_mhz, int bw_mhz, int center_freq1_mhz)
@@ -987,12 +1012,35 @@ int b43ac_core_set_channel(void *handle, int freq_mhz, int bw_mhz, int center_fr
 	else if (bw_mhz == 20)
 		width = NL80211_CHAN_WIDTH_20;
 
+	int new_cf1 = center_freq1_mhz ? center_freq1_mhz : freq_mhz;
+	int old_freq = hw->conf.chandef.chan ? (int)hw->conf.chandef.chan->center_freq : 0;
+	int old_bw = hw->conf.chandef.chan ? b43ac_chandef_bw_mhz(hw->conf.chandef.width) : 0;
+	int old_cf1 = hw->conf.chandef.chan ? (int)hw->conf.chandef.center_freq1 : 0;
+	bool ch_changed = b43ac_chandef_changed(old_freq, old_bw, old_cf1,
+		freq_mhz, b43ac_chandef_bw_mhz(width), new_cf1);
+	bool offchannel = (hw->conf.flags & IEEE80211_CONF_OFFCHANNEL) != 0;
+	bool paused_for_switch = false;
+
+	if (ctx->started && ch_changed) {
+		/*
+		 * Pause new TX submissions, wait for any in-progress b43ac_core_tx()
+		 * call to finish queueing, and flush all queued/DMA TX frames before
+		 * mutating chandef or switching PHY frequency/bandwidth. Otherwise
+		 * an 80 MHz VHT descriptor can hit a 20 MHz scan PHY and trigger a
+		 * ucode PHY TX fault storm.
+		 */
+		__atomic_store_n(&ctx->chan_switching, true, __ATOMIC_SEQ_CST);
+		paused_for_switch = true;
+		b43ac_wait_tx_submitters(ctx);
+		if (hw->ops->flush)
+			hw->ops->flush(hw, ctx->vif, ~0U, false);
+	}
+
 	hw->conf.chandef.chan = ch;
 	hw->conf.chandef.width = width;
-	hw->conf.chandef.center_freq1 = center_freq1_mhz ? (u32)center_freq1_mhz : (u32)freq_mhz;
+	hw->conf.chandef.center_freq1 = (u32)new_cf1;
 	hw->conf.chandef.center_freq2 = 0;
 
-	bool offchannel = (hw->conf.flags & IEEE80211_CONF_OFFCHANNEL) != 0;
 	if (ctx->vif && b43ac_should_update_oper_chandef(offchannel))
 		ctx->vif->bss_conf.chanreq.oper = hw->conf.chandef;
 
@@ -1000,14 +1048,20 @@ int b43ac_core_set_channel(void *handle, int freq_mhz, int bw_mhz, int center_fr
 		return 0;
 
 	int err = hw->ops->config(hw, -1, IEEE80211_CONF_CHANGE_CHANNEL);
-	if (err == 0 && !offchannel && ctx->need_bss_restore) {
-		ctx->need_bss_restore = false;
-		if (ctx->vif && ctx->vif->cfg.assoc && hw->ops->bss_info_changed) {
-			u64 changed = BSS_CHANGED_BSSID | BSS_CHANGED_ERP_SLOT |
-				BSS_CHANGED_BASIC_RATES;
-			hw->ops->bss_info_changed(hw, ctx->vif, &ctx->vif->bss_conf, changed);
+	if (err == 0 && !offchannel) {
+		if (ctx->need_bss_restore) {
+			ctx->need_bss_restore = false;
+			if (ctx->vif && ctx->vif->cfg.assoc && hw->ops->bss_info_changed) {
+				u64 changed = BSS_CHANGED_BSSID | BSS_CHANGED_ERP_SLOT |
+					BSS_CHANGED_BASIC_RATES;
+				hw->ops->bss_info_changed(hw, ctx->vif, &ctx->vif->bss_conf,
+					changed);
+			}
 		}
+		__atomic_store_n(&ctx->offchannel, false, __ATOMIC_RELEASE);
 	}
+	if (paused_for_switch)
+		__atomic_store_n(&ctx->chan_switching, false, __ATOMIC_RELEASE);
 	return err;
 }
 
@@ -1016,6 +1070,8 @@ void b43ac_core_scan_start(void *handle, const uint8_t mac[6])
 	struct b43ac_pci_ctx *ctx = (struct b43ac_pci_ctx *)handle;
 	if (!ctx || !ctx->hw || !ctx->hw->ops || !ctx->started || !ctx->vif)
 		return;
+	__atomic_store_n(&ctx->offchannel, true, __ATOMIC_SEQ_CST);
+	b43ac_wait_tx_submitters(ctx);
 	if (ctx->hw->ops->flush)
 		ctx->hw->ops->flush(ctx->hw, ctx->vif, ~0U, false);
 	ctx->hw->conf.flags |= IEEE80211_CONF_OFFCHANNEL;
@@ -1033,13 +1089,32 @@ void b43ac_core_scan_end(void *handle)
 		return;
 	bool was_offchannel = (ctx->hw->conf.flags & IEEE80211_CONF_OFFCHANNEL) != 0;
 	ctx->hw->conf.flags &= ~IEEE80211_CONF_OFFCHANNEL;
-	if (b43ac_scan_needs_bss_restore(ctx->vif->cfg.assoc, was_offchannel))
-		ctx->need_bss_restore = true;
+	bool need_restore = b43ac_scan_needs_bss_restore(ctx->vif->cfg.assoc, was_offchannel);
 	if (ctx->hw->ops->sw_scan_complete)
 		ctx->hw->ops->sw_scan_complete(ctx->hw, ctx->vif);
 	unsigned int total = ctx->rx_filter;
 	if (ctx->hw->ops->configure_filter)
 		ctx->hw->ops->configure_filter(ctx->hw, FIF_OTHER_BSS, &total, 0);
+
+	if (need_restore &&
+	    !cfg80211_chandef_identical(&ctx->hw->conf.chandef,
+		    &ctx->vif->bss_conf.chanreq.oper)) {
+		/*
+		 * net80211 calls ic_scan_end() before returning to ic_bsschan;
+		 * keep offchannel data-TX gating active until set_channel()
+		 * finishes tuning back to the operating channel and width.
+		 */
+		ctx->need_bss_restore = true;
+	} else {
+		if (need_restore && ctx->hw->ops->bss_info_changed) {
+			u64 changed = BSS_CHANGED_BSSID | BSS_CHANGED_ERP_SLOT |
+				BSS_CHANGED_BASIC_RATES;
+			ctx->hw->ops->bss_info_changed(ctx->hw, ctx->vif,
+				&ctx->vif->bss_conf, changed);
+		}
+		ctx->need_bss_restore = false;
+		__atomic_store_n(&ctx->offchannel, false, __ATOMIC_RELEASE);
+	}
 }
 
 void b43ac_core_set_promisc(void *handle, bool promisc)
@@ -1259,6 +1334,7 @@ void b43ac_core_set_assoc(void *handle, const struct b43ac_assoc_params *ap)
 		vif->cfg.assoc = false;
 		vif->cfg.aid = 0;
 		ctx->need_bss_restore = false;
+		__atomic_store_n(&ctx->offchannel, false, __ATOMIC_RELEASE);
 	}
 
 	u64 changed = BSS_CHANGED_ASSOC | BSS_CHANGED_BSSID |
@@ -1268,6 +1344,15 @@ void b43ac_core_set_assoc(void *handle, const struct b43ac_assoc_params *ap)
 }
 
 #define B43AC_MAX_TX_INFLIGHT 256
+
+bool b43ac_core_tx_paused(void *handle)
+{
+	struct b43ac_pci_ctx *ctx = (struct b43ac_pci_ctx *)handle;
+	if (!ctx)
+		return true;
+	return __atomic_load_n(&ctx->chan_switching, __ATOMIC_ACQUIRE) ||
+		__atomic_load_n(&ctx->offchannel, __ATOMIC_ACQUIRE);
+}
 
 bool b43ac_core_tx_busy(void *handle)
 {
@@ -1281,15 +1366,29 @@ int b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
 	const struct b43ac_tx_params *txp, void *tx_cookie)
 {
 	struct b43ac_pci_ctx *ctx = (struct b43ac_pci_ctx *)handle;
-	if (!ctx || !ctx->hw || !ctx->hw->ops ||
-	    !__atomic_load_n(&ctx->started, __ATOMIC_ACQUIRE) || !ctx->vif || !txp)
+	if (!ctx || !ctx->hw || !ctx->hw->ops || !ctx->vif || !txp)
 		return -ENETDOWN;
-	if (!txp->is_mgmt && b43ac_core_tx_busy(handle))
+
+	__atomic_add_fetch(&ctx->tx_submitting, 1, __ATOMIC_ACQ_REL);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+	bool started = __atomic_load_n(&ctx->started, __ATOMIC_ACQUIRE);
+	bool chan_switching = __atomic_load_n(&ctx->chan_switching, __ATOMIC_ACQUIRE);
+	bool offchannel = __atomic_load_n(&ctx->offchannel, __ATOMIC_ACQUIRE);
+	if (!b43ac_core_tx_allowed(started, chan_switching, offchannel, txp->is_mgmt)) {
+		__atomic_sub_fetch(&ctx->tx_submitting, 1, __ATOMIC_RELEASE);
+		return started ? -ENOBUFS : -ENETDOWN;
+	}
+	if (!txp->is_mgmt && b43ac_core_tx_busy(handle)) {
+		__atomic_sub_fetch(&ctx->tx_submitting, 1, __ATOMIC_RELEASE);
 		return -ENOBUFS;
+	}
 
 	struct sk_buff *skb = alloc_skb((unsigned int)len + 64, GFP_ATOMIC);
-	if (!skb)
+	if (!skb) {
+		__atomic_sub_fetch(&ctx->tx_submitting, 1, __ATOMIC_RELEASE);
 		return -ENOMEM;
+	}
 
 	skb_reserve(skb, 32);
 	skb_put_data(skb, frame, (unsigned int)len);
@@ -1386,5 +1485,6 @@ int b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
 	if (tx_cookie)
 		__atomic_add_fetch(&ctx->tx_inflight, 1, __ATOMIC_ACQ_REL);
 	ctx->hw->ops->tx(ctx->hw, &control, skb);
+	__atomic_sub_fetch(&ctx->tx_submitting, 1, __ATOMIC_RELEASE);
 	return 0;
 }
