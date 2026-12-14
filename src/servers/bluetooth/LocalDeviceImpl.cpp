@@ -1687,6 +1687,17 @@ LocalDeviceImpl::RequestRemoteName(ServerRemoteDevice* rd)
 
 
 void
+LocalDeviceImpl::Reset()
+{
+	// Reset the controller into clean HCI state (required by Bluetooth Core
+	// Spec and exits Apple EFI HID-proxy mode on Broadcom Mac controllers).
+	BluetoothCommand<> reset(OGF_CONTROL_BASEBAND, OCF_RESET);
+	if (fHCIDelegate->IssueCommand(reset.Data(), reset.Size()) == B_ERROR)
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+}
+
+
+void
 LocalDeviceImpl::SetConnectable(bool discoverable)
 {
 	// page scan: the devices paired before can connect to us; inquiry scan:
