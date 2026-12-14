@@ -77,6 +77,7 @@ virtual	uint32						MaxPixelClock() { return 0; }
 virtual	bool						SupportsPixelClock(uint32 pixelClock) { return true; }
 virtual	bool						KeepWhenDisconnected() { return false; }
 virtual	bool						RefreshConnection() { return false; }
+virtual	bool						IsInternalPanel() { return false; }
 
 protected:
 		void						_SetName(const char* name);
@@ -254,6 +255,8 @@ virtual	bool						IsConnected();
 virtual	bool						IsInternalPanel() { return _IsInternalPanel(); }
 virtual	bool						KeepWhenDisconnected();
 virtual	bool						RefreshConnection();
+virtual	bool						IsInternalPanel()
+										{ return _IsInternalPanel(); }
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
