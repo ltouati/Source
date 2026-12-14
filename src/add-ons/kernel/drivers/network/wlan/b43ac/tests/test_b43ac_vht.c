@@ -204,6 +204,26 @@ test_ratelimit(void)
 	assert(b43ac_ratelimit_check(50UL, 100, 1, &begin, &printed, &missed) == 0);
 }
 
+static void
+test_tx_status_succeeded(void)
+{
+	const uint32_t kStatAck = (1U << 9);
+	const uint32_t kCtlNoAck = (1U << 2);
+
+	/* Unicast ACKed frame succeeds */
+	assert(b43ac_tx_status_succeeded(kStatAck, kStatAck, kCtlNoAck));
+
+	/* Broadcast/multicast/probe frame with NO_ACK succeeds without STAT_ACK */
+	assert(b43ac_tx_status_succeeded(kCtlNoAck, kStatAck, kCtlNoAck));
+
+	/* Frame with both bits set succeeds */
+	assert(b43ac_tx_status_succeeded(kStatAck | kCtlNoAck, kStatAck, kCtlNoAck));
+
+	/* Unicast frame without ACK fails (must count as TX error) */
+	assert(!b43ac_tx_status_succeeded(0U, kStatAck, kCtlNoAck));
+	assert(!b43ac_tx_status_succeeded((1U << 0) | (1U << 5), kStatAck, kCtlNoAck));
+}
+
 int
 main(void)
 {
@@ -212,6 +232,7 @@ main(void)
 	test_band_noise_floor();
 	test_vht_fallback_chain();
 	test_ratelimit();
+	test_tx_status_succeeded();
 	printf("test_b43ac_vht: all tests passed\n");
 	return 0;
 }

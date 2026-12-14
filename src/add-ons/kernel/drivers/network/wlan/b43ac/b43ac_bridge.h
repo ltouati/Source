@@ -317,6 +317,18 @@ static inline int b43ac_ratelimit_check(unsigned long now, int interval, int bur
 	return 0;
 }
 
+static inline bool b43ac_tx_status_succeeded(uint32_t tx_info_flags,
+		uint32_t stat_ack_flag, uint32_t ctl_no_ack_flag)
+{
+	/*
+	 * Broadcast, multicast, and probe frames carry IEEE80211_TX_CTL_NO_ACK
+	 * and never receive an 802.11 ACK (so IEEE80211_TX_STAT_ACK stays clear).
+	 * Treat completed NO_ACK frames as successful transmissions rather than
+	 * counting every probe/ARP/DHCP/multicast frame as an OERROR.
+	 */
+	return (tx_info_flags & (stat_ack_flag | ctl_no_ack_flag)) != 0U;
+}
+
 /* Frame transmission */
 bool b43ac_core_tx_busy(void *handle);
 int  b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
