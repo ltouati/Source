@@ -336,7 +336,7 @@ refresh_hotplug_ports_locked(bool allowTeardown)
 
 
 //! Refresh live hot-plug state; hardware teardown runs only in intel_set_display_mode()
-static void
+void
 refresh_hotplug_ports(bool allowTeardown)
 {
 	Autolock locker(gInfo->shared_info->accelerant_lock);
