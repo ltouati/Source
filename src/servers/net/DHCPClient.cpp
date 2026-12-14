@@ -32,6 +32,7 @@
 #include <MessageRunner.h>
 #include <Looper.h>
 
+#include "AutoconfigPolicy.h"
 #include "NetServer.h"
 
 
@@ -811,13 +812,26 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message,
 		case RENEWING:
 		case REQUESTING:
 			if (type == DHCP_ACK) {
-				// TODO: we might want to configure the stuff, don't we?
+				if (!is_valid_unicast_ipv4_address(
+						reinterpret_cast<const uint8*>(&message->your_address)))
+					return B_BAD_VALUE;
+
+				fAssignedAddress = message->your_address;
+
+				// Always rebuild fConfiguration from the authoritative DHCP_ACK
+				// (essential in REBOOTING, which bypasses SELECTING, and also
+				// restores gateway/subnet routes after link down/up).
+				fConfiguration.MakeEmpty();
+				fConfiguration.AddString("device", Device());
+				fConfiguration.AddBool("auto_configured", true);
+
 				BMessage address;
+				address.AddString("family", "inet");
+				address.AddString("address", _AddressToString(fAssignedAddress));
 				fResolverConfiguration.MakeEmpty();
 				_ParseOptions(*message, address, fResolverConfiguration,
 					receivedSize);
-					// TODO: currently, only lease time and DNS is updated this
-					// way
+				fConfiguration.AddMessage("address", &address);
 
 				// our address request has been acknowledged
 				state = BOUND;
@@ -842,9 +856,9 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message,
 status_t
 DHCPClient::_StateTransition(int socket, dhcp_state& state)
 {
-	if (state == INIT) {
-		// The local interface does not have an address yet, bind the socket
-		// to the device directly.
+	if (state == INIT || state == INIT_REBOOT) {
+		// The local interface may not have an address or routes yet, bind the
+		// socket to the device directly.
 		BNetworkDevice device(Device());
 		int index = device.Index();
 
@@ -1151,28 +1165,28 @@ bool
 DHCPClient::_TimeoutShift(int socket, dhcp_state& state,
 	socket_timeout& timeout)
 {
-	bigtime_t stateMaxTime = -1;
+	DhcpPolicyState policyState = kDhcpStateInit;
+	switch (state) {
+		case INIT:			policyState = kDhcpStateInit; break;
+		case SELECTING:		policyState = kDhcpStateSelecting; break;
+		case INIT_REBOOT:	policyState = kDhcpStateInitReboot; break;
+		case REBOOTING:		policyState = kDhcpStateRebooting; break;
+		case REQUESTING:	policyState = kDhcpStateRequesting; break;
+		case BOUND:			policyState = kDhcpStateBound; break;
+		case RENEWING:		policyState = kDhcpStateRenewing; break;
+		case REBINDING:		policyState = kDhcpStateRebinding; break;
+	}
 
-	// Compute the date at which we must consider the DHCP negociation failed.
-	// This varies depending on the current state. In renewing and rebinding
-	// states, it is based on the lease expiration.
-	// We can stay for up to 1 minute in the selecting and requesting states
-	// (these correspond to sending DHCP_DISCOVER and DHCP_REQUEST,
-	// respectively).
-	// All other states time out immediately after a single try.
-	// If this timeout expires, the DHCP negociation is aborted and starts
-	// over. As long as the timeout is not expired, we repeat the message with
-	// increasing delays (the delay is computed in timeout.shift below, and is
-	// at most equal to the timeout, but usually much shorter).
-	if (state == RENEWING)
-		stateMaxTime = fRebindingTime;
-	else if (state == REBINDING)
-		stateMaxTime = fLeaseTime;
-	else if (state == SELECTING || state == REQUESTING)
-		stateMaxTime = fRequestTime + AS_USECS(MAX_TIMEOUT);
+	bigtime_t stateMaxTime = dhcp_state_max_time(policyState, fRequestTime,
+		fRebindingTime, fLeaseTime);
 
 	if (system_time() > stateMaxTime) {
-		state = state == REBINDING ? INIT : REBINDING;
+		if (dhcp_rebooting_timed_out_next_state(policyState) == kDhcpStateInit) {
+			fAssignedAddress = 0;
+			state = INIT;
+		} else {
+			state = REBINDING;
+		}
 		return false;
 	}
 
