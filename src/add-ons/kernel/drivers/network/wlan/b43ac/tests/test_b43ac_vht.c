@@ -224,6 +224,24 @@ test_tx_status_succeeded(void)
 	assert(!b43ac_tx_status_succeeded((1U << 0) | (1U << 5), kStatAck, kCtlNoAck));
 }
 
+static void
+test_rssi_to_net80211(void)
+{
+	/* Below or at noise floor clamps to 0 */
+	assert(b43ac_rssi_to_net80211(-110, -95) == 0);
+	assert(b43ac_rssi_to_net80211(-95, -95) == 0);
+
+	/* Normal 5 GHz and 2.4 GHz signals scale in 0.5 dB steps */
+	assert(b43ac_rssi_to_net80211(-65, -95) == 60);
+	assert(b43ac_rssi_to_net80211(-28, -87) == 118);
+
+	/* Strong close-range 5 GHz must clamp at 127 so int8_t se_rssi never wraps */
+	assert(b43ac_rssi_to_net80211(-32, -95) == 126);
+	assert(b43ac_rssi_to_net80211(-31, -95) == 127);
+	assert(b43ac_rssi_to_net80211(-25, -95) == 127);
+	assert(b43ac_rssi_to_net80211(10, -95) == 127);
+}
+
 int
 main(void)
 {
@@ -233,6 +251,7 @@ main(void)
 	test_vht_fallback_chain();
 	test_ratelimit();
 	test_tx_status_succeeded();
+	test_rssi_to_net80211();
 	printf("test_b43ac_vht: all tests passed\n");
 	return 0;
 }

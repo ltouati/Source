@@ -203,6 +203,22 @@ static inline int b43ac_band_noise_dbm(int freq_mhz)
 	return (freq_mhz >= 5000) ? -95 : -87;
 }
 
+static inline int b43ac_rssi_to_net80211(int rssi_dbm, int noise_dbm)
+{
+	/*
+	 * FreeBSD net80211 stores RSSI in 0.5 dB steps above the noise floor in
+	 * signed int8_t fields (se_rssi / isr_rssi, valid range [-127..127]).
+	 * Clamp to [0, 127] so strong close-range 5 GHz signals (> -31 dBm
+	 * over -95 dBm noise) never overflow int8_t to negative values.
+	 */
+	int rssi_rel = (rssi_dbm - noise_dbm) * 2;
+	if (rssi_rel < 0)
+		return 0;
+	if (rssi_rel > 127)
+		return 127;
+	return rssi_rel;
+}
+
 #define B43AC_VHT_MAX_FALLBACKS 4
 
 struct b43ac_vht_rate_step {
