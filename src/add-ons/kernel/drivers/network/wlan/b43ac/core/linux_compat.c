@@ -368,16 +368,31 @@ static struct b43ac_mutex_impl *ensure_mutex_impl(struct mutex *m)
 	if (likely(__atomic_load_n(&m->init_state, __ATOMIC_ACQUIRE) == 2))
 		return (struct b43ac_mutex_impl *)m->impl;
 
+	/* Allocate outside spinlock: kzalloc and create_sem may acquire mutexes. */
+	struct b43ac_mutex_impl *candidate = kzalloc(sizeof(*candidate), GFP_KERNEL);
+	if (candidate == NULL)
+		return NULL;
+	candidate->sem = haiku_create_sem(1, "b43ac_mtx");
+	if (candidate->sem < 0) {
+		kfree(candidate);
+		return NULL;
+	}
+	candidate->locked = 0;
+
 	unsigned long flags;
+	bool won = false;
 	spin_lock_irqsave(&g_mutex_init_lock, flags);
 	if (m->init_state == 0) {
-		struct b43ac_mutex_impl *impl = kzalloc(sizeof(*impl), GFP_KERNEL);
-		impl->sem = haiku_create_sem(1, "b43ac_mtx");
-		impl->locked = 0;
-		m->impl = impl;
+		m->impl = candidate;
 		__atomic_store_n(&m->init_state, 2, __ATOMIC_RELEASE);
+		won = true;
 	}
 	spin_unlock_irqrestore(&g_mutex_init_lock, flags);
+
+	if (!won) {
+		haiku_delete_sem(candidate->sem);
+		kfree(candidate);
+	}
 	return (struct b43ac_mutex_impl *)m->impl;
 }
 
@@ -402,6 +417,8 @@ void b43ac_mutex_destroy(struct mutex *m)
 void b43ac_mutex_lock(struct mutex *m)
 {
 	struct b43ac_mutex_impl *impl = ensure_mutex_impl(m);
+	if (impl == NULL)
+		return;
 	haiku_acquire_sem(impl->sem);
 	__atomic_store_n(&impl->locked, 1, __ATOMIC_RELEASE);
 }
@@ -409,6 +426,8 @@ void b43ac_mutex_lock(struct mutex *m)
 void b43ac_mutex_unlock(struct mutex *m)
 {
 	struct b43ac_mutex_impl *impl = ensure_mutex_impl(m);
+	if (impl == NULL)
+		return;
 	__atomic_store_n(&impl->locked, 0, __ATOMIC_RELEASE);
 	haiku_release_sem(impl->sem);
 }
@@ -416,6 +435,8 @@ void b43ac_mutex_unlock(struct mutex *m)
 int b43ac_mutex_trylock(struct mutex *m)
 {
 	struct b43ac_mutex_impl *impl = ensure_mutex_impl(m);
+	if (impl == NULL)
+		return 0;
 	if (haiku_acquire_sem_nowait(impl->sem) == 0) {
 		__atomic_store_n(&impl->locked, 1, __ATOMIC_RELEASE);
 		return 1;
