@@ -183,10 +183,8 @@ b43ac_cb_rx_frame(void *fbsd_dev, const uint8_t *data, size_t len,
 	memcpy(mtod(m, void *), data, len);
 	m->m_pkthdr.len = m->m_len = (int)len;
 
-	/* FreeBSD net80211 rssi is in 0.5 dB steps above noise floor */
-	rssi_rel = (rssi_dbm - noise_dbm) * 2;
-	if (rssi_rel < 0)
-		rssi_rel = 0;
+	/* FreeBSD net80211 rssi is in 0.5 dB steps above noise floor, clamped to int8_t */
+	rssi_rel = b43ac_rssi_to_net80211(rssi_dbm, noise_dbm);
 
 	wh = mtod(m, struct ieee80211_frame_min *);
 	ni = ieee80211_find_rxnode(ic, wh);
