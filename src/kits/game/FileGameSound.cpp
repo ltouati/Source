@@ -118,6 +118,11 @@ BFileGameSound::BFileGameSound(BDataIO* data, bool looping,
 
 BFileGameSound::~BFileGameSound()
 {
+	// Stop playback synchronously before destroying fAudioStream and fBuffer,
+	// otherwise GameProducer may still invoke FillBuffer()/Load() on the
+	// half-destroyed object.
+	BStreamingGameSound::StopPlaying();
+
 	if (fAudioStream != NULL) {
 		if (fAudioStream->stream != NULL)
 			fAudioStream->file->ReleaseTrack(fAudioStream->stream);
