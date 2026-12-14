@@ -37,6 +37,8 @@ struct b43ac_pci_ctx {
 	struct ieee80211_sta *ap_sta;
 	bool ap_sta_added;
 	bool need_bss_restore;
+	bool offchannel;
+	bool chan_switching;
 	unsigned int rx_filter;
 
 	/* Hardware CCMP key slots (fixed storage so hw_key pointers never dangle) */
@@ -48,6 +50,8 @@ struct b43ac_pci_ctx {
 
 	/* Atomic count of TX frames currently queued/in-flight in b43-next */
 	int32_t tx_inflight;
+	/* Atomic count of threads currently submitting a frame in b43ac_core_tx */
+	int32_t tx_submitting;
 };
 
 struct b43ac_pci_ctx *b43ac_find_pci_ctx_by_dev(struct device *dev);

@@ -265,6 +265,26 @@ test_offchannel_scan_guards(void)
 	assert(!b43ac_scan_needs_bss_restore(false, true));
 	assert(!b43ac_scan_needs_bss_restore(true, false));
 	assert(!b43ac_scan_needs_bss_restore(false, false));
+
+	/* Core TX gate: block everything while stopped or during channel switch,
+	 * block data while off-channel, allow probes/mgmt while off-channel. */
+	assert(!b43ac_core_tx_allowed(false, false, false, false));
+	assert(!b43ac_core_tx_allowed(false, false, false, true));
+	assert(!b43ac_core_tx_allowed(true, true, false, false));
+	assert(!b43ac_core_tx_allowed(true, true, false, true));
+	assert(!b43ac_core_tx_allowed(true, true, true, true));
+	assert(!b43ac_core_tx_allowed(true, false, true, false));
+	assert(b43ac_core_tx_allowed(true, false, true, true));
+	assert(b43ac_core_tx_allowed(true, false, false, false));
+	assert(b43ac_core_tx_allowed(true, false, false, true));
+
+	/* Channel change detection must catch width changes on the same primary freq
+	 * (e.g. ch40 80 MHz -> ch40 20 MHz scan channel) so TX is always flushed. */
+	assert(!b43ac_chandef_changed(5200, 80, 5210, 5200, 80, 5210));
+	assert(b43ac_chandef_changed(5200, 80, 5210, 5200, 20, 5200));
+	assert(b43ac_chandef_changed(5200, 20, 5200, 5200, 80, 5210));
+	assert(b43ac_chandef_changed(5200, 20, 5200, 5220, 20, 5220));
+	assert(b43ac_chandef_changed(2437, 40, 2447, 2437, 40, 2427));
 }
 
 int

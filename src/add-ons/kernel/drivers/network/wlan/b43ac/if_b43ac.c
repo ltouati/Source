@@ -418,7 +418,8 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 		((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA);
 	if (b43ac_should_defer_tx(
 	        __atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE) ||
-	            (ic->ic_flags & IEEE80211_F_SCAN) != 0,
+	            (ic->ic_flags & IEEE80211_F_SCAN) != 0 ||
+	            b43ac_core_tx_paused(sc->sc_core),
 	        is_raw, is_data_frame))
 		return ENOBUFS;
 	if (!is_raw && is_data_frame && (m->m_flags & M_EAPOL) == 0 &&
