@@ -5768,7 +5768,8 @@ static int b43_op_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	}
 
 out_mac_enable:
-	if (switched && phy->ops->channel_calibrate)
+	if (switched && phy->ops->channel_calibrate &&
+	    !(conf->flags & IEEE80211_CONF_OFFCHANNEL))
 		phy->ops->channel_calibrate(dev, false);
 	else
 		b43_mac_enable(dev);

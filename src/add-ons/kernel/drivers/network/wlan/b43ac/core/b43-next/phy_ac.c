@@ -7648,7 +7648,7 @@ static void b43_phy_ac_txiqlo_cmd(struct b43_wldev *dev,
 		u16 v;
 
 		if (read_poll_timeout_atomic(b43_phy_read, v, !(v & 0x8000),
-					     1, 1000, false, dev, 0x0380))
+					     10, 10000, false, dev, 0x0380))
 			b43err(dev->wl,
 			       "AC-PHY: TX IQ/LO cal busy timeout (0x0380 stuck, cmd=0x%04x)\n",
 			       cmd);
