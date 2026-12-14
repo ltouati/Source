@@ -242,6 +242,31 @@ test_rssi_to_net80211(void)
 	assert(b43ac_rssi_to_net80211(10, -95) == 127);
 }
 
+static void
+test_offchannel_scan_guards(void)
+{
+	/* Normal operation (not scanning): never defer */
+	assert(!b43ac_should_defer_tx(false, false, true));
+	assert(!b43ac_should_defer_tx(false, true, true));
+	assert(!b43ac_should_defer_tx(false, false, false));
+
+	/* Scanning: defer non-raw data frames, allow raw/PS-null and mgmt/probes */
+	assert(b43ac_should_defer_tx(true, false, true));
+	assert(!b43ac_should_defer_tx(true, true, true));
+	assert(!b43ac_should_defer_tx(true, false, false));
+	assert(!b43ac_should_defer_tx(true, true, false));
+
+	/* Do not overwrite operating chandef while off-channel scanning */
+	assert(b43ac_should_update_oper_chandef(false));
+	assert(!b43ac_should_update_oper_chandef(true));
+
+	/* Restore BSS info after scan only when associated and leaving offchannel */
+	assert(b43ac_scan_needs_bss_restore(true, true));
+	assert(!b43ac_scan_needs_bss_restore(false, true));
+	assert(!b43ac_scan_needs_bss_restore(true, false));
+	assert(!b43ac_scan_needs_bss_restore(false, false));
+}
+
 int
 main(void)
 {
@@ -252,6 +277,7 @@ main(void)
 	test_ratelimit();
 	test_tx_status_succeeded();
 	test_rssi_to_net80211();
+	test_offchannel_scan_guards();
 	printf("test_b43ac_vht: all tests passed\n");
 	return 0;
 }

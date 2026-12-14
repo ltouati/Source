@@ -67,6 +67,7 @@ struct b43ac_softc {
 	struct b43ac_hw_caps sc_caps;
 	bool                 sc_caps_ready;
 	bool                 sc_running;
+	bool                 sc_scanning;
 
 	/* Hardware CCMP key tracking & TX A-MPDU hooks */
 	bool                 sc_hw_ptk_active;
@@ -415,6 +416,11 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	wh = mtod(m, struct ieee80211_frame *);
 	is_data_frame = (m->m_len >= 1) &&
 		((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA);
+	if (b43ac_should_defer_tx(
+	        __atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE) ||
+	            (ic->ic_flags & IEEE80211_F_SCAN) != 0,
+	        is_raw, is_data_frame))
+		return ENOBUFS;
 	if (!is_raw && is_data_frame && (m->m_flags & M_EAPOL) == 0 &&
 	    b43ac_core_tx_busy(sc->sc_core))
 		return ENOBUFS;
@@ -603,6 +609,7 @@ static void
 b43ac_scan_start(struct ieee80211com *ic)
 {
 	struct b43ac_softc *sc = ic->ic_softc;
+	__atomic_store_n(&sc->sc_scanning, true, __ATOMIC_RELEASE);
 	if (sc->sc_core != NULL)
 		b43ac_core_scan_start(sc->sc_core, ic->ic_macaddr);
 }
@@ -613,6 +620,7 @@ b43ac_scan_end(struct ieee80211com *ic)
 	struct b43ac_softc *sc = ic->ic_softc;
 	if (sc->sc_core != NULL)
 		b43ac_core_scan_end(sc->sc_core);
+	__atomic_store_n(&sc->sc_scanning, false, __ATOMIC_RELEASE);
 }
 
 static void
@@ -776,6 +784,7 @@ b43ac_parent(struct ieee80211com *ic)
 		}
 	} else if (sc->sc_running) {
 		sc->sc_running = false;
+		__atomic_store_n(&sc->sc_scanning, false, __ATOMIC_RELEASE);
 		sc->sc_hw_ptk_active = false;
 		sc->sc_hw_gtk_mask = 0;
 		b43ac_core_stop(sc->sc_core);
@@ -1018,7 +1027,8 @@ b43ac_pci_attach(device_t dev)
 		IEEE80211_C_SHSLOT |
 		IEEE80211_C_SHPREAMBLE |
 		IEEE80211_C_WPA |
-		IEEE80211_C_WME;
+		IEEE80211_C_WME |
+		IEEE80211_C_BGSCAN;
 
 	/* Hardware WPA2-CCMP offload (WEP/TKIP stay in software) */
 	ic->ic_cryptocaps = IEEE80211_CRYPTO_AES_CCM;

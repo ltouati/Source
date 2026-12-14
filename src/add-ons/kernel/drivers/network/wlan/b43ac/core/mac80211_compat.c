@@ -958,6 +958,7 @@ void b43ac_core_stop(void *handle)
 	}
 	/* Reject new TX submissions before tearing down rings/queues */
 	__atomic_store_n(&ctx->started, false, __ATOMIC_RELEASE);
+	ctx->need_bss_restore = false;
 	if (ctx->vif && hw->ops->remove_interface)
 		hw->ops->remove_interface(hw, ctx->vif);
 	if (hw->ops->stop)
@@ -990,13 +991,24 @@ int b43ac_core_set_channel(void *handle, int freq_mhz, int bw_mhz, int center_fr
 	hw->conf.chandef.width = width;
 	hw->conf.chandef.center_freq1 = center_freq1_mhz ? (u32)center_freq1_mhz : (u32)freq_mhz;
 	hw->conf.chandef.center_freq2 = 0;
-	if (ctx->vif)
+
+	bool offchannel = (hw->conf.flags & IEEE80211_CONF_OFFCHANNEL) != 0;
+	if (ctx->vif && b43ac_should_update_oper_chandef(offchannel))
 		ctx->vif->bss_conf.chanreq.oper = hw->conf.chandef;
 
 	if (!ctx->started)
 		return 0;
 
-	return hw->ops->config(hw, -1, IEEE80211_CONF_CHANGE_CHANNEL);
+	int err = hw->ops->config(hw, -1, IEEE80211_CONF_CHANGE_CHANNEL);
+	if (err == 0 && !offchannel && ctx->need_bss_restore) {
+		ctx->need_bss_restore = false;
+		if (ctx->vif && ctx->vif->cfg.assoc && hw->ops->bss_info_changed) {
+			u64 changed = BSS_CHANGED_BSSID | BSS_CHANGED_ERP_SLOT |
+				BSS_CHANGED_BASIC_RATES;
+			hw->ops->bss_info_changed(hw, ctx->vif, &ctx->vif->bss_conf, changed);
+		}
+	}
+	return err;
 }
 
 void b43ac_core_scan_start(void *handle, const uint8_t mac[6])
@@ -1004,6 +1016,8 @@ void b43ac_core_scan_start(void *handle, const uint8_t mac[6])
 	struct b43ac_pci_ctx *ctx = (struct b43ac_pci_ctx *)handle;
 	if (!ctx || !ctx->hw || !ctx->hw->ops || !ctx->started || !ctx->vif)
 		return;
+	if (ctx->hw->ops->flush)
+		ctx->hw->ops->flush(ctx->hw, ctx->vif, ~0U, false);
 	ctx->hw->conf.flags |= IEEE80211_CONF_OFFCHANNEL;
 	if (ctx->hw->ops->sw_scan_start)
 		ctx->hw->ops->sw_scan_start(ctx->hw, ctx->vif, mac ? mac : ctx->vif->addr);
@@ -1017,7 +1031,10 @@ void b43ac_core_scan_end(void *handle)
 	struct b43ac_pci_ctx *ctx = (struct b43ac_pci_ctx *)handle;
 	if (!ctx || !ctx->hw || !ctx->hw->ops || !ctx->started || !ctx->vif)
 		return;
+	bool was_offchannel = (ctx->hw->conf.flags & IEEE80211_CONF_OFFCHANNEL) != 0;
 	ctx->hw->conf.flags &= ~IEEE80211_CONF_OFFCHANNEL;
+	if (b43ac_scan_needs_bss_restore(ctx->vif->cfg.assoc, was_offchannel))
+		ctx->need_bss_restore = true;
 	if (ctx->hw->ops->sw_scan_complete)
 		ctx->hw->ops->sw_scan_complete(ctx->hw, ctx->vif);
 	unsigned int total = ctx->rx_filter;
@@ -1241,6 +1258,7 @@ void b43ac_core_set_assoc(void *handle, const struct b43ac_assoc_params *ap)
 		vif->bss_conf.bssid = vif->cfg.ap_addr;
 		vif->cfg.assoc = false;
 		vif->cfg.aid = 0;
+		ctx->need_bss_restore = false;
 	}
 
 	u64 changed = BSS_CHANGED_ASSOC | BSS_CHANGED_BSSID |
