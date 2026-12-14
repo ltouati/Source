@@ -200,7 +200,8 @@ void ieee80211_tx_status_skb(struct ieee80211_hw *hw, struct sk_buff *skb)
 		b43ac_tx_inflight_dec(ctx);
 		if (ctx->info.on_tx_done) {
 			struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-			bool acked = (info->flags & IEEE80211_TX_STAT_ACK) != 0;
+			bool acked = b43ac_tx_status_succeeded(info->flags,
+				IEEE80211_TX_STAT_ACK, IEEE80211_TX_CTL_NO_ACK);
 			u8 retries;
 			if (info->flags & IEEE80211_TX_CTL_AMPDU) {
 				/*
