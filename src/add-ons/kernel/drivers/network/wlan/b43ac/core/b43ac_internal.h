@@ -36,6 +36,7 @@ struct b43ac_pci_ctx {
 	struct ieee80211_vif *vif;
 	struct ieee80211_sta *ap_sta;
 	bool ap_sta_added;
+	bool need_bss_restore;
 	unsigned int rx_filter;
 
 	/* Hardware CCMP key slots (fixed storage so hw_key pointers never dangle) */

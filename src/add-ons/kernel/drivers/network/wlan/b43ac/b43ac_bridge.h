@@ -345,6 +345,35 @@ static inline bool b43ac_tx_status_succeeded(uint32_t tx_info_flags,
 	return (tx_info_flags & (stat_ack_flag | ctl_no_ack_flag)) != 0U;
 }
 
+static inline bool b43ac_should_defer_tx(bool is_scanning, bool is_raw,
+		bool is_data_frame)
+{
+	/*
+	 * While off-channel scanning, allow raw/management frames (probe requests
+	 * and PS-null frames sent via ic_raw_xmit), but reject normal data frames
+	 * before sequence-number assignment so 5 GHz VHT/HT data never leaks onto
+	 * 2.4 GHz scan channels or creates Block-Ack sequence-space holes.
+	 */
+	return is_scanning && !is_raw && is_data_frame;
+}
+
+static inline bool b43ac_should_update_oper_chandef(bool offchannel)
+{
+	/* Never clobber the BSS operating chandef while tuned off-channel. */
+	return !offchannel;
+}
+
+static inline bool b43ac_scan_needs_bss_restore(bool associated,
+		bool offchannel_ending)
+{
+	/*
+	 * After an off-channel scan while associated (which may have switched
+	 * bands and re-initialized PHY/slot/basic-rate state), restore BSS
+	 * parameters once tuned back to the operating channel.
+	 */
+	return associated && offchannel_ending;
+}
+
 /* Frame transmission */
 bool b43ac_core_tx_busy(void *handle);
 int  b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
