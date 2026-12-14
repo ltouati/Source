@@ -191,12 +191,66 @@ test_method_lock()
 }
 
 
+static void
+test_high_rate_diagonal_motion()
+{
+	touchpad_specs specs;
+	memset(&specs, 0, sizeof(specs));
+	specs.areaStartX = 0;
+	specs.areaEndX = 4100;
+	specs.areaStartY = 0;
+	specs.areaEndY = 3140;
+	specs.realMaxPressure = 50;
+	specs.maxPressure = 255;
+
+	TouchpadMovement movement;
+	movement.SetSettings(kDefaultTouchpadSettings);
+	movement.SetSpecs(specs);
+
+	// High-rate shallow diagonal swipe: X advances by 18 each packet (leaving
+	// a sub-pixel remainder) while Y advances by 5 every other packet (so
+	// diffY is 0 on alternating packets). Before preserving remainders and
+	// keeping fDeltaSum across single-axis pauses, totalY stayed 0 and ~33%
+	// of totalX was dropped.
+	touchpad_movement event;
+	memset(&event, 0, sizeof(event));
+	event.zPressure = 60;
+	event.fingers = B_ONE_FINGER;
+	event.fingerWidth = 5;
+
+	int32 totalX = 0;
+	int32 totalY = 0;
+	uint32 x = 1000;
+	uint32 y = 1000;
+	for (uint32 i = 0; i < 60; i++) {
+		x += 18;
+		if ((i & 1) == 0)
+			y += 5;
+		event.xPosition = x;
+		event.yPosition = y;
+		mouse_movement result;
+		bigtime_t repeatTimeout = B_INFINITE_TIMEOUT;
+		if (movement.EventToMovement(&event, &result, repeatTimeout) == B_OK) {
+			totalX += result.xdelta;
+			totalY += result.ydelta;
+		}
+	}
+
+	char detail[96];
+	snprintf(detail, sizeof(detail), "totalX=%" B_PRId32 ", totalY=%" B_PRId32,
+		totalX, totalY);
+	report(totalX >= 75 && totalY >= 8,
+		"high-rate diagonal motion preserves sub-pixel remainder", detail);
+}
+
+
 int
 main()
 {
 	test_touchpad_area("touchpad area of width 0", 100, 100);
 	test_touchpad_area("touchpad area of width 5000", 0, 5000);
 	test_touchpad_area("touchpad area of width 40000", 0, 40000);
+	test_high_rate_diagonal_motion();
 	test_short_mouse_map();
 	test_method_lock();
 

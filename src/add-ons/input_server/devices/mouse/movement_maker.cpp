@@ -149,6 +149,8 @@ MovementMaker::StartNewMovment()
 		fSettings.scroll_ystepsize = 1;
 
 	fMovementMakerStarted = true;
+	fDeltaSumX = 0;
+	fDeltaSumY = 0;
 	scrolling_x = 0;
 	scrolling_y = 0;
 }
@@ -212,8 +214,6 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 	const float acceleration = 0.8;
 	const float translation = 12.0;
 
-	int diff;
-
 	if (fMovementMakerStarted) {
 		fMovementMakerStarted = false;
 		// init delta tracking
@@ -222,54 +222,60 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 		// deltas are automatically reset
 	}
 
-	// accumulate delta and store current pos, reset if pos did not change
-	diff = posX - fPreviousX;
-	// lessen the effect of small diffs
-	if ((diff > -fSmallMovement && diff < -1)
-		|| (diff > 1 && diff < fSmallMovement)) {
-		diff /= 2;
+	// accumulate delta and store current pos, reset only when finger pauses or
+	// reverses direction so diagonal and high-rate movements keep sub-pixel
+	// remainders intact
+	int diffX = posX - fPreviousX;
+	if ((diffX > -fSmallMovement && diffX < -1)
+		|| (diffX > 1 && diffX < fSmallMovement)) {
+		diffX /= 2;
 	}
-	if (diff == 0)
-		fDeltaSumX = 0;
-	else
-		fDeltaSumX += diff;
+	int diffY = posY - fPreviousY;
+	if ((diffY > -fSmallMovement && diffY < -1)
+		|| (diffY > 1 && diffY < fSmallMovement)) {
+		diffY /= 2;
+	}
 
-	diff = posY - fPreviousY;
-	// lessen the effect of small diffs
-	if ((diff > -fSmallMovement && diff < -1)
-		|| (diff > 1 && diff < fSmallMovement)) {
-		diff /= 2;
-	}
-	if (diff == 0)
+	if (diffX == 0 && diffY == 0) {
+		fDeltaSumX = 0;
 		fDeltaSumY = 0;
-	else
-		fDeltaSumY += diff;
+	} else {
+		if ((fDeltaSumX > 0 && diffX < 0) || (fDeltaSumX < 0 && diffX > 0))
+			fDeltaSumX = diffX;
+		else
+			fDeltaSumX += diffX;
+
+		if ((fDeltaSumY > 0 && diffY < 0) || (fDeltaSumY < 0 && diffY > 0))
+			fDeltaSumY = diffY;
+		else
+			fDeltaSumY += diffY;
+	}
 
 	fPreviousX = posX;
 	fPreviousY = posY;
 
-	// compute current delta and reset accumulated delta if
-	// abs() is greater than 1
+	// compute current delta and keep the unemitted remainder in fDeltaSum
 	xDelta = fDeltaSumX / translation;
 	yDelta = fDeltaSumY / translation;
-	if (xDelta > 1.0) {
-		fDeltaSumX = 0.0;
-		xDelta = 1.0 + (xDelta - 1.0) * acceleration;
-	} else if (xDelta < -1.0) {
-		fDeltaSumX = 0.0;
-		xDelta = -1.0 + (xDelta + 1.0) * acceleration;
+	if (xDelta >= 1.0) {
+		xDelta = make_small(1.0 + (xDelta - 1.0) * acceleration);
+		fDeltaSumX -= (1.0 + (xDelta - 1.0) / acceleration) * translation;
+	} else if (xDelta <= -1.0) {
+		xDelta = make_small(-1.0 + (xDelta + 1.0) * acceleration);
+		fDeltaSumX -= (-1.0 + (xDelta + 1.0) / acceleration) * translation;
+	} else {
+		xDelta = 0;
 	}
 
-	if (yDelta > 1.0) {
-		fDeltaSumY = 0.0;
-		yDelta = 1.0 + (yDelta - 1.0) * acceleration;
-	} else if (yDelta < -1.0) {
-		fDeltaSumY = 0.0;
-		yDelta = -1.0 + (yDelta + 1.0) * acceleration;
+	if (yDelta >= 1.0) {
+		yDelta = make_small(1.0 + (yDelta - 1.0) * acceleration);
+		fDeltaSumY -= (1.0 + (yDelta - 1.0) / acceleration) * translation;
+	} else if (yDelta <= -1.0) {
+		yDelta = make_small(-1.0 + (yDelta + 1.0) * acceleration);
+		fDeltaSumY -= (-1.0 + (yDelta + 1.0) / acceleration) * translation;
+	} else {
+		yDelta = 0;
 	}
-
-	xDelta = make_small(xDelta);
-	yDelta = make_small(yDelta);
 }
 
 
@@ -303,8 +309,19 @@ TouchpadMovement::TouchpadMovement()
 	fMovementStarted = false;
 	fScrollingStarted = false;
 	fTapStarted = false;
+	fTapTime = 0;
+	fTapDeltaX = 0;
+	fTapDeltaY = 0;
+	fTapClicks = 0;
+	fTapFingers = 0;
+	fTapdragStarted = false;
 	fValidEdgeMotion = false;
+	fLastEdgeMotion = 0;
+	fRestEdgeMotion = 0;
 	fDoubleClick = false;
+	fClickLastTime = 0;
+	fClickCount = 0;
+	fButtonsState = 0;
 }
 
 TouchpadMovement::~TouchpadMovement() {
