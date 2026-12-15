@@ -1986,6 +1986,31 @@ vmx_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.io.in = (qual & VMX_QUAL_IO_IN) != 0;
 	exit->u.io.port = __SHIFTOUT(qual, VMX_QUAL_IO_PORT);
 
+	if (!(qual & (VMX_QUAL_IO_STR | VMX_QUAL_IO_REP))) {
+		struct vmx_cpudata *cpudata = vcpu->cpudata;
+		uint8_t val;
+		int handled = 0;
+		uint64_t rax = cpudata->gprs[NVMM_X64_GPR_RAX];
+
+		if (exit->u.io.in) {
+			if (nvmm_vpic_handle_io(mach, exit->u.io.port, true, &val, 1) == 0) {
+				cpudata->gprs[NVMM_X64_GPR_RAX] = (rax & ~0xFFULL) | val;
+				handled = 1;
+			}
+		} else {
+			val = (uint8_t)rax;
+			if (nvmm_vpic_handle_io(mach, exit->u.io.port, false, &val, 1) == 0) {
+				handled = 1;
+			}
+		}
+
+		if (handled) {
+			vmx_inkernel_advance();
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return;
+		}
+	}
+
 	if (__SHIFTOUT(info, VMX_INFO_IO_ADRSIZE) == IO_ADRSIZE_64) {
 		exit->u.io.address_size = 8;
 	} else if (__SHIFTOUT(info, VMX_INFO_IO_ADRSIZE) == IO_ADRSIZE_32) {

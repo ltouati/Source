@@ -1319,6 +1319,32 @@ svm_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.io.in = (info & SVM_EXIT_IO_IN) != 0;
 	exit->u.io.port = __SHIFTOUT(info, SVM_EXIT_IO_PORT);
 
+	if (!(info & (SVM_EXIT_IO_STR | SVM_EXIT_IO_REP))) {
+		uint8_t val;
+		int handled = 0;
+		uint64_t rax = cpudata->vmcb->state.rax;
+
+		if (exit->u.io.in) {
+			if (nvmm_vpic_handle_io(mach, exit->u.io.port, true, &val, 1) == 0) {
+				cpudata->vmcb->state.rax = (rax & ~0xFFULL) | val;
+				handled = 1;
+			}
+		} else {
+			val = (uint8_t)rax;
+			if (nvmm_vpic_handle_io(mach, exit->u.io.port, false, &val, 1) == 0) {
+				handled = 1;
+			}
+		}
+
+		if (handled) {
+			cpudata->vmcb->state.rip = nextpc;
+			cpudata->vmcb->state.rflags &= ~PSL_RF;
+			cpudata->vmcb->ctrl.intr &= ~VMCB_CTRL_INTR_SHADOW;
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return;
+		}
+	}
+
 	if (__predict_true(svm_decode_assist)) {
 		OS_ASSERT(__SHIFTOUT(info, SVM_EXIT_IO_SEG) < 6);
 		exit->u.io.seg = __SHIFTOUT(info, SVM_EXIT_IO_SEG);
