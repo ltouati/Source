@@ -180,10 +180,20 @@ os_ipi_unicast(os_cpu_t *cpu, void (*func)(void *, int), void *arg)
 extern "C" void
 haiku_vcpu_kick(int hcpu)
 {
-	if (hcpu >= 0 && hcpu < smp_get_num_cpus() && hcpu != smp_get_current_cpu()) {
+	if (hcpu < 0 || hcpu >= smp_get_num_cpus())
+		return;
+
+	/*
+	 * Disable interrupts across the current-CPU check and smp_send_ici()
+	 * so this thread cannot migrate onto hcpu in between (which triggers
+	 * ASSERT(targetCPU != currentCPU) in smp_send_ici).
+	 */
+	cpu_status state = disable_interrupts();
+	if (hcpu != smp_get_current_cpu()) {
 		smp_send_ici((int32)hcpu, SMP_MSG_CALL_FUNCTION, 0, 0, 0, NULL,
 			SMP_MSG_FLAG_ASYNC);
 	}
+	restore_interrupts(state);
 }
 
 
@@ -419,11 +429,19 @@ os_vmspace_create(vaddr_t vmin, vaddr_t vmax)
 	typedef void (**callback_type)(void*);
 	if (nvmm_impl == &nvmm_x86_vmx) {
 		X86VMTranslationMapEPT *map = new(std::nothrow) X86VMTranslationMapEPT();
+		if (map == NULL) {
+			os_mem_free(ret, sizeof(os_vmspace_t));
+			return NULL;
+		}
 		map->SetFlushCallback((callback_type)&ret->pmap.pm_tlb_flush, &ret->pmap);
 		status = map->Init();
 		translationMap = map;
 	} else if (nvmm_impl == &nvmm_x86_svm) {
 		X86VMTranslationMapRVI *map = new(std::nothrow) X86VMTranslationMapRVI();
+		if (map == NULL) {
+			os_mem_free(ret, sizeof(os_vmspace_t));
+			return NULL;
+		}
 		map->SetFlushCallback((callback_type)&ret->pmap.pm_tlb_flush, &ret->pmap);
 		status = map->Init();
 		translationMap = map;
@@ -746,7 +764,7 @@ os_vmobj_unmap(os_vmmap_t *map, vaddr_t start, vaddr_t end, bool wired __unused)
 extern "C" status_t
 os_cpuset_init(os_cpuset_t **cpuset)
 {
-	*cpuset = new os_cpuset_t;
+	*cpuset = new(std::nothrow) os_cpuset_t;
 	if (*cpuset == NULL)
 		return B_NO_MEMORY;
 
@@ -757,7 +775,7 @@ os_cpuset_init(os_cpuset_t **cpuset)
 extern "C" void
 os_cpuset_destroy(os_cpuset_t *cpuset)
 {
-	free(cpuset);
+	delete cpuset;
 }
 
 
@@ -841,16 +859,27 @@ nvmm_control_hook(void *cookie, uint32 op, void *data, size_t len)
 {
 	len = IOCPARM_LEN(op);
 	BStackOrHeapArray<char, 128> kernel_data(len);
+	if (!kernel_data.IsValid())
+		return B_NO_MEMORY;
 
-	status_t status = user_memcpy(kernel_data, data, len);
-	if (status < 0)
-		return status;
+	if (len > 0) {
+		if ((op & IOC_IN) != 0) {
+			status_t status = user_memcpy(kernel_data, data, len);
+			if (status < 0)
+				return status;
+		} else {
+			memset(kernel_data, 0, len);
+		}
+	}
 
-	status_t ioctl_status = nvmm_ioctl((struct nvmm_owner *)cookie, op, kernel_data);
+	status_t ioctl_status = nvmm_ioctl((struct nvmm_owner *)cookie, op,
+		kernel_data);
 
-	status = user_memcpy(data, kernel_data, len);
-	if (status < 0)
-		return status;
+	if (len > 0 && (op & IOC_OUT) != 0) {
+		status_t status = user_memcpy(data, kernel_data, len);
+		if (status < 0)
+			return status;
+	}
 
 	return ioctl_status;
 }

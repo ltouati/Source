@@ -110,6 +110,7 @@ struct nvmm_machine {
 
 	/* Implementation-specific */
 	void *machdata;
+	os_spinlock_t irq_lock;
 	struct nvmm_vioapic *vioapic;
 	struct nvmm_vpic *vpic;
 	struct nvmm_vpit *vpit;
@@ -162,6 +163,7 @@ void nvmm_kill_machines(struct nvmm_owner *);
 int nvmm_vcpu_get(struct nvmm_machine *, nvmm_cpuid_t, struct nvmm_cpu **);
 void nvmm_vcpu_put(struct nvmm_cpu *);
 void nvmm_vcpu_kick(struct nvmm_cpu *);
+void nvmm_vcpu_kick_hcpu(int);
 
 #ifdef __HAIKU__
 void haiku_vcpu_kick(int hcpu);

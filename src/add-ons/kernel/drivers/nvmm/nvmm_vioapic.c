@@ -1,10 +1,15 @@
 /*
+ * SPDX-License-Identifier: MIT
  * Copyright (c) 2022 The Haiku Project
+ * Copyright (c) 2026 RenkuOS Contributors
  * All rights reserved.
  *
  * This code is part of the NVMM hypervisor.
  *
  * Distributed under the terms of the MIT License.
+ *
+ * Lock hierarchy:
+ *   vioapic->lock -> mach->irq_lock (never acquires vcpu->lock).
  */
 
 #ifndef __HAIKU__
@@ -13,112 +18,142 @@
 #include <sys/systm.h>
 #endif
 
+#include <errno.h>
+#include <string.h>
+
 #include "nvmm.h"
 #include "nvmm_internal.h"
 #include "nvmm_irqchip.h"
 #include "nvmm_ioctl.h"
 
-
-
-static void
-nvmm_vioapic_inject(struct nvmm_machine *mach, uint64_t rte)
+struct nvmm_vioapic *
+nvmm_vioapic_create(struct nvmm_machine *mach)
 {
-	struct nvmm_cpu *vcpu;
-	uint8_t vector = __SHIFTOUT(rte, VIOAPIC_RTE_VECTOR);
-	uint8_t dest = __SHIFTOUT(rte, VIOAPIC_RTE_DEST);
-	uint8_t dest_mode = __SHIFTOUT(rte, VIOAPIC_RTE_DESTMODE);
-	int i;
+	struct nvmm_vioapic *vioapic;
 
-	/*
-	 * Simple single-CPU / lowest-ID targeting for now.
-	 * TODO: Implement full logical/physical destination logic.
-	 */
-	for (i = 0; i < NVMM_MAX_VCPUS; i++) {
-		bool match = false;
+	(void)mach;
 
-		if (nvmm_vcpu_get(mach, i, &vcpu) != 0)
-			continue;
+	vioapic = os_mem_zalloc(sizeof(*vioapic));
+	if (vioapic == NULL)
+		return NULL;
 
-		/*
-		 * Check destination. 
-		 */
-		if (dest_mode == 0) {
-			/* Physical Mode: dest is APIC ID (assume CPU ID) */
-			if (vcpu->cpuid == dest)
-				match = true;
-		} else {
-			/* Logical Mode: dest is bitmask (Flat Model assumption) */
-			if (dest & (1 << (vcpu->cpuid & 0x7))) // Only 8 CPUs in flat model usually
-				match = true;
-            // Fallback for >8 CPUs or Cluster model? 
-            // For now, Haiku/Linux on small VMs use Flat.
-            // Also handle raw dest if it matches?
-            if (dest == 0xFF) match = true; // Broadcast
-		}
+	vioapic->present = true;
+	for (int i = 0; i < VIOAPIC_RTE_CNT; i++)
+		vioapic->rtes[i] = VIOAPIC_RTE_MASK;
+	os_spinlock_init(&vioapic->lock);
 
-		if (match) {
-			/*
-			 * nvmm_vcpu_get() has already locked the VCPU.
-			 */
-			nvmm_vlapic_set_irr(vcpu, vector);
-			
-			nvmm_vcpu_put(vcpu); /* Unlocks VCPU */
-			break; 
-		}
+	return vioapic;
+}
 
-		nvmm_vcpu_put(vcpu);
-	}
+void
+nvmm_vioapic_destroy(struct nvmm_vioapic *vioapic)
+{
+	if (vioapic == NULL)
+		return;
+
+	os_spinlock_destroy(&vioapic->lock);
+	os_mem_free(vioapic, sizeof(*vioapic));
 }
 
 static void
-nvmm_vioapic_write(struct nvmm_machine *mach, struct nvmm_vioapic *vioapic, uint32_t val)
+nvmm_vioapic_inject(struct nvmm_machine *mach, struct nvmm_cpu *cur_vcpu,
+    uint64_t rte)
+{
+	uint8_t vector = (uint8_t)(rte & NVMM_VIOAPIC_RTE_VECTOR_MASK);
+	uint8_t dest = (uint8_t)(rte >> NVMM_VIOAPIC_RTE_DEST_SHIFT);
+	uint8_t dest_mode = (rte & NVMM_VIOAPIC_RTE_DESTMODE) ? 1U : 0U;
+	int16_t kicks[NVMM_MAX_VCPUS];
+	size_t nkicks = 0;
+	os_irq_state_t irq_st;
+
+	if (mach == NULL || vector < 16U)
+		return;
+
+	os_spinlock_lock(&mach->irq_lock, irq_st);
+	for (nvmm_cpuid_t i = 0; i < NVMM_MAX_VCPUS; i++) {
+		struct nvmm_cpu *target = &mach->cpus[i];
+
+		if (!target->present || target->vlapic == NULL ||
+		    !target->vlapic->present || target->vlapic->dying) {
+			continue;
+		}
+
+		if (!nvmm_vioapic_dest_matches(dest, dest_mode, i))
+			continue;
+
+		nvmm_vlapic_set_irr_locked(target->vlapic, vector);
+
+		if (cur_vcpu == NULL || i != cur_vcpu->cpuid) {
+			int hcpu = __atomic_load_n(&target->hcpu_last,
+			    __ATOMIC_ACQUIRE);
+			if (hcpu >= 0 && hcpu <= INT16_MAX)
+				kicks[nkicks++] = (int16_t)hcpu;
+		}
+
+		/* Physical unicast targets a single APIC ID. */
+		if (dest_mode == 0U && dest != 0xFFU)
+			break;
+	}
+	os_spinlock_unlock(&mach->irq_lock, irq_st);
+
+	for (size_t k = 0; k < nkicks; k++)
+		nvmm_vcpu_kick_hcpu(kicks[k]);
+}
+
+static bool
+nvmm_vioapic_write_locked(struct nvmm_vioapic *vioapic, uint32_t val,
+    uint64_t *inject_rte)
 {
 	uint32_t reg = vioapic->ioregsel;
-	uint64_t *rte;
-	int idx;
+
+	*inject_rte = 0;
 
 	if (reg == VIOAPIC_REG_ID) {
-		/* ID modification not supported in this stub */
-	} else if (reg >= VIOAPIC_REG_RTE_BASE && 
-	           reg < VIOAPIC_REG_RTE_BASE + (VIOAPIC_RTE_CNT * 2)) {
-		idx = (reg - VIOAPIC_REG_RTE_BASE) / 2;
-		rte = &vioapic->rtes[idx];
+		vioapic->id = val & 0x0F000000U;
+		return false;
+	}
 
-		if (reg & 1) {
-			// Upper 32 bits
-			*rte &= 0xFFFFFFFFULL;
-			*rte |= ((uint64_t)val << 32);
-			// dprintf("NVMM: VIOAPIC write RTE[%d] upper: %08x -> %016lx\n", idx, val, *rte);
-		} else {
-			// Lower 32 bits, preserve upper AND Remote IRR bit
-			uint64_t remote_irr = (*rte & VIOAPIC_RTE_REMOTE_IRR);
-			uint32_t upper = (*rte >> 32);
-			*rte = ((uint64_t)val & ~VIOAPIC_RTE_REMOTE_IRR) | ((uint64_t)upper << 32) | remote_irr;
-			// dprintf("NVMM: VIOAPIC write RTE[%d] lower: %08x -> %016lx\n", idx, val, *rte);
+	if (reg >= VIOAPIC_REG_RTE_BASE &&
+	    reg < VIOAPIC_REG_RTE_BASE + (VIOAPIC_RTE_CNT * 2)) {
+		uint8_t idx = (uint8_t)((reg - VIOAPIC_REG_RTE_BASE) / 2U);
+		uint64_t *rte = &vioapic->rtes[idx];
+
+		if ((reg & 1U) != 0) {
+			*rte = (*rte & 0xFFFFFFFFULL) | ((uint64_t)val << 32);
+			return false;
+		}
+
+		bool should_inject = false;
+		bool pin_high = (vioapic->irr & (1U << idx)) != 0;
+		*rte = nvmm_vioapic_rte_write_lo(*rte, val, pin_high,
+		    &should_inject);
+		if (should_inject) {
+			*inject_rte = *rte;
+			return true;
 		}
 	}
+
+	return false;
 }
 
 static uint32_t
-nvmm_vioapic_read(struct nvmm_vioapic *vioapic)
+nvmm_vioapic_read_locked(const struct nvmm_vioapic *vioapic)
 {
 	uint32_t reg = vioapic->ioregsel;
-	int idx;
 
-	if (reg == VIOAPIC_REG_ID) {
-		return 0x00000000; // ID 0
-	} else if (reg == VIOAPIC_REG_VER) {
-		return 0x00170020; // Version 0x20, Max RTE 23 (0x17)
-	} else if (reg == VIOAPIC_REG_ARB) {
+	if (reg == VIOAPIC_REG_ID)
+		return vioapic->id;
+	if (reg == VIOAPIC_REG_VER)
+		return 0x00170020U;	/* Version 0x20, Max RTE 23 (0x17) */
+	if (reg == VIOAPIC_REG_ARB)
 		return 0;
-	} else if (reg >= VIOAPIC_REG_RTE_BASE && 
-	           reg < VIOAPIC_REG_RTE_BASE + (VIOAPIC_RTE_CNT * 2)) {
-		idx = (reg - VIOAPIC_REG_RTE_BASE) / 2;
-		if (reg & 1) {
+
+	if (reg >= VIOAPIC_REG_RTE_BASE &&
+	    reg < VIOAPIC_REG_RTE_BASE + (VIOAPIC_RTE_CNT * 2)) {
+		uint8_t idx = (uint8_t)((reg - VIOAPIC_REG_RTE_BASE) / 2U);
+		if ((reg & 1U) != 0)
 			return (uint32_t)(vioapic->rtes[idx] >> 32);
-		} else {
-			return (uint32_t)vioapic->rtes[idx];
-		}
+		return (uint32_t)vioapic->rtes[idx];
 	}
 
 	return 0;
@@ -128,43 +163,69 @@ int
 nvmm_vioapic_handle_mmio(struct nvmm_machine *mach, gpaddr_t gpa, bool is_write,
     void *data, size_t size)
 {
-	struct nvmm_vioapic *vioapic = mach->vioapic;
-	uint64_t offset = gpa - VIOAPIC_BASE;
-	uint32_t val;
+	struct nvmm_vioapic *vioapic;
+	os_irq_state_t st;
+	uint64_t offset;
+	uint32_t val = 0;
+	uint32_t out = 0;
+	uint64_t inject_rte = 0;
+	bool should_inject = false;
 
-	if (vioapic == NULL || !vioapic->present)
-		return -1;
+	if (mach == NULL || mach->vioapic == NULL || !mach->vioapic->present ||
+	    data == NULL) {
+		return EINVAL;
+	}
 
-	if (size != 4 || (offset & 3) != 0)
+	if (gpa < VIOAPIC_BASE || size != 4)
 		return EINVAL;
 
-	val = *(uint32_t *)data;
+	offset = gpa - VIOAPIC_BASE;
+	if ((offset & 3) != 0)
+		return EINVAL;
 
-	os_mtx_lock(&vioapic->lock);
+	if (is_write)
+		memcpy(&val, data, sizeof(val));
 
+	vioapic = mach->vioapic;
+
+	if (offset == VIOAPIC_EOIR) {
+		if (is_write)
+			nvmm_vioapic_eoi(mach, NULL, (uint8_t)(val & 0xFFU));
+		else
+			memcpy(data, &out, sizeof(out));
+		return 0;
+	}
+
+	os_spinlock_lock(&vioapic->lock, st);
 	switch (offset) {
 	case VIOAPIC_IOREGSEL:
-		if (is_write) {
+		if (is_write)
 			vioapic->ioregsel = val;
-		} else {
-			*(uint32_t *)data = vioapic->ioregsel;
-		}
+		else
+			out = vioapic->ioregsel;
 		break;
 
 	case VIOAPIC_IOWIN:
 		if (is_write) {
-			nvmm_vioapic_write(mach, vioapic, val);
+			should_inject = nvmm_vioapic_write_locked(vioapic, val,
+			    &inject_rte);
 		} else {
-			*(uint32_t *)data = nvmm_vioapic_read(vioapic);
+			out = nvmm_vioapic_read_locked(vioapic);
 		}
 		break;
-	
-	default:
-		os_mtx_unlock(&vioapic->lock);
-		return -1;
-	}
 
-	os_mtx_unlock(&vioapic->lock);
+	default:
+		os_spinlock_unlock(&vioapic->lock, st);
+		return EINVAL;
+	}
+	os_spinlock_unlock(&vioapic->lock, st);
+
+	if (!is_write)
+		memcpy(data, &out, sizeof(out));
+
+	if (should_inject)
+		nvmm_vioapic_inject(mach, NULL, inject_rte);
+
 	return 0;
 }
 
@@ -172,114 +233,91 @@ int
 nvmm_vioapic_ioctl(struct nvmm_machine *mach, unsigned long cmd, void *data)
 {
 	struct nvmm_ioc_ioapic_ctrl *args = data;
-	struct nvmm_vioapic *vioapic = mach->vioapic;
+	struct nvmm_vioapic *vioapic;
+	os_irq_state_t st;
+	uint64_t inject_rte = 0;
+	bool should_inject = false;
 
-	if (cmd != NVMM_IOC_IOAPIC_CTRL)
+	if (cmd != NVMM_IOC_IOAPIC_CTRL || args == NULL)
 		return EINVAL;
 
-	if (vioapic == NULL || !vioapic->present)
+	if (mach == NULL || mach->vioapic == NULL || !mach->vioapic->present)
 		return EINVAL;
 
-	os_mtx_lock(&vioapic->lock);
-
-	if (args->write) {
-		// Temporarily save current regsel
-		uint32_t old_regsel = vioapic->ioregsel;
-		
-		vioapic->ioregsel = args->reg;
-		nvmm_vioapic_write(mach, vioapic, (uint32_t)args->val);
-		
-		vioapic->ioregsel = old_regsel;
-	} else {
-		uint32_t old_regsel = vioapic->ioregsel;
-		
-		vioapic->ioregsel = args->reg;
-		args->val = nvmm_vioapic_read(vioapic);
-		
-		vioapic->ioregsel = old_regsel;
+	if (args->write && args->reg == VIOAPIC_EOIR) {
+		nvmm_vioapic_eoi(mach, NULL, (uint8_t)(args->val & 0xFFU));
+		return 0;
 	}
 
-	os_mtx_unlock(&vioapic->lock);
+	vioapic = mach->vioapic;
+	os_spinlock_lock(&vioapic->lock, st);
+	uint32_t old_regsel = vioapic->ioregsel;
+	vioapic->ioregsel = args->reg;
+	if (args->write) {
+		should_inject = nvmm_vioapic_write_locked(vioapic,
+		    (uint32_t)args->val, &inject_rte);
+	} else {
+		args->val = nvmm_vioapic_read_locked(vioapic);
+	}
+	vioapic->ioregsel = old_regsel;
+	os_spinlock_unlock(&vioapic->lock, st);
+
+	if (should_inject)
+		nvmm_vioapic_inject(mach, NULL, inject_rte);
+
 	return 0;
 }
 
 int
 nvmm_vioapic_set_irq(struct nvmm_machine *mach, int irq, bool level)
 {
-	struct nvmm_vioapic *vioapic = mach->vioapic;
-	uint64_t rte;
+	struct nvmm_vioapic *vioapic;
+	os_irq_state_t st;
+	uint64_t inject_rte = 0;
+	bool should_inject;
 
-	if (vioapic == NULL || !vioapic->present)
-		return -1;
+	if (mach == NULL || mach->vioapic == NULL || !mach->vioapic->present)
+		return EINVAL;
 
 	if (irq < 0 || irq >= VIOAPIC_RTE_CNT)
-		return -1;
+		return EINVAL;
 
-	os_mtx_lock(&vioapic->lock);
-	
-	rte = vioapic->rtes[irq];
-	
-	/*
-	 * If masked, ignore.
-	 */
-	if (rte & VIOAPIC_RTE_MASK) {
-		// dprintf("NVMM: VIOAPIC irq %d masked\n", irq);
-		os_mtx_unlock(&vioapic->lock);
-		return 0;
-	}
+	vioapic = mach->vioapic;
+	os_spinlock_lock(&vioapic->lock, st);
+	should_inject = nvmm_vioapic_set_irq_eval(&vioapic->rtes[irq],
+	    &vioapic->irr, (uint8_t)irq, level);
+	if (should_inject)
+		inject_rte = vioapic->rtes[irq];
+	os_spinlock_unlock(&vioapic->lock, st);
 
-	/*
-	 * If level-triggered and Remote IRR is set, the interrupt is already
-	 * pending in the guest and not yet EOI'd. Avoid re-injection.
-	 */
-	if ((rte & VIOAPIC_RTE_TRIGMODE) && (rte & VIOAPIC_RTE_REMOTE_IRR)) {
-		// dprintf("NVMM: VIOAPIC irq %d level suppressed (Remote IRR set)\n", irq);
-		os_mtx_unlock(&vioapic->lock);
-		return 0;
-	}
-
-	/*
-	 * For now, we inject on level assert (used for PIT Edge logic in VMM userspace).
-	 */
-	if (level) {
-		// dprintf("NVMM: VIOAPIC irq %d assert (rte=%016lx)\n", irq, rte);
-		
-		if (rte & VIOAPIC_RTE_TRIGMODE) {
-			/* Set Remote IRR for level interrupts */
-			vioapic->rtes[irq] |= VIOAPIC_RTE_REMOTE_IRR;
-		}
-
-		os_mtx_unlock(&vioapic->lock);
-		nvmm_vioapic_inject(mach, rte);
-		return 0;
-	}
-
-	os_mtx_unlock(&vioapic->lock);
+	if (should_inject)
+		nvmm_vioapic_inject(mach, NULL, inject_rte);
 
 	return 0;
 }
 
 void
-nvmm_vioapic_eoi(struct nvmm_machine *mach, uint8_t vector)
+nvmm_vioapic_eoi(struct nvmm_machine *mach, struct nvmm_cpu *cur_vcpu,
+    uint8_t vector)
 {
-	struct nvmm_vioapic *vioapic = mach->vioapic;
-	int i;
+	struct nvmm_vioapic *vioapic;
+	os_irq_state_t st;
+	uint64_t reinject[VIOAPIC_RTE_CNT];
+	int nreinject = 0;
 
-	if (vioapic == NULL || !vioapic->present)
+	if (mach == NULL || mach->vioapic == NULL || !mach->vioapic->present)
 		return;
 
-	os_mtx_lock(&vioapic->lock);
-
-	for (i = 0; i < VIOAPIC_RTE_CNT; i++) {
-		uint64_t *rte = &vioapic->rtes[i];
-
-		if ((__SHIFTOUT(*rte, VIOAPIC_RTE_VECTOR) == vector) &&
-		    (*rte & VIOAPIC_RTE_TRIGMODE)) {
-			/* Clear Remote IRR */
-			*rte &= ~VIOAPIC_RTE_REMOTE_IRR;
-			// dprintf("NVMM: VIOAPIC EOI vector %u, cleared Remote IRR for IRQ %d\n", vector, i);
+	vioapic = mach->vioapic;
+	os_spinlock_lock(&vioapic->lock, st);
+	for (uint8_t i = 0; i < VIOAPIC_RTE_CNT; i++) {
+		if (nvmm_vioapic_eoi_eval(&vioapic->rtes[i], vioapic->irr,
+		    i, vector)) {
+			reinject[nreinject++] = vioapic->rtes[i];
 		}
 	}
+	os_spinlock_unlock(&vioapic->lock, st);
 
-	os_mtx_unlock(&vioapic->lock);
+	for (int i = 0; i < nreinject; i++)
+		nvmm_vioapic_inject(mach, cur_vcpu, reinject[i]);
 }
