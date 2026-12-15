@@ -639,6 +639,29 @@ nvmm_vlapic_write(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
 }
 
 int
+nvmm_vlapic_msi(struct nvmm_machine *mach, uint64_t addr, uint32_t data)
+{
+	struct nvmm_ioc_vlapic_msi args;
+	int ret;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.addr = addr;
+	args.data = data;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_VLAPIC_MSI, &args);
+	if (ret == -1)
+		return -1;
+
+	return 0;
+}
+
+int
 nvmm_vioapic_read(struct nvmm_machine *mach, uint32_t reg, uint64_t *val)
 {
 	struct nvmm_ioc_ioapic_ctrl args;
