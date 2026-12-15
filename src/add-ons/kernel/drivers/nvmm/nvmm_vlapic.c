@@ -496,8 +496,9 @@ nvmm_vlapic_handle_mmio(struct nvmm_cpu *vcpu, gpaddr_t gpa, bool is_write,
 				have_eoi = true;
 			}
 			os_spinlock_unlock(&vlapic->lock, st);
-			(void)eoi_vec;
-			(void)have_eoi;
+
+			if (have_eoi)
+				nvmm_vioapic_eoi(vcpu->mach, vcpu, eoi_vec);
 		}
 		break;
 
