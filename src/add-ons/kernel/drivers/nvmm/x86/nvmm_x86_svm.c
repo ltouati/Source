@@ -30,6 +30,7 @@
 #include "../nvmm_internal.h"
 #include "../nvmm_irqchip.h"
 #include "nvmm_x86_internal.h"
+#include "nvmm_x86_logic.h"
 
 void svm_vmrun(paddr_t, uint64_t *, void *);
 
