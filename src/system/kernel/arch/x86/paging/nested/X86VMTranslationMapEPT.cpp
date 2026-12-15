@@ -167,6 +167,8 @@ X86VMTranslationMapEPT::Flush()
 
 	if (fFlushCallback != NULL && *fFlushCallback != NULL)
 		(*fFlushCallback)(fFlushCallbackArg);
+
+	fInvalidPagesCount = 0;
 }
 
 
@@ -438,8 +440,70 @@ status_t
 X86VMTranslationMapEPT::Protect(addr_t start, addr_t end, uint32 attributes,
 	uint32 memoryType)
 {
-	ASSERT_UNREACHABLE();
-	return B_ERROR;
+	start = ROUNDDOWN(start, B_PAGE_SIZE);
+	if (start >= end)
+		return B_OK;
+
+	TRACE("X86VMTranslationMapEPT::Protect(%#" B_PRIxADDR ", %#" B_PRIxADDR
+		", %#" B_PRIx32 ")\n", start, end, attributes);
+
+	uint64 newProtectionFlags = 0;
+	if ((attributes & B_WRITE_AREA) != 0)
+		newProtectionFlags |= EPT_PTE_WRITABLE;
+	if ((attributes & B_EXECUTE_AREA) != 0)
+		newProtectionFlags |= EPT_PTE_EXECUTABLE;
+
+	uint64 newMemoryTypeFlags =
+		X86PagingMethodEPT::MemoryTypeToPageTableEntryFlags(memoryType);
+
+	ThreadCPUPinner pinner(thread_get_current_thread());
+
+	do {
+		uint64* pageTable = X86PagingMethodEPT::PageTableForAddress(
+			fPagingStructures->VirtualPMLTop(), start, fIsKernelMap, false,
+			NULL, fPageMapper, fMapCount);
+		if (pageTable == NULL) {
+			// Move on to the next page table.
+			start = ROUNDUP(start + 1, k64BitPageTableRange);
+			continue;
+		}
+
+		for (uint32 index = start / B_PAGE_SIZE % k64BitTableEntryCount;
+				index < k64BitTableEntryCount && start < end;
+				index++, start += B_PAGE_SIZE) {
+			uint64 entry = pageTable[index];
+			if ((entry & EPT_PTE_PRESENT) == 0)
+				continue;
+
+			TRACE("X86VMTranslationMapEPT::Protect(): protect page %#"
+				B_PRIxADDR "\n", start);
+
+			// Update protection and memory type atomically while preserving
+			// the physical address, accessed, and dirty bits.
+			uint64 oldEntry;
+			uint64 newEntry;
+			while (true) {
+				newEntry = (entry & ~(EPT_PTE_PROTECTION_MASK
+						| EPT_PTE_MEMORY_TYPE_MASK))
+					| newProtectionFlags | newMemoryTypeFlags;
+				oldEntry = X86PagingMethodEPT::TestAndSetTableEntry(
+					&pageTable[index], newEntry, entry);
+				if (oldEntry == entry)
+					break;
+				entry = oldEntry;
+				if ((entry & EPT_PTE_PRESENT) == 0)
+					break;
+			}
+
+			if ((oldEntry & EPT_PTE_PRESENT) != 0
+				&& ((oldEntry & EPT_PTE_ACCESSED) != 0
+					|| newEntry != oldEntry)) {
+				InvalidatePage(start);
+			}
+		}
+	} while (start != 0 && start < end);
+
+	return B_OK;
 }
 
 

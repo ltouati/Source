@@ -64,6 +64,8 @@ X86VMTranslationMapRVI::Flush()
 
 	if (fFlushCallback != NULL && *fFlushCallback != NULL)
 		(*fFlushCallback)(fFlushCallbackArg);
+
+	fInvalidPagesCount = 0;
 }
 
 
@@ -83,6 +85,9 @@ status_t
 X86VMTranslationMapRVI::Protect(addr_t start, addr_t end, uint32 attributes,
 	uint32 memoryType)
 {
-	ASSERT_UNREACHABLE();
-	return B_ERROR;
+	// Match Map(): always allow execution so NX is not set on guest pages.
+	attributes |= B_EXECUTE_AREA;
+
+	return X86VMTranslationMap64Bit::Protect(start, end, attributes,
+		memoryType);
 }
