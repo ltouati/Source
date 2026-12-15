@@ -251,6 +251,12 @@ nvmm_machine_create(struct nvmm_owner *owner,
 		goto fail_vioapic;
 	}
 
+	mach->vpic = nvmm_vpic_create(mach);
+	if (mach->vpic == NULL) {
+		error = ENOMEM;
+		goto fail_vpic;
+	}
+
 	(*nvmm_impl->machine_create)(mach);
 
 	args->machid = mach->machid;
@@ -258,6 +264,9 @@ nvmm_machine_create(struct nvmm_owner *owner,
 
 	return 0;
 
+fail_vpic:
+	nvmm_vioapic_destroy(mach->vioapic);
+	mach->vioapic = NULL;
 fail_vioapic:
 	os_vmobj_rel(mach->commvmobj);
 	mach->commvmobj = NULL;
@@ -291,6 +300,10 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 	}
 
 	/* Free remaining IRQ chips */
+	if (mach->vpic != NULL) {
+		nvmm_vpic_destroy(mach->vpic);
+		mach->vpic = NULL;
+	}
 	if (mach->vioapic != NULL) {
 		nvmm_vioapic_destroy(mach->vioapic);
 		mach->vioapic = NULL;
@@ -1118,6 +1131,38 @@ nvmm_ioapic_set_irq(struct nvmm_owner *owner, struct nvmm_ioc_irq_line *args)
 }
 
 static int
+nvmm_pic_ctrl(struct nvmm_owner *owner, struct nvmm_ioc_pic_ctrl *args)
+{
+	struct nvmm_machine *mach;
+	int error;
+
+	error = nvmm_machine_get(owner, args->machid, &mach, false);
+	if (error)
+		return error;
+
+	error = nvmm_vpic_ioctl(mach, NVMM_IOC_PIC_CTRL, args);
+
+	nvmm_machine_put(mach);
+	return error;
+}
+
+static int
+nvmm_pic_set_irq(struct nvmm_owner *owner, struct nvmm_ioc_irq_line *args)
+{
+	struct nvmm_machine *mach;
+	int error;
+
+	error = nvmm_machine_get(owner, args->machid, &mach, false);
+	if (error)
+		return error;
+
+	error = nvmm_vpic_set_irq(mach, args->irq, args->level != 0);
+
+	nvmm_machine_put(mach);
+	return error;
+}
+
+static int
 nvmm_vlapic_msi_ioctl(struct nvmm_owner *owner,
     struct nvmm_ioc_vlapic_msi *args)
 {
@@ -1176,8 +1221,12 @@ nvmm_ioctl(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		return nvmm_lapic_ctrl(owner, data);
 	case NVMM_IOC_IOAPIC_CTRL:
 		return nvmm_ioapic_ctrl(owner, data);
+	case NVMM_IOC_PIC_CTRL:
+		return nvmm_pic_ctrl(owner, data);
 	case NVMM_IOC_IOAPIC_SET_IRQ:
 		return nvmm_ioapic_set_irq(owner, data);
+	case NVMM_IOC_PIC_SET_IRQ:
+		return nvmm_pic_set_irq(owner, data);
 	case NVMM_IOC_VLAPIC_MSI:
 		return nvmm_vlapic_msi_ioctl(owner, data);
 	default:
