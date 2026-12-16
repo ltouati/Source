@@ -100,7 +100,8 @@ class TBarWindow;
 class BarTeamInfo {
 public:
 									BarTeamInfo(BList* teams, uint32 flags,
-										char* sig, char* name, BBitmap* icon = NULL);
+										char* sig, char* name, BBitmap* icon = NULL,
+										BBitmap* customIcon = NULL);
 									BarTeamInfo(const BarTeamInfo &info);
 									~BarTeamInfo();
 
@@ -113,6 +114,7 @@ public:
 			char*					sig;
 			char*					name;
 			BBitmap*				icon;
+			BBitmap*				customIcon;
 			BBitmap*				iconCache[kIconCacheCount];
 };
 
@@ -162,7 +164,8 @@ public:
 
 private:
 			void					AddTeam(team_id team, uint32 flags,
-										const char* sig, entry_ref*);
+										const char* sig, entry_ref*,
+										BBitmap* customIcon = NULL);
 			void					RemoveTeam(team_id);
 
 			void					InitSettings();
