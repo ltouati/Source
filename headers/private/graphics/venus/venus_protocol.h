@@ -1,0 +1,373 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ */
+
+#ifndef _RENKU_VENUS_PROTOCOL_H_
+#define _RENKU_VENUS_PROTOCOL_H_
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(__cplusplus)
+#define VENUS_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#else
+#define VENUS_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#endif
+
+/* -------------------------------------------------------------------------- */
+/* Portable Wire & API Status Codes (OS-independent across RenkuOS & Linux)   */
+/* -------------------------------------------------------------------------- */
+
+#define VENUS_OK			0
+#define VENUS_ERR_PERM			(-1)
+#define VENUS_ERR_NOENT			(-2)
+#define VENUS_ERR_IO			(-5)
+#define VENUS_ERR_AGAIN			(-11)
+#define VENUS_ERR_NOMEM			(-12)
+#define VENUS_ERR_ACCES			(-13)
+#define VENUS_ERR_FAULT			(-14)
+#define VENUS_ERR_INVALID		(-22)
+#define VENUS_ERR_NOSPC			(-28)
+#define VENUS_ERR_PIPE			(-32)
+#define VENUS_ERR_NAMETOOLONG		(-36)
+#define VENUS_ERR_NOSYS			(-38)
+#define VENUS_ERR_NOEXEC		(-8)
+#define VENUS_ERR_PROTO			(-71)
+#define VENUS_ERR_OVERFLOW		(-75)
+#define VENUS_ERR_MSGSIZE		(-90)
+#define VENUS_ERR_PROTONOSUPPORT	(-93)
+#define VENUS_ERR_NOTSUP		(-95)
+#define VENUS_ERR_NOBUFS		(-105)
+#define VENUS_ERR_TIMEDOUT		(-110)
+
+static inline const char *
+venus_strerror(int status)
+{
+	switch (status) {
+		case VENUS_OK: return "OK";
+		case VENUS_ERR_PERM: return "operation not permitted";
+		case VENUS_ERR_NOENT: return "no such file or entry";
+		case VENUS_ERR_IO: return "I/O error";
+		case VENUS_ERR_NOEXEC: return "invalid executable format";
+		case VENUS_ERR_AGAIN: return "resource temporarily unavailable";
+		case VENUS_ERR_NOMEM: return "out of memory";
+		case VENUS_ERR_ACCES: return "permission denied";
+		case VENUS_ERR_FAULT: return "bad address";
+		case VENUS_ERR_INVALID: return "invalid argument";
+		case VENUS_ERR_NOSPC: return "no space left";
+		case VENUS_ERR_PIPE: return "broken pipe";
+		case VENUS_ERR_NAMETOOLONG: return "name too long";
+		case VENUS_ERR_NOSYS: return "function not implemented";
+		case VENUS_ERR_PROTO: return "protocol error";
+		case VENUS_ERR_OVERFLOW: return "value overflow";
+		case VENUS_ERR_MSGSIZE: return "message too long";
+		case VENUS_ERR_PROTONOSUPPORT: return "protocol version not supported";
+		case VENUS_ERR_NOTSUP: return "operation not supported";
+		case VENUS_ERR_NOBUFS: return "no buffer space available";
+		case VENUS_ERR_TIMEDOUT: return "connection timed out";
+		default: return "unknown error";
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* PCI Device Identity & BAR0 MMIO Register Map                               */
+/* -------------------------------------------------------------------------- */
+
+#define RENKU_VENUS_PCI_VENDOR_ID	0x1B36U
+#define RENKU_VENUS_PCI_DEVICE_ID	0x5645U	/* "VE" */
+#define RENKU_VENUS_PCI_SUBSYS_VID	0x1B36U
+#define RENKU_VENUS_PCI_SUBSYS_ID	0x0001U
+#define RENKU_VENUS_PCI_CLASS_CODE	0x038000U /* Display: Other */
+#define RENKU_VENUS_PCI_REVISION	0x01U
+
+#define VENUS_SHM_MAGIC			0x554E4556U	/* "VENU" */
+#define VENUS_MSG_MAGIC			0x47534D56U	/* "VMSG" */
+#define VENUS_PROTOCOL_VERSION		1U
+
+#define VENUS_BAR0_SIZE			0x1000U		/* 4 KiB MMIO */
+#define VENUS_DEFAULT_SHM_SIZE		(64ULL * 1024ULL * 1024ULL)
+
+/* BAR0 MMIO Register Offsets */
+#define VENUS_REG_MAGIC			0x000U	/* R:  VENUS_SHM_MAGIC */
+#define VENUS_REG_VERSION		0x004U	/* R:  VENUS_PROTOCOL_VERSION */
+#define VENUS_REG_STATUS		0x008U	/* RW: VENUS_STATUS_* */
+#define VENUS_REG_FEATURES		0x00CU	/* R:  VENUS_FEAT_* */
+#define VENUS_REG_SHM_GPA_LO		0x010U	/* R:  BAR2 GPA [31:0] */
+#define VENUS_REG_SHM_GPA_HI		0x014U	/* R:  BAR2 GPA [63:32] */
+#define VENUS_REG_SHM_SIZE_LO		0x018U	/* R:  SHM size [31:0] */
+#define VENUS_REG_SHM_SIZE_HI		0x01CU	/* R:  SHM size [63:32] */
+#define VENUS_REG_DOORBELL_G2H		0x020U	/* W:  Guest -> Host wakeup */
+#define VENUS_REG_DOORBELL_H2G_ACK	0x024U	/* W:  Ack H2G IRQ */
+#define VENUS_REG_IRQ_STATUS		0x028U	/* R:  Pending IRQ bits */
+#define VENUS_REG_IRQ_MASK		0x02CU	/* RW: Enabled IRQ bits */
+
+#define VENUS_STATUS_HOST_READY		(1U << 0)
+#define VENUS_STATUS_GUEST_READY	(1U << 1)
+#define VENUS_STATUS_ERROR		(1U << 2)
+#define VENUS_STATUS_RESET		(1U << 3)
+
+#define VENUS_IRQ_H2G_RING		(1U << 0)
+
+/* Negotiated Feature Bits */
+#define VENUS_FEAT_VIRGL_VENUS		(1U << 0) /* virglrenderer Venus active */
+#define VENUS_FEAT_VULKAN_DIRECT	(1U << 1) /* direct Vulkan/lavapipe */
+#define VENUS_FEAT_BLOB_ZERO_COPY	(1U << 2) /* zero-copy SHM blobs */
+#define VENUS_FEAT_TIMELINE_FENCE	(1U << 3) /* async fence events */
+#define VENUS_FEAT_PRESENT_BLIT		(1U << 4) /* Mode-A present blit */
+#define VENUS_FEAT_MSI			(1U << 5) /* PCI MSI delivery */
+
+/* Default Ring Sizes (must be powers of two, page-aligned) */
+#define VENUS_SHM_HEADER_SIZE		4096U
+#define VENUS_DEFAULT_RING_SIZE		(256U * 1024U)
+#define VENUS_MAX_MSG_PAYLOAD		(60U * 1024U)
+
+/* -------------------------------------------------------------------------- */
+/* Wire Protocol Opcodes                                                      */
+/* -------------------------------------------------------------------------- */
+
+enum venus_opcode {
+	/* Host -> Guest commands */
+	VENUS_CMD_HELLO			= 0x0001,
+	VENUS_CMD_GET_CAPSET		= 0x0002,
+	VENUS_CMD_CTX_CREATE		= 0x0003,
+	VENUS_CMD_CTX_DESTROY		= 0x0004,
+	VENUS_CMD_BLOB_CREATE		= 0x0005,
+	VENUS_CMD_BLOB_DESTROY		= 0x0006,
+	VENUS_CMD_BLOB_ATTACH		= 0x0007,
+	VENUS_CMD_BLOB_DETACH		= 0x0008,
+	VENUS_CMD_SUBMIT_CS		= 0x0009,
+	VENUS_CMD_FENCE_CREATE		= 0x000A,
+	VENUS_CMD_PRESENT_BLIT		= 0x000B,
+	VENUS_CMD_PING			= 0x000C,
+
+	/* Guest -> Host replies & asynchronous events */
+	VENUS_RSP_BASE			= 0x8000,
+	VENUS_RSP_HELLO			= 0x8001,
+	VENUS_RSP_GET_CAPSET		= 0x8002,
+	VENUS_RSP_GENERIC		= 0x8003,
+	VENUS_RSP_PRESENT_BLIT		= 0x800B,
+	VENUS_RSP_PONG			= 0x800C,
+
+	VENUS_EVT_FENCE_SIGNAL		= 0x9001,
+	VENUS_EVT_GUEST_SHUTDOWN	= 0x9002,
+};
+
+/* Message Header Flags */
+#define VENUS_MSG_FLAG_SYNC		(1U << 0) /* Expect explicit reply */
+#define VENUS_MSG_FLAG_FENCE		(1U << 1) /* Signal fence on done */
+
+/* Blob Memory Types (mirrors VIRGL_RENDERER_BLOB_MEM_*) */
+#define VENUS_BLOB_MEM_GUEST		0x0001U
+#define VENUS_BLOB_MEM_HOST3D		0x0002U
+#define VENUS_BLOB_MEM_HOST3D_GUEST	0x0003U
+
+/* Blob Usage Flags (mirrors VIRGL_RENDERER_BLOB_FLAG_*) */
+#define VENUS_BLOB_FLAG_MAPPABLE	(1U << 0)
+#define VENUS_BLOB_FLAG_SHAREABLE	(1U << 1)
+#define VENUS_BLOB_FLAG_CROSS_DEVICE	(1U << 2)
+
+/* Pixel Formats for Mode-A Present Blit */
+#define VENUS_PIXEL_FORMAT_BGRA8888	1U	/* Native Haiku B_RGBA32 */
+#define VENUS_PIXEL_FORMAT_RGBA8888	2U
+
+/* Capset IDs (matches virglrenderer VIRGL_RENDERER_CAPSET_VENUS = 4) */
+#define VENUS_CAPSET_ID_VENUS		4U
+
+/* -------------------------------------------------------------------------- */
+/* Common Message Frame Header (32 bytes)                                     */
+/* -------------------------------------------------------------------------- */
+
+struct venus_msg_header {
+	uint32_t magic;		/* VENUS_MSG_MAGIC */
+	uint32_t opcode;	/* enum venus_opcode */
+	uint32_t flags;		/* VENUS_MSG_FLAG_* */
+	uint32_t payload_size;	/* bytes following header */
+	uint64_t request_id;	/* host-assigned correlation ID */
+	uint32_t ctx_id;	/* virgl/venus context ID (0 = global) */
+	int32_t status;		/* 0 or negative errno in replies */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_msg_header) == 32,
+	"venus_msg_header must be 32 bytes");
+
+/* -------------------------------------------------------------------------- */
+/* Command & Reply Payloads                                                   */
+/* -------------------------------------------------------------------------- */
+
+struct venus_cmd_hello {
+	uint32_t protocol_version;
+	uint32_t client_features;
+	char client_name[64];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_hello) == 72,
+	"venus_cmd_hello size mismatch");
+
+struct venus_rsp_hello {
+	uint32_t protocol_version;
+	uint32_t server_features;
+	uint32_t max_contexts;
+	uint32_t vk_api_version;
+	uint32_t vk_driver_version;
+	uint32_t vk_vendor_id;
+	uint32_t vk_device_id;
+	uint32_t vk_device_type;
+	char device_name[128];
+	char backend_name[32];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_hello) == 192,
+	"venus_rsp_hello size mismatch");
+
+struct venus_cmd_get_capset {
+	uint32_t capset_id;
+	uint32_t capset_version;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_get_capset) == 8,
+	"venus_cmd_get_capset size mismatch");
+
+#define VENUS_CAPSET_MAX_DATA	1024U
+
+struct venus_rsp_get_capset {
+	uint32_t capset_id;
+	uint32_t capset_version;
+	uint32_t data_size;
+	uint32_t reserved;
+	uint8_t data[VENUS_CAPSET_MAX_DATA];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_get_capset) == 1040,
+	"venus_rsp_get_capset size mismatch");
+
+struct venus_cmd_ctx_create {
+	uint32_t ctx_id;
+	uint32_t capset_id;
+	uint32_t flags;
+	uint32_t name_len;
+	char name[64];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_ctx_create) == 80,
+	"venus_cmd_ctx_create size mismatch");
+
+struct venus_cmd_ctx_destroy {
+	uint32_t ctx_id;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_ctx_destroy) == 8,
+	"venus_cmd_ctx_destroy size mismatch");
+
+struct venus_cmd_blob_create {
+	uint32_t resource_id;
+	uint32_t blob_mem;	/* VENUS_BLOB_MEM_* */
+	uint32_t blob_flags;	/* VENUS_BLOB_FLAG_* */
+	uint32_t reserved;
+	uint64_t blob_id;	/* Venus blob ID (0 for guest shmem) */
+	uint64_t shm_offset;	/* Offset inside BAR2 SHM arena */
+	uint64_t size;		/* Byte size (page-aligned) */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_create) == 40,
+	"venus_cmd_blob_create size mismatch");
+
+struct venus_cmd_blob_op {
+	uint32_t resource_id;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_op) == 8,
+	"venus_cmd_blob_op size mismatch");
+
+/*
+ * Submit a Venus command stream.
+ * If inline_size > 0, the command stream bytes immediately follow this struct.
+ * Otherwise, the command stream resides zero-copy in BAR2 SHM at
+ * (cs_shm_offset, cs_size) associated with cs_resource_id.
+ */
+struct venus_cmd_submit_cs {
+	uint32_t cs_resource_id;
+	uint32_t ring_idx;
+	uint64_t cs_shm_offset;
+	uint32_t cs_size;
+	uint32_t inline_size;
+	uint64_t fence_id;	/* Non-zero to create/signal fence */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_submit_cs) == 32,
+	"venus_cmd_submit_cs size mismatch");
+
+struct venus_cmd_fence_create {
+	uint64_t fence_id;
+	uint32_t ring_idx;
+	uint32_t flags;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_fence_create) == 16,
+	"venus_cmd_fence_create size mismatch");
+
+/*
+ * Mode-A present blit / Milestone 1 test render:
+ * Renders or blits a frame into the shared-memory framebuffer at dst_shm_offset.
+ */
+struct venus_cmd_present_blit {
+	uint32_t src_resource_id; /* 0 = built-in Vulkan/lavapipe test scene */
+	uint32_t dst_resource_id;
+	uint64_t dst_shm_offset;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;	/* bytes per row (>= width * 4) */
+	uint32_t format;	/* VENUS_PIXEL_FORMAT_* */
+	uint32_t frame_index;
+	uint32_t flags;
+	uint64_t fence_id;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_present_blit) == 48,
+	"venus_cmd_present_blit size mismatch");
+
+struct venus_rsp_present_blit {
+	uint32_t frame_index;
+	uint32_t pixel_crc32;
+	uint64_t render_time_ns;
+	uint32_t width;
+	uint32_t height;
+	uint32_t used_vulkan;	/* 1 if rendered via real Vulkan/lavapipe */
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_present_blit) == 32,
+	"venus_rsp_present_blit size mismatch");
+
+struct venus_evt_fence_signal {
+	uint64_t fence_id;
+	uint32_t ring_idx;
+	uint32_t flags;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_evt_fence_signal) == 16,
+	"venus_evt_fence_signal size mismatch");
+
+/* -------------------------------------------------------------------------- */
+/* Host Control Socket Handshake (RenkuOS client <-> gpu_microvm / guestd)    */
+/* -------------------------------------------------------------------------- */
+
+#define VENUS_CTRL_DEFAULT_SOCKET	"/tmp/renku-venus.sock"
+#define VENUS_CTRL_MAGIC		0x52564354U	/* "RVCT" */
+
+enum venus_ctrl_msg_type {
+	VENUS_CTRL_ATTACH_REQ	= 1,
+	VENUS_CTRL_ATTACH_RSP	= 2,
+	VENUS_CTRL_KICK_GUEST	= 3,	/* Host client -> VMM: inject IRQ */
+	VENUS_CTRL_GUEST_EVENT	= 4,	/* VMM -> Host client: guest kicked */
+};
+
+struct venus_ctrl_msg {
+	uint32_t magic;		/* VENUS_CTRL_MAGIC */
+	uint32_t type;		/* enum venus_ctrl_msg_type */
+	int32_t status;		/* 0 or negative errno */
+	int32_t area_id;	/* Haiku area_id (or -1 on POSIX SCM_RIGHTS) */
+	uint64_t shm_size;	/* Total BAR2 shared memory size */
+	uint64_t shm_gpa;	/* Guest physical address of BAR2 SHM */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_ctrl_msg) == 32,
+	"venus_ctrl_msg must be 32 bytes");
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _RENKU_VENUS_PROTOCOL_H_ */

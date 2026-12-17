@@ -1,0 +1,85 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ */
+
+#ifndef _RENKU_VENUS_CLIENT_H_
+#define _RENKU_VENUS_CLIENT_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "venus_protocol.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct venus_client;
+
+struct venus_blob {
+	uint32_t resource_id;
+	uint64_t shm_offset;
+	uint64_t size;
+	void *host_ptr;
+};
+
+/*
+ * Connect to a running gpu_microvm (or loopback venus_guestd) over its Unix
+ * control socket, map the zero-copy BAR2 shared memory region (via clone_area()
+ * on RenkuOS or SCM_RIGHTS fd mmap on POSIX), and perform the HELLO handshake.
+ */
+int venus_client_connect(const char *socket_path, const char *client_name,
+	struct venus_client **out_client);
+
+void venus_client_disconnect(struct venus_client *client);
+
+const struct venus_rsp_hello *venus_client_info(
+	const struct venus_client *client);
+
+int venus_client_ping(struct venus_client *client, uint32_t timeout_ms);
+
+int venus_client_get_capset(struct venus_client *client, uint32_t capset_id,
+	uint32_t capset_version, struct venus_rsp_get_capset *out_capset);
+
+int venus_client_ctx_create(struct venus_client *client, uint32_t capset_id,
+	const char *name, uint32_t *out_ctx_id);
+
+int venus_client_ctx_destroy(struct venus_client *client, uint32_t ctx_id);
+
+int venus_client_blob_create(struct venus_client *client, uint32_t ctx_id,
+	uint32_t blob_mem, uint32_t blob_flags, uint64_t blob_id, uint64_t size,
+	struct venus_blob *out_blob);
+
+int venus_client_blob_destroy(struct venus_client *client, uint32_t ctx_id,
+	struct venus_blob *blob);
+
+/*
+ * Submit a Venus command stream.
+ * If cs_blob != NULL, submits zero-copy from cs_blob->shm_offset + cs_offset.
+ * If cs_blob == NULL, submits inline from inline_data (up to VENUS_MAX_MSG_PAYLOAD).
+ * If out_fence_id != NULL, assigns and requests a timeline fence.
+ */
+int venus_client_submit_cs(struct venus_client *client, uint32_t ctx_id,
+	const struct venus_blob *cs_blob, uint64_t cs_offset,
+	const void *inline_data, uint32_t cs_size, uint32_t ring_idx,
+	bool wait_reply, uint64_t *out_fence_id);
+
+int venus_client_wait_fence(struct venus_client *client, uint64_t fence_id,
+	uint32_t timeout_ms);
+
+/*
+ * Mode-A present blit / Milestone 1 offscreen render into shared-memory blob.
+ */
+int venus_client_present_blit(struct venus_client *client, uint32_t ctx_id,
+	uint32_t src_resource_id, const struct venus_blob *dst_blob,
+	uint32_t width, uint32_t height, uint32_t stride, uint32_t format,
+	uint32_t frame_index, struct venus_rsp_present_blit *out_rsp);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _RENKU_VENUS_CLIENT_H_ */

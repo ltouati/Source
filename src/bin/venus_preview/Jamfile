@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src bin venus_preview ;
+
+if $(TARGET_ARCH) = x86_64 {
+	UsePrivateHeaders graphics ;
+
+	BinCommand venus_preview :
+		venus_preview.cpp
+		: libvenus_transport.so be [ TargetLibstdc++ ]
+	;
+}
