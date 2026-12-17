@@ -18,12 +18,12 @@
 #include <edid.h>
 #include <util/list.h>
 
+#include "console.h"
 #include "efi_platform.h"
 #include "../../loader/load_driver_settings.h"
 #ifdef __aarch64__
 #	include "arch/arm64/pinephone_display.h"
 #endif
-#include <efi/protocol/console-control.h>
 #include <efi/protocol/edid.h>
 #include <efi/protocol/graphics-output.h>
 
@@ -307,12 +307,7 @@ set_kernel_graphics_mode()
 	if (sGraphicsOutput == NULL || !gKernelArgs.frame_buffer.enabled)
 		return false;
 
-	efi_guid consoleControlGuid = EFI_CONSOLE_CONTROL_PROTOCOL_GUID;
-	efi_console_control_protocol* consoleControl = NULL;
-	if (kBootServices->LocateProtocol(&consoleControlGuid, NULL,
-			(void**)&consoleControl) == EFI_SUCCESS && consoleControl != NULL) {
-		consoleControl->SetMode(consoleControl, EfiConsoleControlScreenGraphics);
-	}
+	set_console_control_mode(EfiConsoleControlScreenGraphics);
 
 	if (!sModeChosen)
 		get_mode_from_settings();
