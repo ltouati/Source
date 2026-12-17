@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifndef B43_NEXT_COMPAT_H_
 #define B43_NEXT_COMPAT_H_
 

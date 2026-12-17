@@ -345,15 +345,16 @@ void b43ac_spin_unlock_irqrestore(spinlock_t *lock, unsigned long flags)
 
 void b43ac_spin_lock_irq(spinlock_t *lock)
 {
-	haiku_disable_interrupts();
+	unsigned long flags = haiku_disable_interrupts();
 	b43ac_spin_lock(lock);
+	lock->irq_flags = flags;
 }
 
 void b43ac_spin_unlock_irq(spinlock_t *lock)
 {
+	unsigned long flags = lock->irq_flags;
 	b43ac_spin_unlock(lock);
-	/* Re-enable interrupts (IF bit = 0x200 on x86_64) */
-	__asm__ __volatile__("sti" ::: "memory");
+	haiku_restore_interrupts(flags);
 }
 
 struct b43ac_mutex_impl {
