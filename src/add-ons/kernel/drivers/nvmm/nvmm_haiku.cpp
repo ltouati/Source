@@ -810,6 +810,7 @@ os_vmspace_map_mmio(os_vmspace_t *vm, gpaddr_t gpa, paddr_t hpa,
 		return ENOMEM;
 	}
 
+	area->cache_type = CACHE_TYPE_DEVICE;
 	area->SetMemoryType(haikuMemType);
 	cache->Unlock();
 
@@ -853,6 +854,71 @@ os_vmspace_unmap_mmio(os_vmspace_t *vm, gpaddr_t gpa, size_t size)
 	vm_unmap_address_range(addressSpace, gpa, size, true);
 	addressSpace->WriteUnlock();
 	os_ipi_kick(vm);
+}
+
+
+extern "C" void
+os_vmspace_unpin_pages(void **pages, size_t page_count)
+{
+	if (pages == NULL)
+		return;
+
+	for (size_t i = 0; i < page_count; i++) {
+		vm_page *page = (vm_page *)pages[i];
+		if (page == NULL)
+			continue;
+		VMCache *cache = page->Cache();
+		if (cache != NULL) {
+			cache->Lock();
+			page->DecrementWiredCount();
+			cache->Unlock();
+		}
+	}
+	free(pages);
+}
+
+
+extern "C" int
+os_vmspace_pin_pages(os_vmspace_t *vm, gpaddr_t gpa, size_t size,
+	bool write_ok, void ***pages_out, paddr_t **hpas_out, size_t *count_out)
+{
+	if (vm == NULL || vm->address_space == NULL || size == 0 ||
+	    (gpa % B_PAGE_SIZE) != 0 || (size % B_PAGE_SIZE) != 0)
+		return EINVAL;
+
+	size_t count = size / B_PAGE_SIZE;
+	void **pages = (void **)calloc(count, sizeof(void *));
+	if (pages == NULL)
+		return ENOMEM;
+
+	paddr_t *hpas = (paddr_t *)calloc(count, sizeof(paddr_t));
+	if (hpas == NULL) {
+		free(pages);
+		return ENOMEM;
+	}
+
+	/*
+	 * Fault and wire each page directly in the VM's isolated VMAddressSpace
+	 * (never attaching a VMAreaWiredRange to the caller's user VMArea, which
+	 * would panic team_delete_team() if the VMM exits/crashes before unpin).
+	 */
+	for (size_t i = 0; i < count; i++) {
+		vm_page *page = NULL;
+		status_t st = vm_soft_fault(vm->address_space,
+			(addr_t)(gpa + i * B_PAGE_SIZE), write_ok, false, true, &page);
+		if (st != B_OK || page == NULL) {
+			os_vmspace_unpin_pages(pages, i);
+			free(hpas);
+			return EFAULT;
+		}
+		pages[i] = page;
+		hpas[i] = (paddr_t)page->physical_page_number * B_PAGE_SIZE;
+	}
+
+	*pages_out = pages;
+	*hpas_out = hpas;
+	*count_out = count;
+	return 0;
 }
 
 

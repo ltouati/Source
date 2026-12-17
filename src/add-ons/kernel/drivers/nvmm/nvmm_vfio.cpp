@@ -73,10 +73,11 @@ struct nvmm_pt_mmio_map {
 
 struct nvmm_pt_pinned_range {
 	bool present;
-	team_id team;
 	uintptr_t hva;
 	gpaddr_t gpa;
 	size_t size;
+	void **pages;
+	size_t page_count;
 };
 
 struct nvmm_pt_state {
@@ -331,8 +332,9 @@ nvmm_pt_machine_destroy(struct nvmm_machine *mach)
 	for (uint32_t i = 0; i < NVMM_PT_MAX_PINNED_RANGES; i++) {
 		if (!pt->pinned[i].present)
 			continue;
-		(void)unlock_memory_etc(pt->pinned[i].team, (void *)pt->pinned[i].hva,
-			pt->pinned[i].size, B_DMA_IO | B_READ_DEVICE);
+		os_vmspace_unpin_pages(pt->pinned[i].pages, pt->pinned[i].page_count);
+		pt->pinned[i].pages = NULL;
+		pt->pinned[i].page_count = 0;
 		pt->pinned[i].present = false;
 	}
 
@@ -362,6 +364,31 @@ nvmm_pt_hva_is_pinned(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 		uintptr_t p_start = pt->pinned[i].hva;
 		uintptr_t p_end = p_start + pt->pinned[i].size;
 		if (hva < p_end && end > p_start) {
+			pinned = true;
+			break;
+		}
+	}
+	mutex_unlock(&pt->lock);
+	return pinned;
+}
+
+
+extern "C" bool
+nvmm_pt_gpa_is_pinned(struct nvmm_machine *mach, gpaddr_t gpa, size_t size)
+{
+	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
+	if (pt == NULL || size == 0 || gpa + size < gpa)
+		return false;
+
+	gpaddr_t end = gpa + size;
+	bool pinned = false;
+	mutex_lock(&pt->lock);
+	for (uint32_t i = 0; i < NVMM_PT_MAX_PINNED_RANGES; i++) {
+		if (!pt->pinned[i].present)
+			continue;
+		gpaddr_t p_start = pt->pinned[i].gpa;
+		gpaddr_t p_end = p_start + pt->pinned[i].size;
+		if (gpa < p_end && end > p_start) {
 			pinned = true;
 			break;
 		}
@@ -949,40 +976,35 @@ nvmm_pt_iommu_map(struct nvmm_machine *mach, struct nvmm_ioc_iommu_map *args)
 		return ENOBUFS;
 	}
 
-	team_id team = thread_get_current_thread()->team->id;
-	status_t st = lock_memory_etc(team, (void *)args->hva, args->size,
-		B_DMA_IO | B_READ_DEVICE);
-	if (st != B_OK) {
-		mutex_unlock(&pt->lock);
-		return ENOMEM;
-	}
-
 	bool read_ok = (args->flags == 0) || ((args->flags & 0x01U) != 0);
 	bool write_ok = (args->flags == 0) || ((args->flags & 0x02U) != 0);
 
-	size_t mapped = 0;
-	int err = 0;
-	while (mapped < args->size) {
-		physical_entry entry;
-		uint32 numEntries = 1;
-		st = get_memory_map_etc(team, (void *)(args->hva + mapped),
-			B_PAGE_SIZE, &entry, &numEntries);
-		if (st != B_OK || numEntries != 1) {
-			err = EFAULT;
-			break;
-		}
-		err = nvmm_vtd_domain_map_page(pt->vtd_domain,
-			args->gpa + mapped, entry.address, read_ok, write_ok);
-		if (err != 0)
-			break;
-		mapped += B_PAGE_SIZE;
+	void **pages = NULL;
+	paddr_t *hpas = NULL;
+	size_t page_count = 0;
+	int err = os_vmspace_pin_pages(mach->vm, args->gpa, args->size,
+		write_ok, &pages, &hpas, &page_count);
+	if (err != 0) {
+		mutex_unlock(&pt->lock);
+		return err;
 	}
 
+	size_t mapped_pages = 0;
+	while (mapped_pages < page_count) {
+		err = nvmm_vtd_domain_map_page(pt->vtd_domain,
+			args->gpa + mapped_pages * B_PAGE_SIZE,
+			hpas[mapped_pages], read_ok, write_ok);
+		if (err != 0)
+			break;
+		mapped_pages++;
+	}
+	free(hpas);
+
 	if (err != 0) {
-		for (size_t off = 0; off < mapped; off += B_PAGE_SIZE)
-			(void)nvmm_vtd_domain_unmap_page(pt->vtd_domain, args->gpa + off);
-		(void)unlock_memory_etc(team, (void *)args->hva, args->size,
-			B_DMA_IO | B_READ_DEVICE);
+		for (size_t i = 0; i < mapped_pages; i++)
+			(void)nvmm_vtd_domain_unmap_page(pt->vtd_domain,
+				args->gpa + i * B_PAGE_SIZE);
+		os_vmspace_unpin_pages(pages, page_count);
 		mutex_unlock(&pt->lock);
 		return err;
 	}
@@ -990,10 +1012,11 @@ nvmm_pt_iommu_map(struct nvmm_machine *mach, struct nvmm_ioc_iommu_map *args)
 	nvmm_vtd_domain_flush(pt->vtd_domain);
 
 	slot->present = true;
-	slot->team = team;
 	slot->hva = args->hva;
 	slot->gpa = args->gpa;
 	slot->size = args->size;
+	slot->pages = pages;
+	slot->page_count = page_count;
 	mutex_unlock(&pt->lock);
 	return 0;
 }
@@ -1019,8 +1042,9 @@ nvmm_pt_iommu_unmap(struct nvmm_machine *mach, struct nvmm_ioc_iommu_unmap *args
 					pt->pinned[i].gpa + off);
 			nvmm_vtd_domain_flush(pt->vtd_domain);
 		}
-		(void)unlock_memory_etc(pt->pinned[i].team, (void *)pt->pinned[i].hva,
-			pt->pinned[i].size, B_DMA_IO | B_READ_DEVICE);
+		os_vmspace_unpin_pages(pt->pinned[i].pages, pt->pinned[i].page_count);
+		pt->pinned[i].pages = NULL;
+		pt->pinned[i].page_count = 0;
 		pt->pinned[i].present = false;
 		mutex_unlock(&pt->lock);
 		return 0;

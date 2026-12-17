@@ -165,8 +165,8 @@ vtd_caps_required_reg_size(const struct vtd_caps *caps, size_t *out_size)
 {
 	if (caps == NULL || caps->levels == 0 || caps->nfr == 0)
 		return false;
-	/* Standard fixed registers occupy 0x00..0xFF; IRO/FRO must not overlap */
-	if (caps->iro_offset < 0x100U || caps->fro_offset < 0x100U)
+	/* Core architectural registers occupy 0x00..0x3F; QEMU & Intel use >= 0xA0 */
+	if (caps->iro_offset < 0x40U || caps->fro_offset < 0x40U)
 		return false;
 
 	uint32_t iro_end = (uint32_t)caps->iro_offset + 16U;

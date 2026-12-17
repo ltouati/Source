@@ -40,15 +40,19 @@ int nvmm_vtd_attach_device(struct nvmm_vtd_domain *domain,
 int nvmm_vtd_detach_device(struct nvmm_vtd_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
 
-/* Direct physical MMIO BAR mapping into EPT/RVI (nvmm_haiku.cpp) */
+/* Direct physical MMIO BAR mapping & crash-safe page pinning (nvmm_haiku.cpp) */
 int os_vmspace_map_mmio(os_vmspace_t *vm, gpaddr_t gpa, paddr_t hpa,
 	size_t size, uint32_t memtype);
 void os_vmspace_unmap_mmio(os_vmspace_t *vm, gpaddr_t gpa, size_t size);
+int os_vmspace_pin_pages(os_vmspace_t *vm, gpaddr_t gpa, size_t size,
+	bool write_ok, void ***pages_out, paddr_t **hpas_out, size_t *count_out);
+void os_vmspace_unpin_pages(void **pages, size_t page_count);
 
 /* VFIO-lite PCIe passthrough hooks (nvmm_vfio.cpp) */
 void nvmm_pt_machine_init(struct nvmm_machine *mach);
 void nvmm_pt_machine_destroy(struct nvmm_machine *mach);
 bool nvmm_pt_hva_is_pinned(struct nvmm_machine *mach, uintptr_t hva, size_t size);
+bool nvmm_pt_gpa_is_pinned(struct nvmm_machine *mach, gpaddr_t gpa, size_t size);
 
 int nvmm_pt_pci_attach(struct nvmm_machine *mach,
 	struct nvmm_ioc_pci_attach *args);

@@ -469,8 +469,11 @@ nvmm_vtd_init(void)
 		u->reg_area = map_physical_memory("nvmm_vtd_regs", u->reg_pa,
 			B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
 			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &regVa);
-		if (u->reg_area < 0)
+		if (u->reg_area < 0) {
+			dprintf("nvmm_vtd: DRHD %u map_physical_memory(%#" B_PRIxPHYSADDR
+				") failed: %" B_PRId32 "\n", i, u->reg_pa, u->reg_area);
 			continue;
+		}
 		u->regs = (volatile uint8_t *)regVa;
 		u->reg_size = B_PAGE_SIZE;
 
@@ -479,6 +482,8 @@ nvmm_vtd_init(void)
 		uint64_t ecap = vtd_mmio_read64(u, VTD_REG_ECAP);
 		if (ver == 0 || ver == 0xFFFFFFFFU ||
 		    cap == 0 || cap == ~0ULL || ecap == ~0ULL) {
+			dprintf("nvmm_vtd: DRHD %u invalid MMIO ver=%#x cap=%#" B_PRIx64
+				" ecap=%#" B_PRIx64 "\n", i, ver, cap, ecap);
 			delete_area(u->reg_area);
 			u->reg_area = -1;
 			u->regs = NULL;
@@ -489,6 +494,9 @@ nvmm_vtd_init(void)
 
 		size_t reqRegSize = 0;
 		if (!vtd_caps_required_reg_size(&u->caps, &reqRegSize)) {
+			dprintf("nvmm_vtd: DRHD %u rejected caps levels=%u iro=%#x "
+				"fro=%#x nfr=%u\n", i, u->caps.levels, u->caps.iro_offset,
+				u->caps.fro_offset, u->caps.nfr);
 			delete_area(u->reg_area);
 			u->reg_area = -1;
 			u->regs = NULL;
