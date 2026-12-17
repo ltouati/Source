@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 SubDir HAIKU_TOP src add-ons kernel drivers network wlan b43ac ;
 
 UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_network compat ]
