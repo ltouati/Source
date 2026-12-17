@@ -189,6 +189,8 @@ AutoconfigLooper::_ReadyToRun()
 			_ConfigureIPv4();
 		if (fAutoIPv6)
 			_ConfigureIPv6();
+		if (!fAutoIPv4 && !fAutoIPv6)
+			fAutoJoin.OnInterfaceConfigured();
 
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
@@ -236,6 +238,12 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 					_ConfigureIPv4();
 				if (fAutoIPv6)
 					_ConfigureIPv6();
+				if (!fAutoIPv4 && !fAutoIPv6) {
+					// Static addressing needs no DHCP/SLAAC completion; mark
+					// configured on link-up so OnLinkDown() clears the join
+					// lockout cleanly.
+					fAutoJoin.OnInterfaceConfigured();
+				}
 			} else if ((media & IFM_ACTIVE) == 0) {
 				_RemoveClient();
 				_RemoveSLAAC();
@@ -252,7 +260,7 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 
 		case B_NETWORK_WLAN_SCANNED:
 		{
-			uint32 sequence = 0;
+			uint32_t sequence = 0;
 			if (!fAutoJoin.OnScan(system_time(),
 					(fLastMediaStatus & IFM_ACTIVE) != 0, sequence)) {
 				// We already have a link or are already joining.
@@ -261,8 +269,8 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 
 			BMessage message(kMsgAutoJoinNetwork);
 			message.AddString("device", fDevice);
-			message.AddUInt32("sequence", sequence);
-			fTarget.SendMessage(&message);
+			message.AddUInt32("sequence", (uint32)sequence);
+			fTarget.SendMessage(&message, this);
 			break;
 		}
 	}
