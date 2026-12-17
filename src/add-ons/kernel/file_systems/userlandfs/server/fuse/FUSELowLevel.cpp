@@ -133,6 +133,7 @@ fuse_ll_readlink(const fuse_lowlevel_ops* ops, fuse_ino_t ino, char* buffer, siz
 
 	fuse_req request;
 	request.fReplyBuf = buffer;
+	request.fReplyResult = size;
 	ops->readlink(&request, ino);
 	request.Wait();
 	return request.fReplyResult;
@@ -314,6 +315,7 @@ fuse_ll_opendir(const fuse_lowlevel_ops* ops, fuse_ino_t inode, struct fuse_file
 
 	if (ops->opendir) {
 		fuse_req request;
+		request.fReplyOpen = ffi;
 		ops->opendir(&request, inode, ffi);
 		request.Wait();
 		return request.fReplyResult;
@@ -471,8 +473,10 @@ fuse_reply_open(fuse_req_t req, const struct fuse_file_info* f)
 int
 fuse_reply_buf(fuse_req_t req, const char *buf, size_t size)
 {
-	if (req->fReplyBuf && req->fReplyBuf != buf)
+	if (size > 0 && buf != NULL && req->fReplyBuf != NULL
+		&& req->fReplyBuf != buf) {
 		memcpy(req->fReplyBuf, buf, size);
+	}
 
 	req->fReplyResult = size;
 
@@ -511,6 +515,15 @@ fuse_reply_statfs(fuse_req_t req, const struct statvfs* stat)
 
 int
 fuse_reply_write(fuse_req_t req, size_t count)
+{
+	req->fReplyResult = count;
+	req->Notify();
+	return 0;
+}
+
+
+int
+fuse_reply_xattr(fuse_req_t req, size_t count)
 {
 	req->fReplyResult = count;
 	req->Notify();
