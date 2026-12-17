@@ -210,6 +210,19 @@ pci_device_enable_msi_cap(struct pci_device *pdev)
 }
 
 
+void
+pci_device_set_cfg_write_cb(struct pci_device *pdev,
+	pci_cfg_write_cb_t cb, void *opaque)
+{
+	if (pdev == NULL)
+		return;
+	pthread_mutex_lock(&pdev->lock);
+	pdev->cfg_write_cb = cb;
+	pdev->cfg_opaque = opaque;
+	pthread_mutex_unlock(&pdev->lock);
+}
+
+
 bool
 pci_device_get_msi(const struct pci_device *pdev,
 	uint64_t *addr_out, uint32_t *data_out)
@@ -410,8 +423,13 @@ pci_bus_io_write(struct pci_bus *bus, uint16_t port, size_t size,
 		size_t i;
 		for (i = 0; i < size; i++)
 			val |= ((uint32_t)data[i]) << (i * 8U);
+		uint8_t reg = (uint8_t)(reg_base + sub_off);
 		pthread_mutex_lock(&pdev->lock);
-		pci_write_config(pdev, (uint8_t)(reg_base + sub_off), size, val);
+		pci_write_config(pdev, reg, size, val);
+		pci_cfg_write_cb_t cb = pdev->cfg_write_cb;
+		void *opaque = pdev->cfg_opaque;
 		pthread_mutex_unlock(&pdev->lock);
+		if (cb != NULL)
+			cb(opaque, pdev, reg, size, val);
 	}
 }

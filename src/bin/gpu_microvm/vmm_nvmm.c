@@ -48,6 +48,14 @@
 
 static volatile sig_atomic_t g_stop_requested = 0;
 
+struct microvm_pt_slot {
+	bool active;
+	uint32_t pt_handle;
+	struct pci_device *pci_dev;
+	struct nvmm_ioc_pci_attach info;
+	struct microvm_state *vm;
+};
+
 struct microvm_state {
 	struct nvmm_machine mach;
 	struct nvmm_vcpu vcpu;
@@ -60,6 +68,8 @@ struct microvm_state {
 	struct uart16550 uart;
 	struct pci_bus pci;
 	struct venus_pci_dev venus_dev;
+	struct microvm_pt_slot pt_slots[MICROVM_MAX_PT_DEVICES];
+	uint32_t pt_active_count;
 
 	pthread_mutex_t halt_lock;
 	pthread_cond_t halt_cond;
@@ -118,6 +128,166 @@ vm_msi_handler(void *opaque, uint64_t addr, uint32_t data)
 	struct microvm_state *vm = (struct microvm_state *)opaque;
 	if (nvmm_vlapic_msi(&vm->mach, addr, data) == 0)
 		vm_wake_vcpu(vm);
+}
+
+
+static void
+vm_pt_cfg_write_cb(void *opaque, struct pci_device *pdev,
+	uint8_t reg, size_t size, uint32_t val)
+{
+	struct microvm_pt_slot *slot = (struct microvm_pt_slot *)opaque;
+	struct microvm_state *vm = slot->vm;
+
+	/* Forward Command register writes (e.g., Bus Master / Memory Space enable) */
+	if (reg == 0x04U && (size == 2 || size == 4)) {
+		(void)nvmm_pci_config_write(&vm->mach, slot->pt_handle,
+			0x04U, 2, val & 0xFFFFU);
+	}
+
+	/* Synchronize guest MSI programming with in-kernel hardware MSI forwarding */
+	if (reg >= PCI_MSI_CAP_OFFSET && reg < PCI_MSI_CAP_OFFSET + 16U) {
+		uint64_t msi_addr = 0;
+		uint32_t msi_data = 0;
+		if (pci_device_get_msi(pdev, &msi_addr, &msi_data)) {
+			(void)nvmm_pci_msi_map(&vm->mach, slot->pt_handle, 0,
+				false, msi_addr, msi_data);
+		} else {
+			(void)nvmm_pci_msi_unmap(&vm->mach, slot->pt_handle);
+		}
+	}
+}
+
+
+static uint64_t
+align_up_pow2(uint64_t val, uint64_t align)
+{
+	if (align <= 4096ULL)
+		align = 4096ULL;
+	return (val + align - 1ULL) & ~(align - 1ULL);
+}
+
+
+static int
+vm_attach_passthrough_devices(struct microvm_state *vm,
+	const struct microvm_config *cfg)
+{
+	if (cfg->pt_count == 0)
+		return 0;
+
+	struct nvmm_ioc_iommu_info iommu;
+	if (nvmm_iommu_info(&iommu) == -1 || !iommu.available) {
+		fprintf(stderr, "gpu_microvm: Intel VT-d IOMMU not available; "
+			"cannot pass through PCIe devices safely\n");
+		return VENUS_ERR_NOTSUP;
+	}
+	fprintf(stderr, "gpu_microvm: VT-d IOMMU ready (DRHDs=%u HAW=%u AGAW=%u "
+		"coherent=%u PT=%u)\n",
+		iommu.drhd_count, iommu.host_addr_width, iommu.agaw_bits,
+		iommu.snoop_coherent, iommu.passthrough_supported);
+
+	/* Pin Guest RAM and BAR2 shared memory into VT-d IOMMU domain */
+	if (nvmm_iommu_map(&vm->mach, (uintptr_t)vm->ram_hva, 0,
+	    (size_t)vm->ram_size, NVMM_PROT_READ | NVMM_PROT_WRITE) == -1) {
+		fprintf(stderr, "gpu_microvm: nvmm_iommu_map(RAM) failed: %s\n",
+			strerror(errno));
+		return venus_from_errno(errno);
+	}
+	if (nvmm_iommu_map(&vm->mach, (uintptr_t)vm->shm_hva,
+	    VENUS_DEFAULT_BAR2_GPA, (size_t)vm->shm_size,
+	    NVMM_PROT_READ | NVMM_PROT_WRITE) == -1) {
+		fprintf(stderr, "gpu_microvm: nvmm_iommu_map(BAR2 SHM) failed: %s\n",
+			strerror(errno));
+		return venus_from_errno(errno);
+	}
+
+	uint64_t next_bar32_gpa = 0xE0000000ULL;
+	uint64_t next_bar64_gpa = 0x200000000ULL; /* 8 GiB high-MMIO for large/ReBAR */
+
+	for (uint32_t i = 0; i < cfg->pt_count; i++) {
+		struct microvm_pt_slot *slot = &vm->pt_slots[i];
+		const struct microvm_pt_bdf *bdf = &cfg->pt_devs[i];
+
+		if (nvmm_pci_attach(&vm->mach, bdf->segment, bdf->bus, bdf->dev,
+		    bdf->func, &slot->info) == -1) {
+			fprintf(stderr, "gpu_microvm: nvmm_pci_attach(%02x:%02x.%u) failed: %s\n",
+				bdf->bus, bdf->dev, bdf->func, strerror(errno));
+			return venus_from_errno(errno);
+		}
+		slot->pt_handle = slot->info.pt_handle;
+		slot->vm = vm;
+		slot->active = true;
+
+		struct pci_device *pdev = pci_bus_add_device(&vm->pci,
+			(uint8_t)(VENUS_PCI_SLOT + 1U + i), 0,
+			slot->info.vendor_id, slot->info.device_id,
+			slot->info.class_code, slot->info.revision,
+			slot->info.subsys_vendor_id, slot->info.subsys_id,
+			(uint8_t)(12U + i), 1U);
+		if (pdev == NULL)
+			return VENUS_ERR_NOMEM;
+		slot->pci_dev = pdev;
+
+		for (uint8_t b = 0; b < 6; b++) {
+			const struct nvmm_pci_bar *bar = &slot->info.bars[b];
+			if (bar->hpa == 0 || bar->size < 4096ULL ||
+			    (bar->flags & NVMM_PCI_BAR_IO) != 0)
+				continue;
+			/* PCI BAR sizes must be power-of-two */
+			if ((bar->size & (bar->size - 1ULL)) != 0)
+				return VENUS_ERR_INVALID;
+
+			bool is_64 = (bar->flags & NVMM_PCI_BAR_64BIT) != 0;
+			bool is_prefetch = (bar->flags & NVMM_PCI_BAR_PREFETCH) != 0;
+			if (is_64 && b >= 5)
+				return VENUS_ERR_INVALID;
+
+			uint64_t bar_gpa;
+			if (is_64) {
+				bar_gpa = align_up_pow2(next_bar64_gpa, bar->size);
+				if (bar_gpa + bar->size < bar_gpa)
+					return VENUS_ERR_INVALID;
+				next_bar64_gpa = bar_gpa + bar->size;
+			} else {
+				bar_gpa = align_up_pow2(next_bar32_gpa, bar->size);
+				if (bar_gpa + bar->size < bar_gpa ||
+				    bar_gpa + bar->size > VIOAPIC_BASE_GPA) {
+					fprintf(stderr,
+						"gpu_microvm: 32-bit BAR%u (size 0x%llx) exceeds "
+						"32-bit MMIO window\n",
+						b, (unsigned long long)bar->size);
+					return VENUS_ERR_NOMEM;
+				}
+				next_bar32_gpa = bar_gpa + bar->size;
+			}
+
+			if (pci_device_set_bar(pdev, b, bar_gpa, bar->size,
+			    is_64, is_prefetch) < 0)
+				return VENUS_ERR_INVALID;
+
+			uint32_t memtype = is_prefetch ? NVMM_MMIO_WC : NVMM_MMIO_UC;
+			if (nvmm_gpa_map_mmio(&vm->mach, slot->pt_handle, bar_gpa,
+			    bar->hpa, bar->size, memtype) == -1) {
+				fprintf(stderr, "gpu_microvm: nvmm_gpa_map_mmio(BAR%u) failed: %s\n",
+					b, strerror(errno));
+				return venus_from_errno(errno);
+			}
+			fprintf(stderr, "gpu_microvm: PT %02x:%02x.%u BAR%u hpa=0x%llx -> "
+				"gpa=0x%llx size=0x%llx (%s)\n",
+				bdf->bus, bdf->dev, bdf->func, b,
+				(unsigned long long)bar->hpa,
+				(unsigned long long)bar_gpa,
+				(unsigned long long)bar->size,
+				memtype == NVMM_MMIO_WC ? "WC" : "UC");
+			if (is_64)
+				b++; /* Upper 32-bit half consumed by 64-bit BAR */
+		}
+
+		pci_device_enable_msi_cap(pdev);
+		pci_device_set_cfg_write_cb(pdev, vm_pt_cfg_write_cb, slot);
+		vm->pt_active_count++;
+	}
+
+	return 0;
 }
 
 
@@ -543,6 +713,10 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 			venus_strerror(rc));
 		goto out;
 	}
+
+	rc = vm_attach_passthrough_devices(&vm, cfg);
+	if (rc < 0)
+		goto out;
 
 	if (nvmm_vcpu_create(&vm.mach, 0, &vm.vcpu) == -1) {
 		fprintf(stderr, "gpu_microvm: nvmm_vcpu_create failed: %s\n",

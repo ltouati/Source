@@ -26,6 +26,7 @@ print_usage(const char *prog)
 		"  -m, --mem <MiB>       Guest RAM in MiB (default: 512)\n"
 		"  -s, --shm <MiB>       Reverse Venus BAR2 SHM in MiB, power-of-2 (default: 64)\n"
 		"  -u, --socket <path>   Host control Unix socket (default: %s)\n"
+		"  -p, --passthrough BDF Pass through real PCIe device (bus:dev.func, repeatable)\n"
 		"  -v, --verbose         Verbose exit logging\n"
 		"  -h, --help            Show this message\n",
 		prog, VENUS_CTRL_DEFAULT_SOCKET);
@@ -49,13 +50,14 @@ main(int argc, char **argv)
 		{ "mem", required_argument, NULL, 'm' },
 		{ "shm", required_argument, NULL, 's' },
 		{ "socket", required_argument, NULL, 'u' },
+		{ "passthrough", required_argument, NULL, 'p' },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "k:i:c:m:s:u:vh", long_opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "k:i:c:m:s:u:p:vh", long_opts, NULL)) != -1) {
 		switch (opt) {
 			case 'k':
 				cfg.kernel_path = optarg;
@@ -87,6 +89,26 @@ main(int argc, char **argv)
 			case 'u':
 				cfg.socket_path = optarg;
 				break;
+			case 'p': {
+				unsigned int bus = 0, dev = 0, func = 0;
+				if (cfg.pt_count >= MICROVM_MAX_PT_DEVICES) {
+					fprintf(stderr, "gpu_microvm: at most %u passthrough devices supported\n",
+						MICROVM_MAX_PT_DEVICES);
+					return 1;
+				}
+				if (sscanf(optarg, "%x:%x.%x", &bus, &dev, &func) != 3 ||
+				    bus > 255 || dev > 31 || func > 7) {
+					fprintf(stderr, "gpu_microvm: invalid --passthrough BDF '%s' (expected BB:DD.F)\n",
+						optarg);
+					return 1;
+				}
+				cfg.pt_devs[cfg.pt_count].segment = 0;
+				cfg.pt_devs[cfg.pt_count].bus = (uint8_t)bus;
+				cfg.pt_devs[cfg.pt_count].dev = (uint8_t)dev;
+				cfg.pt_devs[cfg.pt_count].func = (uint8_t)func;
+				cfg.pt_count++;
+				break;
+			}
 			case 'v':
 				cfg.verbose = true;
 				break;
