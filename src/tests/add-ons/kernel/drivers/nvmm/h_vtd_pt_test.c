@@ -139,13 +139,18 @@ test_vtd_caps_and_fault_decode(void)
 	assert(vtd_caps_required_reg_size(&big_caps, &reg_size));
 	assert(reg_size == 8192);
 
-	/* Reject IRO/FRO overlapping fixed regs (<0x100) or dead all-1s MMIO */
+	/* Reject IRO/FRO overlapping core fixed regs (<0x40) or dead all-1s MMIO */
 	struct vtd_caps bad_caps = caps;
-	bad_caps.iro_offset = 0x040;
+	bad_caps.iro_offset = 0x020;
 	assert(!vtd_caps_required_reg_size(&bad_caps, &reg_size));
 	bad_caps = caps;
-	bad_caps.fro_offset = 0x080;
+	bad_caps.fro_offset = 0x030;
 	assert(!vtd_caps_required_reg_size(&bad_caps, &reg_size));
+	/* QEMU intel-iommu uses IRO=0xA0 (valid!) */
+	struct vtd_caps qemu_caps = caps;
+	qemu_caps.iro_offset = 0x0A0;
+	assert(vtd_caps_required_reg_size(&qemu_caps, &reg_size));
+	assert(reg_size == 4096);
 	bad_caps = caps;
 	bad_caps.levels = 0;
 	assert(!vtd_caps_required_reg_size(&bad_caps, &reg_size));
