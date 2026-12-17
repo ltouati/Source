@@ -49,6 +49,8 @@ protected:
 private:
 			float				fDeltaSumX;
 			float				fDeltaSumY;
+			uint8				fIdlePacketsX;
+			uint8				fIdlePacketsY;
 
 			int8				fSmallMovement;
 };

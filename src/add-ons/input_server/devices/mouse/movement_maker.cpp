@@ -62,6 +62,19 @@ make_small(float value)
 	return (int32)truncf(value);
 }
 
+/*!	Returns the movement, in steps before the acceleration, that gives
+	\a steps once accelerated by _GetRawMovement().
+*/
+static inline float
+unaccelerate(float steps, float acceleration)
+{
+	if (steps > 1.0)
+		return 1.0 + (steps - 1.0) / acceleration;
+	if (steps < -1.0)
+		return -1.0 + (steps + 1.0) / acceleration;
+	return steps;
+}
+
 static inline bool
 two_fingers(const touchpad_movement* event) {
 	// TODO: Replace fingerWith related conditions when drivers are adjusted.
@@ -151,6 +164,8 @@ MovementMaker::StartNewMovment()
 	fMovementMakerStarted = true;
 	fDeltaSumX = 0;
 	fDeltaSumY = 0;
+	fIdlePacketsX = 0;
+	fIdlePacketsY = 0;
 	scrolling_x = 0;
 	scrolling_y = 0;
 }
@@ -222,14 +237,21 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 		// deltas are automatically reset
 	}
 
-	// accumulate delta and store current pos, reset only when finger pauses or
-	// reverses direction so diagonal and high-rate movements keep sub-pixel
-	// remainders intact
+	// Reset an axis's accumulated sub-pixel remainder if it pauses for
+	// several consecutive packets (preventing off-axis drift during long
+	// single-axis drags/scrolls) or reverses direction, while keeping
+	// remainders across short pauses on shallow diagonal moves. Note that
+	// this threshold is packet-based rather than time-based, so very shallow
+	// diagonals whose slower axis steps less often than every 4 packets still
+	// reset on high-rate touchpads.
+	const uint8 kMaxIdlePacketsBeforeReset = 4;
+
 	int diffX = posX - fPreviousX;
 	if ((diffX > -fSmallMovement && diffX < -1)
 		|| (diffX > 1 && diffX < fSmallMovement)) {
 		diffX /= 2;
 	}
+
 	int diffY = posY - fPreviousY;
 	if ((diffY > -fSmallMovement && diffY < -1)
 		|| (diffY > 1 && diffY < fSmallMovement)) {
@@ -239,43 +261,62 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 	if (diffX == 0 && diffY == 0) {
 		fDeltaSumX = 0;
 		fDeltaSumY = 0;
+		fIdlePacketsX = 0;
+		fIdlePacketsY = 0;
 	} else {
-		if ((fDeltaSumX > 0 && diffX < 0) || (fDeltaSumX < 0 && diffX > 0))
-			fDeltaSumX = diffX;
-		else
-			fDeltaSumX += diffX;
+		if (diffX == 0) {
+			if (fIdlePacketsX < kMaxIdlePacketsBeforeReset)
+				fIdlePacketsX++;
+			if (fIdlePacketsX >= kMaxIdlePacketsBeforeReset)
+				fDeltaSumX = 0;
+		} else {
+			fIdlePacketsX = 0;
+			if ((fDeltaSumX > 0 && diffX < 0) || (fDeltaSumX < 0 && diffX > 0))
+				fDeltaSumX = diffX;
+			else
+				fDeltaSumX += diffX;
+		}
 
-		if ((fDeltaSumY > 0 && diffY < 0) || (fDeltaSumY < 0 && diffY > 0))
-			fDeltaSumY = diffY;
-		else
-			fDeltaSumY += diffY;
+		if (diffY == 0) {
+			if (fIdlePacketsY < kMaxIdlePacketsBeforeReset)
+				fIdlePacketsY++;
+			if (fIdlePacketsY >= kMaxIdlePacketsBeforeReset)
+				fDeltaSumY = 0;
+		} else {
+			fIdlePacketsY = 0;
+			if ((fDeltaSumY > 0 && diffY < 0) || (fDeltaSumY < 0 && diffY > 0))
+				fDeltaSumY = diffY;
+			else
+				fDeltaSumY += diffY;
+		}
 	}
 
 	fPreviousX = posX;
 	fPreviousY = posY;
 
-	// compute current delta and keep the unemitted remainder in fDeltaSum
+	// compute current delta; what is left of it after the whole steps stays
+	// in the accumulated delta for the next event, so that a pad reporting
+	// often, with small steps each time, does not lose part of the movement
 	xDelta = fDeltaSumX / translation;
 	yDelta = fDeltaSumY / translation;
-	if (xDelta >= 1.0) {
-		xDelta = make_small(1.0 + (xDelta - 1.0) * acceleration);
-		fDeltaSumX -= (1.0 + (xDelta - 1.0) / acceleration) * translation;
-	} else if (xDelta <= -1.0) {
-		xDelta = make_small(-1.0 + (xDelta + 1.0) * acceleration);
-		fDeltaSumX -= (-1.0 + (xDelta + 1.0) / acceleration) * translation;
-	} else {
-		xDelta = 0;
-	}
+	if (xDelta > 1.0)
+		xDelta = 1.0 + (xDelta - 1.0) * acceleration;
+	else if (xDelta < -1.0)
+		xDelta = -1.0 + (xDelta + 1.0) * acceleration;
 
-	if (yDelta >= 1.0) {
-		yDelta = make_small(1.0 + (yDelta - 1.0) * acceleration);
-		fDeltaSumY -= (1.0 + (yDelta - 1.0) / acceleration) * translation;
-	} else if (yDelta <= -1.0) {
-		yDelta = make_small(-1.0 + (yDelta + 1.0) * acceleration);
-		fDeltaSumY -= (-1.0 + (yDelta + 1.0) / acceleration) * translation;
-	} else {
-		yDelta = 0;
-	}
+	if (yDelta > 1.0)
+		yDelta = 1.0 + (yDelta - 1.0) * acceleration;
+	else if (yDelta < -1.0)
+		yDelta = -1.0 + (yDelta + 1.0) * acceleration;
+
+	// the steps made are taken off in raw units, before the acceleration
+	float stepX = make_small(xDelta);
+	float stepY = make_small(yDelta);
+	fDeltaSumX -= unaccelerate(stepX, acceleration) * translation;
+	fDeltaSumY -= unaccelerate(stepY, acceleration) * translation;
+
+	xDelta = stepX;
+	yDelta = stepY;
 }
 
 

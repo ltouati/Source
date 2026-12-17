@@ -15,6 +15,10 @@
 	  method list lock, so the next IS_SET_METHOD hung the input_server
 	  looper. Press Alt+Space once before running this test to check it;
 	  if it fails, input_server no longer answers and you have to reboot.
+	- high-rate shallow diagonal touchpad motion (sub-pixel remainder on the
+	  slower axis must survive alternating zero-delta packets) and long
+	  vertical drags with rare +1 X creep (axis remainder must reset after
+	  consecutive idle packets to avoid sideways drift).
 */
 
 
@@ -241,6 +245,34 @@ test_high_rate_diagonal_motion()
 		totalX, totalY);
 	report(totalX >= 75 && totalY >= 8,
 		"high-rate diagonal motion preserves sub-pixel remainder", detail);
+
+	// Long vertical drag with occasional +1 X creep every 6 packets should
+	// reset fDeltaSumX after idle packets instead of drifting sideways.
+	TouchpadMovement vertical;
+	vertical.SetSettings(kDefaultTouchpadSettings);
+	vertical.SetSpecs(specs);
+	int32 driftX = 0;
+	int32 moveY = 0;
+	x = 1000;
+	y = 1000;
+	for (uint32 i = 0; i < 120; i++) {
+		y += 18;
+		if ((i % 6) == 0)
+			x += 1;
+		event.xPosition = x;
+		event.yPosition = y;
+		mouse_movement result;
+		bigtime_t repeatTimeout = B_INFINITE_TIMEOUT;
+		if (vertical.EventToMovement(&event, &result, repeatTimeout) == B_OK) {
+			driftX += result.xdelta;
+			moveY += result.ydelta;
+		}
+	}
+	snprintf(detail, sizeof(detail), "driftX=%" B_PRId32 ", moveY=%" B_PRId32,
+		driftX, moveY);
+	report(driftX == 0 && moveY > 100,
+		"long vertical drag with rare +1 X creep does not drift sideways",
+		detail);
 }
 
 
