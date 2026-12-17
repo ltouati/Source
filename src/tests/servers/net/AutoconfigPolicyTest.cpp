@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All Rights Reserved.
+ * Copyright 2026, Lionel Touati. All Rights Reserved.
  * SPDX-License-Identifier: MIT
  *
  * Host unit tests for net_server autoconfiguration policy and Wi-Fi auto-join
@@ -37,6 +37,7 @@ test_settings_ipv6_only_keeps_ipv4_autoconfig()
 	input.explicitAutoIPv4 = false;
 	input.explicitAutoIPv6 = false;
 	input.isWireless = true;
+	input.isEthernetOrWireless = true;
 	input.isLoopback = false;
 	input.fromSettings = true;
 
@@ -49,6 +50,15 @@ test_settings_ipv6_only_keeps_ipv4_autoconfig()
 	input.explicitAutoIPv6 = true;
 	d = resolve_interface_autoconfig(input);
 	CHECK(d.autoIPv4 == true);
+	CHECK(d.autoIPv6 == true);
+	CHECK(d.needsLooper == true);
+
+	// Non-Ethernet/non-wireless interface (e.g. IPv6-only tunnel) must NOT
+	// implicitly enable IPv4 DHCP when inet is omitted from settings.
+	input.isWireless = false;
+	input.isEthernetOrWireless = false;
+	d = resolve_interface_autoconfig(input);
+	CHECK(d.autoIPv4 == false);
 	CHECK(d.autoIPv6 == true);
 	CHECK(d.needsLooper == true);
 }
@@ -64,6 +74,7 @@ test_explicit_disabled_ipv4_is_respected()
 	input.explicitAutoIPv4 = false;
 	input.explicitAutoIPv6 = true;
 	input.isWireless = true;
+	input.isEthernetOrWireless = true;
 	input.isLoopback = false;
 	input.fromSettings = true;
 
@@ -85,6 +96,7 @@ test_wireless_static_ipv4_disabled_ipv6_still_runs_looper()
 	input.explicitAutoIPv4 = false;
 	input.explicitAutoIPv6 = false;
 	input.isWireless = true;
+	input.isEthernetOrWireless = true;
 	input.isLoopback = false;
 	input.fromSettings = true;
 
@@ -113,6 +125,7 @@ test_direct_ipv6_only_autoconfig_and_loopback()
 	input.explicitAutoIPv4 = false;
 	input.explicitAutoIPv6 = true;
 	input.isWireless = false;
+	input.isEthernetOrWireless = true;
 	input.isLoopback = false;
 	input.fromSettings = false;
 
@@ -126,6 +139,7 @@ test_direct_ipv6_only_autoconfig_and_loopback()
 	input.sawIPv6 = true;
 	input.explicitAutoIPv4 = false;
 	input.explicitAutoIPv6 = false;
+	input.isEthernetOrWireless = false;
 	input.isLoopback = true;
 	input.fromSettings = false;
 
@@ -146,6 +160,7 @@ test_static_ipv4_omitted_ipv6_keeps_ipv6_autoconfig()
 	input.explicitAutoIPv4 = false;
 	input.explicitAutoIPv6 = false;
 	input.isWireless = false;
+	input.isEthernetOrWireless = true;
 	input.isLoopback = false;
 	input.fromSettings = true;
 

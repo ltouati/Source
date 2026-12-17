@@ -304,10 +304,15 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgAutoJoinNetwork:
 		{
 			status_t status = _AutoJoinNetwork(*message);
-			if (status != B_OK) {
+			if (status == B_ENTRY_NOT_FOUND) {
+				// No known network appeared in this scan (e.g. initial boot
+				// scan before all channels were probed). Clear the in-flight
+				// join lockout only for the current looper so real join
+				// failures still back off and stale loopers are ignored.
 				const char* device = message->GetString("device", NULL);
 				uint32 sequence = 0;
 				if (device != NULL
+					&& _IsFromLooperForDevice(*message, device)
 					&& message->FindUInt32("sequence", &sequence) == B_OK) {
 					AutoconfigLooper* looper = _LooperForDevice(device);
 					if (looper != NULL) {
@@ -564,6 +569,7 @@ NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 	policyInput.explicitAutoIPv4 = false;
 	policyInput.explicitAutoIPv6 = false;
 	policyInput.isWireless = false;
+	policyInput.isEthernetOrWireless = false;
 	policyInput.isLoopback = false;
 	policyInput.fromSettings = fromSettings;
 
@@ -728,6 +734,10 @@ NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 	BNetworkDevice networkDevice(name);
 	policyInput.isWireless = networkDevice.IsWireless();
 	policyInput.isLoopback = (interface.Flags() & IFF_LOOPBACK) != 0;
+	policyInput.isEthernetOrWireless = policyInput.isWireless
+		|| (!policyInput.isLoopback
+			&& (interface.Flags() & IFF_POINTOPOINT) == 0
+			&& strncmp(name, "/dev/net/", 9) == 0);
 
 	InterfaceAutoconfigDecision policy
 		= resolve_interface_autoconfig(policyInput);
@@ -1448,6 +1458,7 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 
 	// Choose among configured networks
 
+	bool attemptedJoin = false;
 	uint32 cookie = 0;
 	BMessage networkMessage;
 	while (fSettings.GetNextNetwork(cookie, networkMessage) == B_OK) {
@@ -1488,6 +1499,7 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 				continue;
 			}
 
+			attemptedJoin = true;
 			status = _JoinNetwork(message, mac != NULL ? &link : NULL,
 				network.name);
 			printf("auto join network \"%s\": %s\n", network.name,
@@ -1497,7 +1509,7 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 		}
 	}
 
-	return B_NO_INIT;
+	return attemptedJoin ? B_NO_INIT : B_ENTRY_NOT_FOUND;
 }
 
 
