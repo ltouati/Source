@@ -30,6 +30,10 @@
 #include "nvmm_internal.h"
 #include "nvmm_ioctl.h"
 #include "nvmm_irqchip.h"
+#include "nvmm_pt.h"
+#ifdef __HAIKU__
+#include <unistd.h>
+#endif
 
 static struct nvmm_machine machines[NVMM_MAX_MACHINES];
 volatile unsigned int nvmm_nmachines __cacheline_aligned;
@@ -257,6 +261,7 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	}
 
 	(*nvmm_impl->machine_create)(mach);
+	nvmm_pt_machine_init(mach);
 
 	args->machid = mach->machid;
 	nvmm_machine_put(mach);
@@ -287,6 +292,12 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 	struct nvmm_cpu *vcpu;
 	int error;
 	size_t i;
+
+	/*
+	 * Quiesce passthrough PCI devices, hardware MSI ISRs, and IOMMU domain
+	 * FIRST so no real hardware can DMA or fire ISRs during teardown.
+	 */
+	nvmm_pt_machine_destroy(mach);
 
 	/*
 	 * Stop timer-driven IRQ sources FIRST so no asynchronous timer or
@@ -833,6 +844,11 @@ nvmm_hva_unmap(struct nvmm_owner *owner, struct nvmm_ioc_hva_unmap *args)
 	if (error)
 		return error;
 
+	if (nvmm_pt_hva_is_pinned(mach, args->hva, args->size)) {
+		nvmm_machine_put(mach);
+		return EBUSY;
+	}
+
 	error = nvmm_hmapping_unmap(mach, args->hva, args->size);
 
 	nvmm_machine_put(mach);
@@ -1189,6 +1205,69 @@ nvmm_vlapic_msi_ioctl(struct nvmm_owner *owner,
 	return error;
 }
 
+static int
+nvmm_iommu_info_ioctl(struct nvmm_ioc_iommu_info *args)
+{
+	nvmm_vtd_get_info(args);
+	return 0;
+}
+
+static int
+nvmm_pt_dispatch_mach(struct nvmm_owner *owner, nvmm_machid_t machid,
+	unsigned long cmd, void *data)
+{
+	struct nvmm_machine *mach;
+	int error;
+
+#ifdef __HAIKU__
+	if (geteuid() != 0)
+		return EPERM;
+#endif
+
+	error = nvmm_machine_get(owner, machid, &mach, false);
+	if (error)
+		return error;
+
+	switch (cmd) {
+	case NVMM_IOC_PCI_ATTACH:
+		error = nvmm_pt_pci_attach(mach, data);
+		break;
+	case NVMM_IOC_PCI_DETACH:
+		error = nvmm_pt_pci_detach(mach, data);
+		break;
+	case NVMM_IOC_PCI_CONFIG:
+		error = nvmm_pt_pci_config(mach, data);
+		break;
+	case NVMM_IOC_PCI_RESET:
+		error = nvmm_pt_pci_reset(mach, data);
+		break;
+	case NVMM_IOC_PCI_MSI_MAP:
+		error = nvmm_pt_pci_msi_map(mach, data);
+		break;
+	case NVMM_IOC_PCI_MSI_UNMAP:
+		error = nvmm_pt_pci_msi_unmap(mach, data);
+		break;
+	case NVMM_IOC_GPA_MAP_MMIO:
+		error = nvmm_pt_gpa_map_mmio(mach, data);
+		break;
+	case NVMM_IOC_GPA_UNMAP_MMIO:
+		error = nvmm_pt_gpa_unmap_mmio(mach, data);
+		break;
+	case NVMM_IOC_IOMMU_MAP:
+		error = nvmm_pt_iommu_map(mach, data);
+		break;
+	case NVMM_IOC_IOMMU_UNMAP:
+		error = nvmm_pt_iommu_unmap(mach, data);
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+
+	nvmm_machine_put(mach);
+	return error;
+}
+
 /* -------------------------------------------------------------------------- */
 
 int
@@ -1239,6 +1318,38 @@ nvmm_ioctl(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		return nvmm_pic_set_irq(owner, data);
 	case NVMM_IOC_VLAPIC_MSI:
 		return nvmm_vlapic_msi_ioctl(owner, data);
+	case NVMM_IOC_IOMMU_INFO:
+		return nvmm_iommu_info_ioctl(data);
+	case NVMM_IOC_PCI_ATTACH:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_pci_attach *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_DETACH:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_pci_detach *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_CONFIG:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_pci_config *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_RESET:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_pci_reset *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_MSI_MAP:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_pci_msi_map *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_MSI_UNMAP:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_pci_msi_unmap *)data)->machid, cmd, data);
+	case NVMM_IOC_GPA_MAP_MMIO:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_gpa_map_mmio *)data)->machid, cmd, data);
+	case NVMM_IOC_GPA_UNMAP_MMIO:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_gpa_unmap_mmio *)data)->machid, cmd, data);
+	case NVMM_IOC_IOMMU_MAP:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_iommu_map *)data)->machid, cmd, data);
+	case NVMM_IOC_IOMMU_UNMAP:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_iommu_unmap *)data)->machid, cmd, data);
 	default:
 		return EINVAL;
 	}

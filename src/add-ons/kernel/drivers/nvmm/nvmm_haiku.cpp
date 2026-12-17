@@ -12,6 +12,7 @@ extern "C" {
 #include "nvmm.h"
 #include "nvmm_internal.h"
 #include "nvmm_os.h"
+#include "nvmm_pt.h"
 #include "x86/nvmm_x86_internal.h"
 }
 
@@ -761,6 +762,100 @@ os_vmobj_unmap(os_vmmap_t *map, vaddr_t start, vaddr_t end, bool wired __unused)
 }
 
 
+extern "C" int
+os_vmspace_map_mmio(os_vmspace_t *vm, gpaddr_t gpa, paddr_t hpa,
+	size_t size, uint32_t memtype)
+{
+	if (vm == NULL || vm->address_space == NULL || size == 0 ||
+	    size > (4ULL << 30) ||
+	    (gpa % PAGE_SIZE) != 0 || (hpa % PAGE_SIZE) != 0 ||
+	    (size % PAGE_SIZE) != 0)
+		return EINVAL;
+
+	uint32 haikuMemType = (memtype == NVMM_MMIO_WC)
+		? B_WRITE_COMBINING_MEMORY : B_UNCACHED_MEMORY;
+
+	VMCache *cache = NULL;
+	status_t status = VMCacheFactory::CreateDeviceCache(cache, hpa);
+	if (status != B_OK)
+		return ENOMEM;
+
+	cache->virtual_base = 0;
+	cache->virtual_end = size;
+
+	VMAddressSpace *addressSpace = vm->address_space;
+	status = addressSpace->WriteLock();
+	if (status != B_OK) {
+		cache->ReleaseRef();
+		return EINVAL;
+	}
+
+	cache->Lock();
+	virtual_address_restrictions restrictions = {};
+	restrictions.address = (void *)gpa;
+	restrictions.address_specification = B_EXACT_ADDRESS;
+	restrictions.alignment = B_PAGE_SIZE;
+
+	VMArea *area = NULL;
+	void *mappedAddr = (void *)gpa;
+	status = vm_map_cache(addressSpace, cache, 0, "nvmm_pt_mmio",
+		size, B_FULL_LOCK, B_READ_AREA | B_WRITE_AREA,
+		B_READ_AREA | B_WRITE_AREA, REGION_NO_PRIVATE_MAP,
+		CREATE_AREA_DONT_COMMIT_MEMORY,
+		&restrictions, false, &area, &mappedAddr);
+	if (status != B_OK) {
+		cache->ReleaseRefLocked();
+		cache->Unlock();
+		addressSpace->WriteUnlock();
+		return ENOMEM;
+	}
+
+	area->SetMemoryType(haikuMemType);
+	cache->Unlock();
+
+	/* Pre-populate EPT/RVI entries directly with requested UC/WC memory type */
+	VMTranslationMap *map = addressSpace->TranslationMap();
+	size_t reservePages = map->MaxPagesNeededToMap(gpa, gpa + size - 1);
+	vm_page_reservation reservation;
+	vm_page_reserve_pages(&reservation, reservePages, VM_PRIORITY_SYSTEM);
+
+	map->Lock();
+	status_t mapStatus = B_OK;
+	for (size_t off = 0; off < size; off += B_PAGE_SIZE) {
+		mapStatus = map->Map(gpa + off, hpa + off,
+			B_READ_AREA | B_WRITE_AREA, haikuMemType, &reservation);
+		if (mapStatus != B_OK)
+			break;
+	}
+	map->Unlock();
+	vm_page_unreserve_pages(&reservation);
+
+	if (mapStatus != B_OK) {
+		vm_unmap_address_range(addressSpace, gpa, size, true);
+		addressSpace->WriteUnlock();
+		os_ipi_kick(vm);
+		return ENOMEM;
+	}
+
+	addressSpace->WriteUnlock();
+	os_ipi_kick(vm);
+	return 0;
+}
+
+
+extern "C" void
+os_vmspace_unmap_mmio(os_vmspace_t *vm, gpaddr_t gpa, size_t size)
+{
+	if (vm == NULL || vm->address_space == NULL || size == 0)
+		return;
+	VMAddressSpace *addressSpace = vm->address_space;
+	addressSpace->WriteLock();
+	vm_unmap_address_range(addressSpace, gpa, size, true);
+	addressSpace->WriteUnlock();
+	os_ipi_kick(vm);
+}
+
+
 extern "C" status_t
 os_cpuset_init(os_cpuset_t **cpuset)
 {
@@ -925,6 +1020,7 @@ init_driver(void)
 	if (nvmm_init())
 		return B_ERROR;
 
+	(void)nvmm_vtd_init();
 	TRACE_ALWAYS("nvmm: init_driver OK\n");
 	return B_OK;
 }
@@ -934,5 +1030,6 @@ void
 uninit_driver(void)
 {
 	TRACE_ALWAYS("nvmm: uninit_driver\n");
+	nvmm_vtd_fini();
 	nvmm_fini();
 }
