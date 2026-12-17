@@ -13,4 +13,9 @@ if $(TARGET_ARCH) = x86_64 {
 		venus_pci_dev.c
 		: libvenus_transport.so libnetwork.so
 	;
+
+	SimpleTest venus_vk_icd_test :
+		venus_vk_icd_test.c
+		: libvulkan_renku_venus.so libvenus_transport.so
+	;
 }

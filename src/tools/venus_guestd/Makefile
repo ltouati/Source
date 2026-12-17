@@ -7,7 +7,7 @@ LDFLAGS ?= -ldl -lpthread -lm
 
 all: venus_guestd
 
-venus_guestd: venus_guestd.c ../../../headers/private/graphics/venus/venus_protocol.h ../../../headers/private/graphics/venus/venus_ring.h
+venus_guestd: venus_guestd.c venus_guestd_vk_exec.h ../../../headers/private/graphics/venus/venus_protocol.h ../../../headers/private/graphics/venus/venus_ring.h ../../../headers/private/graphics/venus/venus_vk_wire.h
 	$(CC) $(CFLAGS) -o $@ venus_guestd.c $(LDFLAGS)
 
 clean:

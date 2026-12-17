@@ -121,6 +121,9 @@ venus_strerror(int status)
 #define VENUS_FEAT_TIMELINE_FENCE	(1U << 3) /* async fence events */
 #define VENUS_FEAT_PRESENT_BLIT		(1U << 4) /* Mode-A present blit */
 #define VENUS_FEAT_MSI			(1U << 5) /* PCI MSI delivery */
+#define VENUS_FEAT_HW_GPU		(1U << 6) /* Physical dGPU/iGPU active */
+#define VENUS_FEAT_EXT_MEM_HOST		(1U << 7) /* VK_EXT_external_memory_host */
+#define VENUS_FEAT_VK_CS_EXEC		(1U << 8) /* Reverse-Venus Vulkan CS */
 
 /* Default Ring Sizes (must be powers of two, page-aligned) */
 #define VENUS_SHM_HEADER_SIZE		4096U
@@ -145,6 +148,7 @@ enum venus_opcode {
 	VENUS_CMD_FENCE_CREATE		= 0x000A,
 	VENUS_CMD_PRESENT_BLIT		= 0x000B,
 	VENUS_CMD_PING			= 0x000C,
+	VENUS_CMD_VK_EXEC		= 0x000D,
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -153,6 +157,7 @@ enum venus_opcode {
 	VENUS_RSP_GENERIC		= 0x8003,
 	VENUS_RSP_PRESENT_BLIT		= 0x800B,
 	VENUS_RSP_PONG			= 0x800C,
+	VENUS_RSP_VK_EXEC		= 0x800D,
 
 	VENUS_EVT_FENCE_SIGNAL		= 0x9001,
 	VENUS_EVT_GUEST_SHUTDOWN	= 0x9002,

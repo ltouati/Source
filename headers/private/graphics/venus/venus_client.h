@@ -78,6 +78,14 @@ int venus_client_present_blit(struct venus_client *client, uint32_t ctx_id,
 	uint32_t width, uint32_t height, uint32_t stride, uint32_t format,
 	uint32_t frame_index, struct venus_rsp_present_blit *out_rsp);
 
+/*
+ * Execute a synchronous Reverse-Venus Vulkan CS request (RVKS) on the guest
+ * GPU daemon and receive its response payload.
+ */
+int venus_client_vk_exec(struct venus_client *client, uint32_t ctx_id,
+	const void *req_data, uint32_t req_size,
+	void *rsp_buf, uint32_t rsp_cap, uint32_t *out_rsp_size);
+
 #ifdef __cplusplus
 }
 #endif

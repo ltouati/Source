@@ -938,3 +938,34 @@ venus_client_present_blit(struct venus_client *c, uint32_t ctx_id,
 	pthread_mutex_unlock(&c->lock);
 	return rc;
 }
+
+
+int
+venus_client_vk_exec(struct venus_client *c, uint32_t ctx_id,
+	const void *req_data, uint32_t req_size,
+	void *rsp_buf, uint32_t rsp_cap, uint32_t *out_rsp_size)
+{
+	struct venus_msg_header hdr;
+	int rc;
+
+	if (c == NULL || req_data == NULL || req_size == 0 ||
+	    req_size > VENUS_MAX_MSG_PAYLOAD)
+		return VENUS_ERR_INVALID;
+
+	pthread_mutex_lock(&c->lock);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_VK_EXEC;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = ++c->next_request_id;
+	hdr.ctx_id = ctx_id;
+
+	rc = venus_push_h2g_blocking(c, &hdr, req_data, req_size, NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_VK_EXEC, rsp_buf, rsp_cap, out_rsp_size,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	pthread_mutex_unlock(&c->lock);
+	return rc;
+}

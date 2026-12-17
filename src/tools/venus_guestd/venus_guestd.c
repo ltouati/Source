@@ -61,6 +61,9 @@ typedef uint64_t VkPipelineCache;
 #define VK_SUCCESS				0
 #define VK_WHOLE_SIZE				(~0ULL)
 #define VK_API_VERSION_1_0			((1U << 22) | (0U << 12) | 0U)
+#define VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU	1U
+#define VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU	2U
+#define VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU	3U
 #define VK_PHYSICAL_DEVICE_TYPE_CPU		4U
 
 #define VK_STRUCTURE_TYPE_APPLICATION_INFO		0
@@ -114,6 +117,7 @@ typedef uint64_t VkPipelineCache;
 #define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT	0x00000001U
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT	0x00000002U
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT	0x00000004U
+#define VK_MEMORY_PROPERTY_HOST_CACHED_BIT	0x00000008U
 #define VK_COMMAND_BUFFER_LEVEL_PRIMARY		0
 #define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x00000001U
 #define VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT	0x00000001U
@@ -600,6 +604,99 @@ struct VkRenderPassBeginInfo {
 	const union VkClearValue *pClearValues;
 };
 
+struct VkExtensionProperties {
+	char extensionName[256];
+	uint32_t specVersion;
+};
+
+struct VkDescriptorSetLayoutBinding {
+	uint32_t binding;
+	int descriptorType;
+	uint32_t descriptorCount;
+	VkFlags stageFlags;
+	const void *pImmutableSamplers;
+};
+
+struct VkDescriptorSetLayoutCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t bindingCount;
+	const struct VkDescriptorSetLayoutBinding *pBindings;
+};
+
+struct VkDescriptorPoolSize {
+	int type;
+	uint32_t descriptorCount;
+};
+
+struct VkDescriptorPoolCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t maxSets;
+	uint32_t poolSizeCount;
+	const struct VkDescriptorPoolSize *pPoolSizes;
+};
+
+struct VkDescriptorSetAllocateInfo {
+	int sType;
+	const void *pNext;
+	uint64_t descriptorPool;
+	uint32_t descriptorSetCount;
+	const uint64_t *pSetLayouts;
+};
+
+struct VkDescriptorBufferInfo {
+	VkBuffer buffer;
+	VkDeviceSize offset;
+	VkDeviceSize range;
+};
+
+struct VkWriteDescriptorSet {
+	int sType;
+	const void *pNext;
+	uint64_t dstSet;
+	uint32_t dstBinding;
+	uint32_t dstArrayElement;
+	uint32_t descriptorCount;
+	int descriptorType;
+	const void *pImageInfo;
+	const struct VkDescriptorBufferInfo *pBufferInfo;
+	const void *pTexelBufferView;
+};
+
+struct VkPipelineDynamicStateCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t dynamicStateCount;
+	const int *pDynamicStates;
+};
+
+struct VkComputePipelineCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	struct VkPipelineShaderStageCreateInfo stage;
+	VkPipelineLayout layout;
+	VkPipeline basePipelineHandle;
+	int32_t basePipelineIndex;
+};
+
+struct VkBufferCopy {
+	VkDeviceSize srcOffset;
+	VkDeviceSize dstOffset;
+	VkDeviceSize size;
+};
+
+struct VkMemoryBarrier {
+	int sType;
+	const void *pNext;
+	VkFlags srcAccessMask;
+	VkFlags dstAccessMask;
+};
+
 struct vk_funcs {
 	void *lib;
 	VkResult (*CreateInstance)(const struct VkInstanceCreateInfo *, const void *, VkInstance *);
@@ -660,6 +757,33 @@ struct vk_funcs {
 	void (*CmdCopyImageToBuffer)(VkCommandBuffer, VkImage, int, VkBuffer,
 		uint32_t, const struct VkBufferImageCopy *);
 	VkResult (*QueueSubmit)(VkQueue, uint32_t, const struct VkSubmitInfo *, VkFence);
+	/* Milestone 3 optional/extended core Vulkan 1.0 procs for RVKS */
+	VkResult (*EnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char *,
+		uint32_t *, struct VkExtensionProperties *);
+	VkResult (*DeviceWaitIdle)(VkDevice);
+	VkResult (*CreateDescriptorSetLayout)(VkDevice,
+		const struct VkDescriptorSetLayoutCreateInfo *, const void *, uint64_t *);
+	void (*DestroyDescriptorSetLayout)(VkDevice, uint64_t, const void *);
+	VkResult (*CreateDescriptorPool)(VkDevice,
+		const struct VkDescriptorPoolCreateInfo *, const void *, uint64_t *);
+	void (*DestroyDescriptorPool)(VkDevice, uint64_t, const void *);
+	VkResult (*AllocateDescriptorSets)(VkDevice,
+		const struct VkDescriptorSetAllocateInfo *, uint64_t *);
+	void (*UpdateDescriptorSets)(VkDevice, uint32_t,
+		const struct VkWriteDescriptorSet *, uint32_t, const void *);
+	VkResult (*CreateComputePipelines)(VkDevice, VkPipelineCache, uint32_t,
+		const struct VkComputePipelineCreateInfo *, const void *, VkPipeline *);
+	void (*CmdSetViewport)(VkCommandBuffer, uint32_t, uint32_t, const struct VkViewport *);
+	void (*CmdSetScissor)(VkCommandBuffer, uint32_t, uint32_t, const struct VkRect2D *);
+	void (*CmdBindIndexBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, int);
+	void (*CmdBindDescriptorSets)(VkCommandBuffer, int, VkPipelineLayout, uint32_t,
+		uint32_t, const uint64_t *, uint32_t, const uint32_t *);
+	void (*CmdDrawIndexed)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+	void (*CmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+	void (*CmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t,
+		const struct VkBufferCopy *);
+	void (*CmdCopyBufferToImage)(VkCommandBuffer, VkBuffer, VkImage, int,
+		uint32_t, const struct VkBufferImageCopy *);
 };
 
 /* -------------------------------------------------------------------------- */
@@ -699,6 +823,7 @@ struct virgl_funcs {
 	bool active;
 	int (*init)(void *cookie, int flags, struct virgl_renderer_callbacks *cb);
 	void (*poll)(void);
+	void (*get_cap_set)(uint32_t set, uint32_t *max_ver, uint32_t *max_size);
 	void (*fill_caps)(uint32_t set, uint32_t version, void *caps);
 	int (*context_create_with_flags)(uint32_t ctx_id, uint32_t ctx_flags,
 		uint32_t nlen, const char *name);
@@ -736,9 +861,23 @@ struct guest_ctx_entry {
 	char name[64];
 };
 
+#include <graphics/venus/venus_vk_wire.h>
+
+struct guestd_state;
+struct rvk_exec_state;
+static bool guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset, uint64_t len);
+static void guestd_push_g2h(struct guestd_state *g, const struct venus_msg_header *hdr,
+	const void *payload, uint32_t payload_len);
+static void guestd_signal_fence(struct guestd_state *g, uint32_t ctx_id,
+	uint32_t ring_idx, uint64_t fence_id);
+static uint64_t monotonic_ns(void);
+static uint32_t vk_find_memory_type(const struct VkPhysicalDeviceMemoryProperties *props,
+	uint32_t type_filter, VkFlags required);
+
 struct guestd_state {
 	bool loopback;
 	bool prefer_lavapipe;
+	const char *gpu_selector;
 	bool verbose;
 
 	/* Shared memory & rings */
@@ -771,8 +910,12 @@ struct guestd_state {
 	VkQueue vk_queue;
 	VkCommandPool vk_cmd_pool;
 	uint32_t vk_queue_family;
+	uint32_t vk_queue_flags;
+	bool vk_has_ext_mem_host;
+	bool vk_is_hw_gpu;
 	struct VkPhysicalDeviceProperties vk_props;
 	struct VkPhysicalDeviceMemoryProperties vk_mem_props;
+	struct rvk_exec_state *rvk;
 
 	/* Active contexts & blobs */
 	struct guest_ctx_entry contexts[GUESTD_MAX_CONTEXTS];
@@ -954,6 +1097,28 @@ guestd_init_vulkan(struct guestd_state *g)
 	LOAD_VK(QueueSubmit);
 #undef LOAD_VK
 
+#define LOAD_VK_OPT(name) do { \
+	*(void **)(&vk->name) = dlsym(vk->lib, "vk" #name); \
+} while (0)
+	LOAD_VK_OPT(EnumerateDeviceExtensionProperties);
+	LOAD_VK_OPT(DeviceWaitIdle);
+	LOAD_VK_OPT(CreateDescriptorSetLayout);
+	LOAD_VK_OPT(DestroyDescriptorSetLayout);
+	LOAD_VK_OPT(CreateDescriptorPool);
+	LOAD_VK_OPT(DestroyDescriptorPool);
+	LOAD_VK_OPT(AllocateDescriptorSets);
+	LOAD_VK_OPT(UpdateDescriptorSets);
+	LOAD_VK_OPT(CreateComputePipelines);
+	LOAD_VK_OPT(CmdSetViewport);
+	LOAD_VK_OPT(CmdSetScissor);
+	LOAD_VK_OPT(CmdBindIndexBuffer);
+	LOAD_VK_OPT(CmdBindDescriptorSets);
+	LOAD_VK_OPT(CmdDrawIndexed);
+	LOAD_VK_OPT(CmdDispatch);
+	LOAD_VK_OPT(CmdCopyBuffer);
+	LOAD_VK_OPT(CmdCopyBufferToImage);
+#undef LOAD_VK_OPT
+
 	struct VkApplicationInfo app;
 	memset(&app, 0, sizeof(app));
 	app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -982,19 +1147,54 @@ guestd_init_vulkan(struct guestd_state *g)
 	if (vk->EnumeratePhysicalDevices(g->vk_instance, &dev_count, devs) != VK_SUCCESS)
 		goto fail;
 
-	/* Select lavapipe / CPU device if requested, otherwise first device. */
+	/* Select GPU according to --gpu (auto|discrete|integrated|cpu|<substr>). */
 	uint32_t chosen = 0;
+	int best_score = -1;
 	uint32_t i;
 	for (i = 0; i < dev_count; i++) {
 		struct VkPhysicalDeviceProperties props;
 		memset(&props, 0, sizeof(props));
 		vk->GetPhysicalDeviceProperties(devs[i], &props);
-		if (g->prefer_lavapipe &&
-		    (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
-		     strstr(props.deviceName, "llvmpipe") != NULL ||
-		     strstr(props.deviceName, "lavapipe") != NULL)) {
+		bool is_cpu = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+			|| (strstr(props.deviceName, "llvmpipe") != NULL)
+			|| (strstr(props.deviceName, "lavapipe") != NULL);
+		int score = 0;
+
+		if (g->gpu_selector != NULL && g->gpu_selector[0] != '\0') {
+			if (strcmp(g->gpu_selector, "discrete") == 0) {
+				score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 100 : 1;
+			} else if (strcmp(g->gpu_selector, "integrated") == 0) {
+				score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 100 : 1;
+			} else if (strcmp(g->gpu_selector, "cpu") == 0) {
+				score = is_cpu ? 100 : 1;
+			} else if (strcmp(g->gpu_selector, "auto") == 0) {
+				if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+					score = 100;
+				else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+					score = 80;
+				else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU)
+					score = 50;
+				else
+					score = 20;
+			} else {
+				score = (strstr(props.deviceName, g->gpu_selector) != NULL) ? 100 : 1;
+			}
+		} else if (g->prefer_lavapipe) {
+			score = is_cpu ? 100 : 10;
+		} else {
+			if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+				score = 100;
+			else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+				score = 80;
+			else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU)
+				score = 50;
+			else
+				score = 20;
+		}
+
+		if (score > best_score) {
+			best_score = score;
 			chosen = i;
-			break;
 		}
 	}
 
@@ -1002,6 +1202,30 @@ guestd_init_vulkan(struct guestd_state *g)
 	memset(&g->vk_props, 0, sizeof(g->vk_props));
 	vk->GetPhysicalDeviceProperties(g->vk_phys, &g->vk_props);
 	vk->GetPhysicalDeviceMemoryProperties(g->vk_phys, &g->vk_mem_props);
+	g->vk_is_hw_gpu = (g->vk_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+		|| (g->vk_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+
+	/* Probe VK_EXT_external_memory_host for zero-copy SHM DMA */
+	g->vk_has_ext_mem_host = false;
+	if (vk->EnumerateDeviceExtensionProperties != NULL) {
+		uint32_t ext_cnt = 0;
+		if (vk->EnumerateDeviceExtensionProperties(g->vk_phys, NULL, &ext_cnt, NULL) == VK_SUCCESS &&
+		    ext_cnt > 0 && ext_cnt < 1024) {
+			struct VkExtensionProperties *exts = (struct VkExtensionProperties *)
+				calloc(ext_cnt, sizeof(*exts));
+			if (exts != NULL) {
+				if (vk->EnumerateDeviceExtensionProperties(g->vk_phys, NULL, &ext_cnt, exts) == VK_SUCCESS) {
+					for (uint32_t e = 0; e < ext_cnt; e++) {
+						if (strcmp(exts[e].extensionName, "VK_EXT_external_memory_host") == 0) {
+							g->vk_has_ext_mem_host = true;
+							break;
+						}
+					}
+				}
+				free(exts);
+			}
+		}
+	}
 
 	uint32_t qcount = 0;
 	vk->GetPhysicalDeviceQueueFamilyProperties(g->vk_phys, &qcount, NULL);
@@ -1013,9 +1237,11 @@ guestd_init_vulkan(struct guestd_state *g)
 	vk->GetPhysicalDeviceQueueFamilyProperties(g->vk_phys, &qcount, qprops);
 
 	g->vk_queue_family = UINT32_MAX;
+	g->vk_queue_flags = 0;
 	for (i = 0; i < qcount; i++) {
 		if ((qprops[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT)) != 0) {
 			g->vk_queue_family = i;
+			g->vk_queue_flags = qprops[i].queueFlags;
 			break;
 		}
 	}
@@ -1372,7 +1598,13 @@ guestd_vulkan_render_frame(struct guestd_state *g, uint8_t *dst_pixels,
 	vk->GetBufferMemoryRequirements(g->vk_device, staging_buf, &buf_req);
 	uint32_t buf_mem_idx = vk_find_memory_type(&g->vk_mem_props,
 		buf_req.memoryTypeBits,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+		| VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+	if (buf_mem_idx == UINT32_MAX) {
+		buf_mem_idx = vk_find_memory_type(&g->vk_mem_props,
+			buf_req.memoryTypeBits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	}
 	if (buf_mem_idx == UINT32_MAX)
 		goto cleanup;
 
@@ -1759,6 +1991,7 @@ guestd_init_virgl(struct guestd_state *g)
 
 	LOAD_V(init, "virgl_renderer_init");
 	LOAD_V(poll, "virgl_renderer_poll");
+	*(void **)(&v->get_cap_set) = dlsym(v->lib, "virgl_renderer_get_cap_set");
 	LOAD_V(fill_caps, "virgl_renderer_fill_caps");
 	LOAD_V(context_create_with_flags, "virgl_renderer_context_create_with_flags");
 	LOAD_V(context_destroy, "virgl_renderer_context_destroy");
@@ -1847,6 +2080,10 @@ send_generic_reply(struct guestd_state *g, const struct venus_msg_header *req,
 }
 
 
+/* Include Reverse-Venus Vulkan CS Execution Engine (RVKS) */
+#include "venus_guestd_vk_exec.h"
+
+
 static void
 handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 	const uint8_t *payload)
@@ -1868,7 +2105,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			if (g->virgl.active)
 				rsp.server_features |= VENUS_FEAT_VIRGL_VENUS;
 			if (g->vk_ready) {
-				rsp.server_features |= VENUS_FEAT_VULKAN_DIRECT;
+				rsp.server_features |= VENUS_FEAT_VULKAN_DIRECT | VENUS_FEAT_VK_CS_EXEC;
+				if (g->vk_is_hw_gpu)
+					rsp.server_features |= VENUS_FEAT_HW_GPU;
+				if (g->vk_has_ext_mem_host)
+					rsp.server_features |= VENUS_FEAT_EXT_MEM_HOST;
 				rsp.vk_api_version = g->vk_props.apiVersion;
 				rsp.vk_driver_version = g->vk_props.driverVersion;
 				rsp.vk_vendor_id = g->vk_props.vendorID;
@@ -1920,8 +2161,13 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			rsp.capset_version = cmd.capset_version;
 
 			if (g->virgl.active) {
+				uint32_t max_ver = 0, max_size = 256;
+				if (g->virgl.get_cap_set != NULL)
+					g->virgl.get_cap_set(cmd.capset_id, &max_ver, &max_size);
+				if (max_size == 0 || max_size > VENUS_CAPSET_MAX_DATA)
+					max_size = 256;
 				g->virgl.fill_caps(cmd.capset_id, cmd.capset_version, rsp.data);
-				rsp.data_size = 256;
+				rsp.data_size = max_size;
 			} else {
 				/* Minimal Venus capset v0 descriptor for direct/PoC mode */
 				uint32_t caps[8];
@@ -2002,16 +2248,19 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			memcpy(&cmd, payload, sizeof(cmd));
 
-			size_t i;
+			size_t i, active_ctxs = 0;
 			for (i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
 				if (g->contexts[i].in_use &&
 				    g->contexts[i].ctx_id == cmd.ctx_id) {
 					if (g->virgl.active)
 						g->virgl.context_destroy(cmd.ctx_id);
 					g->contexts[i].in_use = false;
-					break;
 				}
+				if (g->contexts[i].in_use)
+					active_ctxs++;
 			}
+			if (active_ctxs == 0 && g->rvk != NULL)
+				guestd_vk_exec_destroy(g);
 			send_generic_reply(g, req, VENUS_OK);
 			break;
 		}
@@ -2212,6 +2461,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 			break;
 		}
+
+		case VENUS_CMD_VK_EXEC:
+			guestd_handle_vk_exec(g, req, payload);
+			break;
 
 		default:
 			send_generic_reply(g, req, VENUS_ERR_NOSYS);
@@ -2584,13 +2837,14 @@ main(int argc, char **argv)
 		{ "loopback", required_argument, NULL, 'l' },
 		{ "shm-mb", required_argument, NULL, 's' },
 		{ "hardware-vk", no_argument, NULL, 'H' },
+		{ "gpu", required_argument, NULL, 'g' },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "p:l:s:Hvh", long_opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "p:l:s:Hg:vh", long_opts, NULL)) != -1) {
 		switch (opt) {
 			case 'p':
 				pci_bdf = optarg;
@@ -2611,13 +2865,18 @@ main(int argc, char **argv)
 			case 'H':
 				g.prefer_lavapipe = false;
 				break;
+			case 'g':
+				g.gpu_selector = optarg;
+				g.prefer_lavapipe = (strcmp(optarg, "cpu") == 0);
+				break;
 			case 'v':
 				g.verbose = true;
 				break;
 			case 'h':
 			default:
 				fprintf(stderr,
-					"Usage: %s [--pci <bdf> | --loopback <socket>] [--shm-mb <N>] [--hardware-vk]\n",
+					"Usage: %s [--pci <bdf> | --loopback <socket>] [--shm-mb <N>] "
+					"[--hardware-vk] [--gpu auto|discrete|integrated|cpu|<name>]\n",
 					argv[0]);
 				return (opt == 'h') ? 0 : 1;
 		}
@@ -2645,6 +2904,7 @@ main(int argc, char **argv)
 	run_event_loop(&g);
 
 	if (g.vk_ready) {
+		guestd_vk_exec_destroy(&g);
 		if (g.vk_cmd_pool != NULL)
 			g.vk.DestroyCommandPool(g.vk_device, g.vk_cmd_pool, NULL);
 		if (g.vk_device != NULL)
