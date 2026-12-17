@@ -763,10 +763,10 @@ DHCPClient::_Negotiate()
 	status = Target().SendMessage(&fConfiguration, this);
 
 	// configure resolver
-	fResolverConfiguration.AddString("device", Device());
-	fResolverConfiguration.AddString(kResolverFieldSource,
+	fResolverConfiguration.SetString("device", Device());
+	fResolverConfiguration.SetString(kResolverFieldSource,
 		kResolverSourceDHCPv4);
-	fResolverConfiguration.AddBool(kResolverFieldActive, true);
+	fResolverConfiguration.SetBool(kResolverFieldActive, true);
 	if (status == B_OK)
 		status = Target().SendMessage(&fResolverConfiguration, this);
 	return status;
