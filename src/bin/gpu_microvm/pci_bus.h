@@ -18,8 +18,12 @@ extern "C" {
 
 #define PCI_CONFIG_ADDR_PORT	0xCF8U
 #define PCI_CONFIG_DATA_PORT	0xCFCU
-#define PCI_MAX_DEVICES		4U
+#define PCI_MAX_DEVICES		8U
 #define PCI_MSI_CAP_OFFSET	0x50U
+
+struct pci_device;
+typedef void (*pci_cfg_write_cb_t)(void *opaque, struct pci_device *pdev,
+	uint8_t reg, size_t size, uint32_t val);
 
 struct pci_bar {
 	uint64_t base;
@@ -37,6 +41,8 @@ struct pci_device {
 	uint8_t config[256];
 	struct pci_bar bars[6];
 	bool has_msi;
+	pci_cfg_write_cb_t cfg_write_cb;
+	void *cfg_opaque;
 	pthread_mutex_t lock;
 };
 
@@ -57,6 +63,8 @@ int pci_device_set_bar(struct pci_device *pdev, uint8_t bar_idx,
 	uint64_t base, uint64_t size, bool is_64bit, bool prefetchable);
 
 void pci_device_enable_msi_cap(struct pci_device *pdev);
+void pci_device_set_cfg_write_cb(struct pci_device *pdev,
+	pci_cfg_write_cb_t cb, void *opaque);
 
 bool pci_device_get_msi(const struct pci_device *pdev,
 	uint64_t *addr_out, uint32_t *data_out);

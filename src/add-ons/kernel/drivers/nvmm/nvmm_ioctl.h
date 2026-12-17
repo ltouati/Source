@@ -209,4 +209,134 @@ struct nvmm_ioc_vlapic_msi {
 #define NVMM_IOC_PIC_SET_IRQ		_IOW ('N', 25, struct nvmm_ioc_irq_line)
 #define NVMM_IOC_VLAPIC_MSI		_IOW ('N', 26, struct nvmm_ioc_vlapic_msi)
 
+/* -------------------------------------------------------------------------- */
+/* Milestone 2: Intel VT-d IOMMU & VFIO-lite PCIe Passthrough                 */
+/* -------------------------------------------------------------------------- */
+
+#define NVMM_MMIO_UC			0U	/* Uncacheable (register BARs) */
+#define NVMM_MMIO_WC			1U	/* Write-Combining (VRAM BARs) */
+
+#define NVMM_PCI_BAR_IO			(1U << 0)
+#define NVMM_PCI_BAR_64BIT		(1U << 1)
+#define NVMM_PCI_BAR_PREFETCH		(1U << 2)
+
+struct nvmm_pci_bar {
+	uint64_t hpa;
+	uint64_t size;
+	uint32_t flags;
+	uint32_t reserved;
+};
+
+struct nvmm_ioc_iommu_info {
+	uint32_t available;		/* 1 if VT-d DMAR hardware found */
+	uint32_t enabled;		/* 1 if translation is active */
+	uint32_t drhd_count;
+	uint32_t host_addr_width;
+	uint32_t agaw_bits;		/* 39 or 48 */
+	uint32_t snoop_coherent;
+	uint32_t passthrough_supported;
+	uint32_t fault_count;
+};
+
+struct nvmm_ioc_pci_attach {
+	/* input */
+	nvmm_machid_t machid;
+	uint16_t segment;
+	uint8_t bus;
+	uint8_t dev;
+	uint8_t func;
+	uint8_t reserved[3];
+	/* output */
+	uint32_t pt_handle;
+	uint16_t vendor_id;
+	uint16_t device_id;
+	uint16_t subsys_vendor_id;
+	uint16_t subsys_id;
+	uint32_t class_code;
+	uint8_t revision;
+	uint8_t irq_line;
+	uint8_t irq_pin;
+	uint8_t has_flr;
+	uint32_t msi_count;
+	uint32_t msix_count;
+	struct nvmm_pci_bar bars[6];
+};
+
+struct nvmm_ioc_pci_detach {
+	nvmm_machid_t machid;
+	uint32_t pt_handle;
+};
+
+struct nvmm_ioc_pci_config {
+	nvmm_machid_t machid;
+	uint32_t pt_handle;
+	uint16_t offset;
+	uint8_t size;			/* 1, 2, or 4 */
+	uint8_t write;			/* 0=read, 1=write */
+	uint32_t val;
+};
+
+struct nvmm_ioc_pci_reset {
+	nvmm_machid_t machid;
+	uint32_t pt_handle;
+};
+
+struct nvmm_ioc_pci_msi_map {
+	nvmm_machid_t machid;
+	uint32_t pt_handle;
+	uint32_t vector_index;		/* 0..count-1 */
+	uint32_t use_msix;		/* 0=MSI, 1=MSI-X */
+	uint64_t guest_msi_addr;	/* 0xFEE00000... */
+	uint32_t guest_msi_data;
+	uint32_t reserved;
+};
+
+struct nvmm_ioc_pci_msi_unmap {
+	nvmm_machid_t machid;
+	uint32_t pt_handle;
+};
+
+struct nvmm_ioc_gpa_map_mmio {
+	nvmm_machid_t machid;
+	uint32_t pt_handle;
+	gpaddr_t gpa;
+	uint64_t hpa;
+	uint64_t size;
+	uint32_t memtype;		/* NVMM_MMIO_UC or NVMM_MMIO_WC */
+	uint32_t reserved;
+};
+
+struct nvmm_ioc_gpa_unmap_mmio {
+	nvmm_machid_t machid;
+	gpaddr_t gpa;
+	uint64_t size;
+};
+
+struct nvmm_ioc_iommu_map {
+	nvmm_machid_t machid;
+	uintptr_t hva;
+	gpaddr_t gpa;
+	size_t size;
+	uint32_t flags;			/* NVMM_PROT_READ | NVMM_PROT_WRITE */
+	uint32_t reserved;
+};
+
+struct nvmm_ioc_iommu_unmap {
+	nvmm_machid_t machid;
+	gpaddr_t gpa;
+	size_t size;
+};
+
+#define NVMM_IOC_IOMMU_INFO		_IOR ('N', 27, struct nvmm_ioc_iommu_info)
+#define NVMM_IOC_PCI_ATTACH		_IOWR('N', 28, struct nvmm_ioc_pci_attach)
+#define NVMM_IOC_PCI_DETACH		_IOW ('N', 29, struct nvmm_ioc_pci_detach)
+#define NVMM_IOC_PCI_CONFIG		_IOWR('N', 30, struct nvmm_ioc_pci_config)
+#define NVMM_IOC_PCI_RESET		_IOW ('N', 31, struct nvmm_ioc_pci_reset)
+#define NVMM_IOC_PCI_MSI_MAP		_IOW ('N', 32, struct nvmm_ioc_pci_msi_map)
+#define NVMM_IOC_PCI_MSI_UNMAP		_IOW ('N', 33, struct nvmm_ioc_pci_msi_unmap)
+#define NVMM_IOC_GPA_MAP_MMIO		_IOW ('N', 34, struct nvmm_ioc_gpa_map_mmio)
+#define NVMM_IOC_GPA_UNMAP_MMIO		_IOW ('N', 35, struct nvmm_ioc_gpa_unmap_mmio)
+#define NVMM_IOC_IOMMU_MAP		_IOW ('N', 36, struct nvmm_ioc_iommu_map)
+#define NVMM_IOC_IOMMU_UNMAP		_IOW ('N', 37, struct nvmm_ioc_iommu_unmap)
+
 #endif /* _NVMM_IOCTL_H_ */

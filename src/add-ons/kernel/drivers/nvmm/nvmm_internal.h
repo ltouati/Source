@@ -110,6 +110,7 @@ struct nvmm_machine {
 
 	/* Implementation-specific */
 	void *machdata;
+	void *pt;
 	os_spinlock_t irq_lock;
 	struct nvmm_vioapic *vioapic;
 	struct nvmm_vpic *vpic;

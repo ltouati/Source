@@ -14,6 +14,15 @@
 extern "C" {
 #endif
 
+#define MICROVM_MAX_PT_DEVICES	4U
+
+struct microvm_pt_bdf {
+	uint16_t segment;
+	uint8_t bus;
+	uint8_t dev;
+	uint8_t func;
+};
+
 struct microvm_config {
 	const char *kernel_path;
 	const char *initrd_path;
@@ -22,6 +31,8 @@ struct microvm_config {
 	uint64_t ram_size;	/* Bytes (default 512 MiB) */
 	uint64_t shm_size;	/* Bytes, power of two (default 64 MiB) */
 	uint32_t num_vcpus;	/* Default 1 */
+	uint32_t pt_count;
+	struct microvm_pt_bdf pt_devs[MICROVM_MAX_PT_DEVICES];
 	bool verbose;
 };
 
