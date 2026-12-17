@@ -255,7 +255,7 @@ static efi_guid sConsoleControlGuid = EFI_CONSOLE_CONTROL_PROTOCOL_GUID;
 static efi_console_control_protocol* sConsoleControl;
 
 
-static void
+void
 set_console_control_mode(efi_console_control_screen_mode mode)
 {
 	if (sConsoleControl == NULL) {
