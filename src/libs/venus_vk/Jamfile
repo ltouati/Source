@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src libs venus_vk ;
+
+if $(TARGET_ARCH) = x86_64 {
+	UsePrivateHeaders graphics ;
+
+	SharedLibrary [ MultiArchDefaultGristFiles libvulkan_renku_venus.so ] :
+		venus_vk_icd.c
+		: libvenus_transport.so
+	;
+}

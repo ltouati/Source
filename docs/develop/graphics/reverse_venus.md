@@ -146,3 +146,71 @@ gpu_microvm --kernel /boot/home/bzImage \
             --mem 1024 --shm 64 \
             --passthrough 01:00.0 --passthrough 01:00.1
 ```
+
+---
+
+## Milestone 3: Hardware 3D (Dual-GPU / Headless Render), Vulkan ICD & Mesa Zink
+
+Milestone 3 turns the Milestone 1/2 transport + VT-d PCIe passthrough stack
+into a real Vulkan 1.0/1.3 Graphics & Compute driver on RenkuOS capable of
+targeting physical GPUs (`ANV` / `RADV` / `NVK`) as well as `lavapipe`:
+
+| Component | Path | Role |
+|---|---|---|
+| Reverse-Venus Vulkan Wire (`RVKS`) | `headers/private/graphics/venus/venus_vk_wire.h` | Compact binary command stream for Vulkan resources, SPIR-V pipelines, batched `vkCmd*` command buffers, and Mode-A swapchain present |
+| Guest Hardware GPU Daemon | `src/tools/venus_guestd/venus_guestd.c`, `venus_guestd_vk_exec.h` | `--gpu auto\|discrete\|integrated\|cpu\|<name>` physical device ranking, `VK_EXT_external_memory_host` detection, `virgl_renderer_get_cap_set`, full Vulkan Graphics & Compute execution engine |
+| RenkuOS Vulkan Venus ICD | `src/libs/venus_vk/` (`libvulkan_renku_venus.so`, `renku_venus_icd.json`) | Khronos ICD loader exports (`vk_icdNegotiateLoaderICDInterfaceVersion`, `vk_icdGetInstanceProcAddr`), Vulkan 1.0/1.3 entry points, zero-IPC local command recording, Mode-A `VK_KHR_swapchain` + `vkGetRenkuSwapchainFrameEXT` |
+| Standard Vulkan Benchmark | `src/bin/venus_vkbench/` | Verifies SPIR-V 1.0 Compute (`1024` uint32 SSBO) + renders a rotating 3D octahedron crystal via SPIR-V Graphics pipeline with FPS and p50/p95/p99 latency stats (headless or native RenkuOS `BWindow`) |
+| Mesa Venus / Zink Winsys Bridge | `headers/private/graphics/venus/venus_mesa_winsys.h` | Inline adapter mapping `libvenus_transport.so` onto Mesa's `vn_renderer` shmem, BO, capset, submit, and fence operations for upstream Mesa `venus` + `zink` (OpenGL 4.6) |
+| Hardware Initramfs Builder | `src/tools/venus_guestd/build-guest-initramfs.sh` | `--hw-drivers` bundles host Mesa `libvulkan_{intel,radeon,nouveau,lvp}.so` ICDs + `modprobe` hooks for `amdgpu`/`xe`/`i915`/`nouveau` |
+| ICD E2E Verification Suite | `src/tests/libs/venus/venus_vk_icd_test.c` | ASan/UBSan test covering ICD loader negotiation, physical device queries, SPIR-V Compute, SPIR-V Graphics + swapchain present, and malformed wire-input rejection |
+
+### Hardware GPU Auto-Selection (`venus_guestd`)
+
+`venus_guestd --gpu auto` (the default) ranks enumerated Vulkan physical devices
+by preference:
+
+1. `VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU` (dGPU passed via VT-d, e.g. AMD RADV / NVIDIA NVK / Intel Arc ANV)
+2. `VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU` (iGPU passed via VT-d)
+3. `VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU`
+4. `VK_PHYSICAL_DEVICE_TYPE_CPU` (`lavapipe` software fallback)
+
+When a non-CPU physical device is active, `venus_guestd` advertises
+`VENUS_FEAT_HW_GPU` in `HELLO`, and advertises `VENUS_FEAT_EXT_MEM_HOST` when
+the driver supports `VK_EXT_external_memory_host`.
+
+### Dual-GPU / Headless Render Bring-Up (Mode A)
+
+1. Build a hardware-driver guest initramfs on a Linux host with Mesa installed:
+
+```sh
+src/tools/venus_guestd/build-guest-initramfs.sh --hw-drivers --gpu auto \
+    /tmp/venus-guest-hw-initramfs.cpio.gz
+```
+
+2. On RenkuOS (host keeps iGPU / UEFI framebuffer for `app_server`), launch
+   `gpu_microvm` passing through the discrete GPU and its companion audio function:
+
+```sh
+gpu_microvm --kernel /boot/home/bzImage \
+            --initrd /boot/home/venus-guest-hw-initramfs.cpio.gz \
+            --mem 1024 --shm 128 \
+            --passthrough 01:00.0 --passthrough 01:00.1
+```
+
+3. Run the standard Vulkan 3D Graphics + Compute benchmark on RenkuOS:
+
+```sh
+# Headless verification + PPM frame dump:
+venus_vkbench --headless --frames 60 --dump-ppm /tmp/crystal.ppm
+
+# Live native RenkuOS window (Mode-A swapchain -> BBitmap):
+venus_vkbench --width 800 --height 600 --frames 300
+```
+
+4. Using with Khronos Vulkan Loader / Mesa Zink (OpenGL 4.6):
+
+```sh
+export VK_ICD_FILENAMES=/boot/system/data/vulkan/icd.d/renku_venus_icd.json
+export MESA_LOADER_DRIVER_OVERRIDE=zink
+```

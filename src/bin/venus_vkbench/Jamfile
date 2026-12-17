@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src bin venus_vkbench ;
+
+if $(TARGET_ARCH) = x86_64 {
+	UsePrivateHeaders graphics ;
+
+	BinCommand venus_vkbench :
+		venus_vkbench.cpp
+		: libvulkan_renku_venus.so libvenus_transport.so be [ TargetLibstdc++ ]
+	;
+}
