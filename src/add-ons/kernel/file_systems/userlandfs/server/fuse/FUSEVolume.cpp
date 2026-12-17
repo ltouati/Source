@@ -752,7 +752,7 @@ printf("FUSEVolume::Mount()\n");
 	_FileSystem()->GetVolumeCapabilities(fCapabilities);
 
 	const fuse_config& config = _FileSystem()->GetFUSEConfig();
-	fUseNodeIDs = config.use_ino;
+	fUseNodeIDs = config.use_ino || fOps != NULL;
 
 	// update the fuse_context::private_data field before calling into the FS
 	if (fFS != NULL) {
@@ -1197,7 +1197,7 @@ FUSEVolume::ReadSymlink(void* _node, char* buffer, size_t bufferSize,
 	int fuseError;
 	if (fOps != NULL) {
 		fuseError = fuse_ll_readlink(fOps, node->id, buffer, bufferSize);
-		if (fuseError != 0) {
+		if (fuseError < 0) {
 			*_bytesRead = 0;
 			return fuseError;
 		}
@@ -1747,14 +1747,11 @@ FUSEVolume::Open(void* _node, int openMode, void** _cookie)
 	size_t pathLen;
 
 	int fuseError;
-	struct fuse_file_info llCookie = { 0 };
-		// FIXME store this in the FileCookie for lowlevel streams, we'll need it in read, write...
 	if (fOps != NULL) {
-		llCookie.flags = openMode;
 		if (S_ISDIR(node->type))
-			fuseError = fuse_ll_opendir(fOps, node->id, &llCookie);
+			fuseError = fuse_ll_opendir(fOps, node->id, cookie);
 		else
-			fuseError = fuse_ll_open(fOps, node->id, &llCookie);
+			fuseError = fuse_ll_open(fOps, node->id, cookie);
 	} else {
 		AutoLocker<Locker> locker(fLock);
 
@@ -1780,8 +1777,8 @@ FUSEVolume::Open(void* _node, int openMode, void** _cookie)
 			fuseError = fuse_ll_setattr(fOps, node->id, &st, FUSE_SET_ATTR_SIZE);
 
 			if (fuseError != 0) {
-				fuse_ll_flush(fOps, node->id, &llCookie);
-				fuse_ll_release(fOps, node->id, &llCookie);
+				fuse_ll_flush(fOps, node->id, cookie);
+				fuse_ll_release(fOps, node->id, cookie);
 				RETURN_ERROR(fuseError);
 			}
 		} else {
@@ -1868,7 +1865,8 @@ FUSEVolume::Close(void* _node, void* _cookie)
 	int fuseError;
 
 	if (fOps != NULL) {
-		fuseError = fuse_ll_flush(fOps, node->id, cookie);
+		fuseError = S_ISDIR(node->type)
+			? 0 : fuse_ll_flush(fOps, node->id, cookie);
 	} else {
 		AutoLocker<Locker> locker(fLock);
 
@@ -1914,8 +1912,11 @@ FUSEVolume::FreeCookie(void* _node, void* _cookie)
 	ObjectDeleter<FileCookie> cookieDeleter(cookie);
 
 	int fuseError;
-	if (fOps) {
-		fuseError = fuse_ll_release(fOps, node->id, cookie);
+	if (fOps != NULL) {
+		if (S_ISDIR(node->type))
+			fuseError = fuse_ll_releasedir(fOps, node->id, cookie);
+		else
+			fuseError = fuse_ll_release(fOps, node->id, cookie);
 	} else {
 		AutoLocker<Locker> locker(fLock);
 
@@ -2259,9 +2260,8 @@ FUSEVolume::ReadDir(void* _node, void* _cookie, void* buffer, size_t bufferSize,
 		if (fOps != NULL) {
 			locker.Unlock();
 
-			// TODO pass the cookie from opendir here instead of NULL
 			fuseError = fuse_ll_readdir(fOps, node->id, &readDirBuffer, (char*)buffer, bufferSize,
-				&_AddReadDirEntryLowLevel, offset, NULL);
+				&_AddReadDirEntryLowLevel, offset, cookie);
 
 			// The request filler may or may not be used. If the filesystem decides that it has
 			// already cached the directory, it can reply with an already filled buffer from a
@@ -2271,11 +2271,11 @@ FUSEVolume::ReadDir(void* _node, void* _cookie, void* buffer, size_t bufferSize,
 			if (fuseError > 0) {
 				struct dirent* dirent = (struct dirent*)buffer;
 				while (countRead < count
+					&& (char*)dirent + offsetof(struct dirent, d_name) < (char*)buffer + fuseError
+					&& dirent->d_reclen > 0
 					&& (char*)dirent + dirent->d_reclen <= (char*)buffer + fuseError) {
 					countRead++;
 					dirent = (struct dirent*)(((char*)dirent) + dirent->d_reclen);
-					if (dirent->d_reclen == 0)
-						break;
 				}
 				cookie->currentEntryOffset += (char*)dirent - (char*)buffer;
 
