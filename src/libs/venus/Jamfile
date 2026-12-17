@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src libs venus ;
+
+if $(TARGET_ARCH) = x86_64 {
+	UsePrivateHeaders graphics ;
+
+	SharedLibrary [ MultiArchDefaultGristFiles libvenus_transport.so ] :
+		venus_client.c
+		: libnetwork.so
+	;
+}

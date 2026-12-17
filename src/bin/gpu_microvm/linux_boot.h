@@ -1,0 +1,66 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ */
+
+#ifndef _GPU_MICROVM_LINUX_BOOT_H_
+#define _GPU_MICROVM_LINUX_BOOT_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Standard guest physical memory layout for 64-bit direct Linux boot */
+#define MICROVM_GDT_GPA			0x00001000ULL
+#define MICROVM_PML4_GPA		0x00002000ULL
+#define MICROVM_PDPT_GPA		0x00003000ULL
+#define MICROVM_PD_GPA			0x00004000ULL	/* 4 pages: 0..4 GiB */
+#define MICROVM_BOOT_PARAMS_GPA		0x00010000ULL
+#define MICROVM_CMDLINE_GPA		0x00020000ULL
+#define MICROVM_BOOT_STACK_GPA		0x00090000ULL
+#define MICROVM_ACPI_RSDP_GPA		0x000E0000ULL
+#define MICROVM_ACPI_XSDT_GPA		0x000E0100ULL
+#define MICROVM_ACPI_MADT_GPA		0x000E0200ULL
+#define MICROVM_ACPI_FADT_GPA		0x000E0400ULL
+#define MICROVM_KERNEL_GPA		0x00100000ULL
+
+#define MICROVM_GDT_CODE64_SEL		0x0008U
+#define MICROVM_GDT_DATA64_SEL		0x0010U
+
+#define MICROVM_MMIO_HOLE_START		0xC0000000ULL
+
+struct linux_boot_info {
+	uint64_t entry_rip;		/* 64-bit startup_64 entry GPA */
+	uint64_t boot_params_gpa;	/* Passed in RSI */
+	uint64_t pml4_gpa;		/* Passed in CR3 */
+	uint64_t gdt_gpa;		/* Flat 64-bit GDT */
+	uint16_t gdt_limit;
+	uint64_t stack_rsp;
+	uint64_t initrd_gpa;
+	uint64_t initrd_size;
+	uint16_t boot_protocol_version;
+};
+
+/*
+ * Build 64-bit identity page tables (2 MiB hugepages covering 0..4 GiB),
+ * flat 64-bit GDT, checksummed ACPI RSDP/XSDT/MADT/FADT tables, and load
+ * a Linux x86_64 bzImage + optional initrd + cmdline into guest_ram.
+ */
+int linux_boot_prepare(uint8_t *guest_ram, uint64_t ram_size,
+	uint32_t num_vcpus,
+	const uint8_t *bzimage, size_t bzimage_size,
+	const uint8_t *initrd, size_t initrd_size,
+	const char *cmdline,
+	struct linux_boot_info *out_info);
+
+uint8_t acpi_checksum(const void *data, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _GPU_MICROVM_LINUX_BOOT_H_ */

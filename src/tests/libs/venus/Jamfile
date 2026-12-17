@@ -1,0 +1,16 @@
+SubDir HAIKU_TOP src tests libs venus ;
+
+if $(TARGET_ARCH) = x86_64 {
+	UsePrivateHeaders graphics ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src bin gpu_microvm ] : true ;
+	SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src bin gpu_microvm ] ;
+
+	SimpleTest venus_transport_test :
+		venus_transport_test.c
+		linux_boot.c
+		pci_bus.c
+		uart16550.c
+		venus_pci_dev.c
+		: libvenus_transport.so libnetwork.so
+	;
+}

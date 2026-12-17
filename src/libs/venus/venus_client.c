@@ -1,0 +1,940 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ */
+
+#ifndef __HAIKU__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __HAIKU__
+#include <OS.h>
+#endif
+
+#include <graphics/venus/venus_client.h>
+#include <graphics/venus/venus_ring.h>
+
+#define VENUS_DEFAULT_TIMEOUT_MS	5000U
+#define VENUS_SPIN_ITERS		200U
+
+struct venus_client {
+	int ctrl_fd;
+	void *shm_base;
+	uint64_t shm_size;
+	uint64_t shm_gpa;
+#ifdef __HAIKU__
+	area_id cloned_area;
+#endif
+	struct venus_shm_header *hdr;
+	struct venus_ring_view h2g;
+	struct venus_ring_view g2h;
+	struct venus_shm_arena arena;
+	struct venus_rsp_hello server_info;
+
+	pthread_mutex_t lock;
+	uint64_t next_request_id;
+	uint64_t next_fence_id;
+	uint32_t next_ctx_id;
+	uint32_t next_resource_id;
+	uint64_t highest_fence;
+};
+
+
+static uint64_t
+venus_monotonic_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+
+static int
+venus_ctrl_send_all(int fd, const struct venus_ctrl_msg *msg)
+{
+	const uint8_t *p = (const uint8_t *)msg;
+	size_t remain = sizeof(*msg);
+
+	while (remain > 0) {
+		ssize_t n = send(fd, p, remain, MSG_NOSIGNAL);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return venus_from_errno(errno);
+		}
+		if (n == 0)
+			return VENUS_ERR_PIPE;
+		p += (size_t)n;
+		remain -= (size_t)n;
+	}
+	return 0;
+}
+
+
+static int
+venus_ctrl_recv_attach(int fd, struct venus_ctrl_msg *msg_out, int *fd_out)
+{
+	struct iovec iov;
+	struct msghdr msgh;
+	union {
+		char buf[CMSG_SPACE(sizeof(int))];
+		struct cmsghdr align;
+	} cmsg_buf;
+	ssize_t n;
+
+	memset(&msgh, 0, sizeof(msgh));
+	memset(&cmsg_buf, 0, sizeof(cmsg_buf));
+	iov.iov_base = msg_out;
+	iov.iov_len = sizeof(*msg_out);
+	msgh.msg_iov = &iov;
+	msgh.msg_iovlen = 1;
+	msgh.msg_control = cmsg_buf.buf;
+	msgh.msg_controllen = sizeof(cmsg_buf.buf);
+
+	*fd_out = -1;
+
+	do {
+		n = recvmsg(fd, &msgh, MSG_WAITALL);
+	} while (n < 0 && errno == EINTR);
+
+	if (n < 0)
+		return venus_from_errno(errno);
+	if ((size_t)n != sizeof(*msg_out))
+		return VENUS_ERR_PROTO;
+
+	struct cmsghdr *cmsg;
+	for (cmsg = CMSG_FIRSTHDR(&msgh); cmsg != NULL;
+	     cmsg = CMSG_NXTHDR(&msgh, cmsg)) {
+		if (cmsg->cmsg_level == SOL_SOCKET &&
+		    cmsg->cmsg_type == SCM_RIGHTS &&
+		    cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
+			int received_fd = -1;
+			memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(int));
+			*fd_out = received_fd;
+			break;
+		}
+	}
+
+	return 0;
+}
+
+
+static void
+venus_kick_guest(struct venus_client *c)
+{
+	struct venus_ctrl_msg kick;
+	memset(&kick, 0, sizeof(kick));
+	kick.magic = VENUS_CTRL_MAGIC;
+	kick.type = VENUS_CTRL_KICK_GUEST;
+	(void)venus_ctrl_send_all(c->ctrl_fd, &kick);
+	venus_atomic_store_rel(&c->hdr->h2g_doorbells,
+		venus_atomic_load_rlx(&c->hdr->h2g_doorbells) + 1);
+}
+
+
+static void
+venus_drain_ctrl_events(struct venus_client *c)
+{
+	struct venus_ctrl_msg ev;
+	for (;;) {
+		ssize_t n = recv(c->ctrl_fd, &ev, sizeof(ev), MSG_DONTWAIT);
+		if (n <= 0)
+			break;
+	}
+}
+
+
+static int
+venus_wait_guest_activity(struct venus_client *c, uint64_t deadline_ms)
+{
+	struct pollfd pfd;
+	uint64_t now = venus_monotonic_ms();
+	if (now >= deadline_ms)
+		return VENUS_ERR_TIMEDOUT;
+
+	uint64_t remain = deadline_ms - now;
+	int wait_ms = (remain > 20ULL) ? 20 : (int)remain;
+	if (wait_ms < 1)
+		wait_ms = 1;
+
+	venus_atomic_store_seq(&c->hdr->host_waiting, 1);
+	venus_atomic_fence_seq();
+
+	if (venus_ring_used(&c->g2h) > 0) {
+		venus_atomic_store_rel(&c->hdr->host_waiting, 0);
+		return 0;
+	}
+
+	pfd.fd = c->ctrl_fd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+
+	int rc = poll(&pfd, 1, wait_ms);
+	venus_atomic_store_rel(&c->hdr->host_waiting, 0);
+
+	if (rc > 0) {
+		if ((pfd.revents & (POLLHUP | POLLERR)) != 0 &&
+		    (pfd.revents & POLLIN) == 0)
+			return VENUS_ERR_PIPE;
+		venus_drain_ctrl_events(c);
+	}
+	return 0;
+}
+
+
+static int
+venus_push_h2g_blocking(struct venus_client *c,
+	const struct venus_msg_header *msg,
+	const void *payload, uint32_t payload_len,
+	const void *extra, uint32_t extra_len,
+	uint32_t timeout_ms)
+{
+	uint64_t deadline = venus_monotonic_ms() + timeout_ms;
+	bool need_notify = false;
+	unsigned int spins = 0;
+
+	for (;;) {
+		int rc = venus_ring_push_iov(&c->h2g, msg, payload, payload_len,
+			extra, extra_len, &need_notify);
+		if (rc == 0) {
+			venus_atomic_store_rel(&c->hdr->h2g_messages,
+				venus_atomic_load_rlx(&c->hdr->h2g_messages) + 1);
+			if (need_notify)
+				venus_kick_guest(c);
+			return 0;
+		}
+		if (rc != VENUS_ERR_AGAIN)
+			return rc;
+
+		/* Ring full: nudge guest and wait briefly. */
+		venus_kick_guest(c);
+		if (spins++ < VENUS_SPIN_ITERS) {
+			sched_yield();
+			continue;
+		}
+		if (venus_monotonic_ms() >= deadline)
+			return VENUS_ERR_TIMEDOUT;
+		usleep(500);
+	}
+}
+
+
+static int
+venus_wait_reply_locked(struct venus_client *c, uint64_t request_id,
+	uint32_t expected_opcode, void *rsp_buf, uint32_t rsp_cap,
+	uint32_t *rsp_len_out, uint32_t timeout_ms)
+{
+	uint64_t deadline = venus_monotonic_ms() + timeout_ms;
+	uint8_t scratch[VENUS_MAX_MSG_PAYLOAD];
+	unsigned int spins = 0;
+
+	for (;;) {
+		struct venus_msg_header hdr;
+		int rc = venus_ring_pop(&c->g2h, &hdr, scratch, sizeof(scratch));
+		if (rc == 0) {
+			spins = 0;
+			if (hdr.opcode == VENUS_EVT_FENCE_SIGNAL &&
+			    hdr.payload_size >= sizeof(struct venus_evt_fence_signal)) {
+				struct venus_evt_fence_signal evt;
+				memcpy(&evt, scratch, sizeof(evt));
+				if (evt.fence_id > c->highest_fence)
+					c->highest_fence = evt.fence_id;
+				continue;
+			}
+			if (hdr.opcode == VENUS_EVT_GUEST_SHUTDOWN)
+				return VENUS_ERR_PIPE;
+
+			if (hdr.request_id == request_id) {
+				if (hdr.status < 0)
+					return hdr.status;
+				if (expected_opcode != 0 &&
+				    hdr.opcode != expected_opcode)
+					return VENUS_ERR_PROTO;
+				if (hdr.payload_size > rsp_cap)
+					return VENUS_ERR_NOBUFS;
+				if (hdr.payload_size > 0 && rsp_buf != NULL)
+					memcpy(rsp_buf, scratch, hdr.payload_size);
+				if (rsp_len_out != NULL)
+					*rsp_len_out = hdr.payload_size;
+				return VENUS_OK;
+			}
+			/* Ignore stale replies from timed-out requests. */
+			continue;
+		}
+		if (rc != VENUS_ERR_AGAIN)
+			return rc;
+
+		if (spins++ < VENUS_SPIN_ITERS) {
+			sched_yield();
+			continue;
+		}
+		rc = venus_wait_guest_activity(c, deadline);
+		if (rc < 0)
+			return rc;
+	}
+}
+
+
+static int
+venus_send_hello_locked(struct venus_client *c, const char *client_name)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_hello cmd;
+	uint32_t rsp_len = 0;
+	int rc;
+
+	memset(&hdr, 0, sizeof(hdr));
+	memset(&cmd, 0, sizeof(cmd));
+
+	hdr.opcode = VENUS_CMD_HELLO;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = ++c->next_request_id;
+	hdr.ctx_id = 0;
+
+	cmd.protocol_version = VENUS_PROTOCOL_VERSION;
+	cmd.client_features = VENUS_FEAT_VIRGL_VENUS | VENUS_FEAT_VULKAN_DIRECT
+		| VENUS_FEAT_BLOB_ZERO_COPY | VENUS_FEAT_TIMELINE_FENCE
+		| VENUS_FEAT_PRESENT_BLIT;
+	if (client_name != NULL) {
+		snprintf(cmd.client_name, sizeof(cmd.client_name), "%s",
+			client_name);
+	} else {
+		snprintf(cmd.client_name, sizeof(cmd.client_name),
+			"renku-venus-client");
+	}
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc < 0)
+		return rc;
+
+	/* Always kick on initial handshake in case guest is waiting. */
+	venus_kick_guest(c);
+
+	rc = venus_wait_reply_locked(c, hdr.request_id, VENUS_RSP_HELLO,
+		&c->server_info, sizeof(c->server_info), &rsp_len,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc < 0)
+		return rc;
+	if (rsp_len < sizeof(c->server_info))
+		return VENUS_ERR_PROTO;
+
+	return VENUS_OK;
+}
+
+
+int
+venus_client_connect(const char *socket_path, const char *client_name,
+	struct venus_client **out_client)
+{
+	struct venus_client *c;
+	struct sockaddr_un addr;
+	struct venus_ctrl_msg req, rsp;
+	int shm_fd = -1;
+	int rc;
+
+	if (out_client == NULL)
+		return VENUS_ERR_INVALID;
+	*out_client = NULL;
+
+	if (socket_path == NULL || socket_path[0] == '\0')
+		socket_path = VENUS_CTRL_DEFAULT_SOCKET;
+
+	c = (struct venus_client *)calloc(1, sizeof(*c));
+	if (c == NULL)
+		return VENUS_ERR_NOMEM;
+
+	c->ctrl_fd = -1;
+#ifdef __HAIKU__
+	c->cloned_area = -1;
+#endif
+	pthread_mutex_init(&c->lock, NULL);
+
+	c->ctrl_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (c->ctrl_fd < 0) {
+		rc = venus_from_errno(errno);
+		goto fail;
+	}
+
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	if (strlen(socket_path) >= sizeof(addr.sun_path)) {
+		rc = VENUS_ERR_NAMETOOLONG;
+		goto fail;
+	}
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
+
+	if (connect(c->ctrl_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		rc = venus_from_errno(errno);
+		goto fail;
+	}
+
+	memset(&req, 0, sizeof(req));
+	req.magic = VENUS_CTRL_MAGIC;
+	req.type = VENUS_CTRL_ATTACH_REQ;
+	rc = venus_ctrl_send_all(c->ctrl_fd, &req);
+	if (rc < 0)
+		goto fail;
+
+	rc = venus_ctrl_recv_attach(c->ctrl_fd, &rsp, &shm_fd);
+	if (rc < 0)
+		goto fail;
+	if (rsp.magic != VENUS_CTRL_MAGIC || rsp.type != VENUS_CTRL_ATTACH_RSP) {
+		rc = VENUS_ERR_PROTO;
+		goto fail;
+	}
+	if (rsp.status < 0) {
+		rc = rsp.status;
+		goto fail;
+	}
+	if (rsp.shm_size < VENUS_SHM_HEADER_SIZE) {
+		rc = VENUS_ERR_INVALID;
+		goto fail;
+	}
+
+	c->shm_size = rsp.shm_size;
+	c->shm_gpa = rsp.shm_gpa;
+
+#ifdef __HAIKU__
+	if (rsp.area_id >= 0) {
+		void *addr_ptr = NULL;
+		area_id cloned = clone_area("venus_shm_client", &addr_ptr,
+			B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA,
+			(area_id)rsp.area_id);
+		if (cloned < 0) {
+			rc = VENUS_ERR_ACCES;
+			goto fail;
+		}
+		c->cloned_area = cloned;
+		c->shm_base = addr_ptr;
+	} else
+#endif
+	if (shm_fd >= 0) {
+		void *mapped = mmap(NULL, (size_t)c->shm_size,
+			PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+		close(shm_fd);
+		shm_fd = -1;
+		if (mapped == MAP_FAILED) {
+			rc = venus_from_errno(errno);
+			goto fail;
+		}
+		c->shm_base = mapped;
+	} else {
+		rc = VENUS_ERR_INVALID;
+		goto fail;
+	}
+
+	c->hdr = (struct venus_shm_header *)c->shm_base;
+	struct venus_shm_layout layout;
+	rc = venus_shm_validate_layout(c->hdr, c->shm_size, &layout);
+	if (rc < 0)
+		goto fail;
+
+	venus_ring_bind_h2g_layout(c->hdr, &layout, true, &c->h2g);
+	venus_ring_bind_g2h_layout(c->hdr, &layout, true, &c->g2h);
+
+	rc = venus_arena_init(&c->arena, layout.arena_offset,
+		layout.arena_size);
+	if (rc < 0)
+		goto fail;
+
+	pthread_mutex_lock(&c->lock);
+	rc = venus_send_hello_locked(c, client_name);
+	pthread_mutex_unlock(&c->lock);
+	if (rc < 0)
+		goto fail;
+
+	*out_client = c;
+	return 0;
+
+fail:
+	if (shm_fd >= 0)
+		close(shm_fd);
+	venus_client_disconnect(c);
+	return rc;
+}
+
+
+void
+venus_client_disconnect(struct venus_client *c)
+{
+	if (c == NULL)
+		return;
+
+#ifdef __HAIKU__
+	if (c->cloned_area >= 0) {
+		delete_area(c->cloned_area);
+		c->cloned_area = -1;
+		c->shm_base = NULL;
+	}
+#endif
+	if (c->shm_base != NULL) {
+		munmap(c->shm_base, (size_t)c->shm_size);
+		c->shm_base = NULL;
+	}
+	if (c->ctrl_fd >= 0) {
+		close(c->ctrl_fd);
+		c->ctrl_fd = -1;
+	}
+	pthread_mutex_destroy(&c->lock);
+	free(c);
+}
+
+
+const struct venus_rsp_hello *
+venus_client_info(const struct venus_client *c)
+{
+	if (c == NULL)
+		return NULL;
+	return &c->server_info;
+}
+
+
+int
+venus_client_ping(struct venus_client *c, uint32_t timeout_ms)
+{
+	struct venus_msg_header hdr;
+	uint64_t nonce = 0x52454E4B55475055ULL;
+	uint64_t echoed = 0;
+	uint32_t rsp_len = 0;
+	int rc;
+
+	if (c == NULL)
+		return VENUS_ERR_INVALID;
+	if (timeout_ms == 0)
+		timeout_ms = VENUS_DEFAULT_TIMEOUT_MS;
+
+	pthread_mutex_lock(&c->lock);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_PING;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = ++c->next_request_id;
+	nonce ^= hdr.request_id;
+
+	rc = venus_push_h2g_blocking(c, &hdr, &nonce, sizeof(nonce), NULL, 0,
+		timeout_ms);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id, VENUS_RSP_PONG,
+			&echoed, sizeof(echoed), &rsp_len, timeout_ms);
+		if (rc == 0 && (rsp_len != sizeof(echoed) || echoed != nonce))
+			rc = VENUS_ERR_PROTO;
+	}
+	pthread_mutex_unlock(&c->lock);
+	return rc;
+}
+
+
+int
+venus_client_get_capset(struct venus_client *c, uint32_t capset_id,
+	uint32_t capset_version, struct venus_rsp_get_capset *out_capset)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_get_capset cmd;
+	uint32_t rsp_len = 0;
+	int rc;
+
+	if (c == NULL || out_capset == NULL)
+		return VENUS_ERR_INVALID;
+
+	pthread_mutex_lock(&c->lock);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_GET_CAPSET;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = ++c->next_request_id;
+
+	cmd.capset_id = capset_id;
+	cmd.capset_version = capset_version;
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GET_CAPSET, out_capset, sizeof(*out_capset),
+			&rsp_len, VENUS_DEFAULT_TIMEOUT_MS);
+		if (rc == 0 && rsp_len < offsetof(struct venus_rsp_get_capset, data))
+			rc = VENUS_ERR_PROTO;
+	}
+	pthread_mutex_unlock(&c->lock);
+	return rc;
+}
+
+
+int
+venus_client_ctx_create(struct venus_client *c, uint32_t capset_id,
+	const char *name, uint32_t *out_ctx_id)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_ctx_create cmd;
+	uint32_t ctx_id;
+	int rc;
+
+	if (c == NULL || out_ctx_id == NULL)
+		return VENUS_ERR_INVALID;
+
+	pthread_mutex_lock(&c->lock);
+	ctx_id = ++c->next_ctx_id;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_CTX_CREATE;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = ++c->next_request_id;
+	hdr.ctx_id = ctx_id;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.ctx_id = ctx_id;
+	cmd.capset_id = capset_id;
+	if (name != NULL) {
+		snprintf(cmd.name, sizeof(cmd.name), "%s", name);
+		cmd.name_len = (uint32_t)strlen(cmd.name);
+	}
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	if (rc == 0)
+		*out_ctx_id = ctx_id;
+	pthread_mutex_unlock(&c->lock);
+	return rc;
+}
+
+
+int
+venus_client_ctx_destroy(struct venus_client *c, uint32_t ctx_id)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_ctx_destroy cmd;
+	int rc;
+
+	if (c == NULL || ctx_id == 0)
+		return VENUS_ERR_INVALID;
+
+	pthread_mutex_lock(&c->lock);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_CTX_DESTROY;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = ++c->next_request_id;
+	hdr.ctx_id = ctx_id;
+
+	cmd.ctx_id = ctx_id;
+	cmd.reserved = 0;
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	pthread_mutex_unlock(&c->lock);
+	return rc;
+}
+
+
+int
+venus_client_blob_create(struct venus_client *c, uint32_t ctx_id,
+	uint32_t blob_mem, uint32_t blob_flags, uint64_t blob_id, uint64_t size,
+	struct venus_blob *out_blob)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_blob_create cmd;
+	uint64_t shm_offset = 0;
+	uint64_t aligned_size;
+	uint32_t res_id;
+	int rc;
+
+	if (c == NULL || out_blob == NULL || size == 0)
+		return VENUS_ERR_INVALID;
+
+	aligned_size = venus_align_page(size);
+	if (aligned_size < size)
+		return VENUS_ERR_OVERFLOW;
+
+	pthread_mutex_lock(&c->lock);
+	rc = venus_arena_alloc(&c->arena, aligned_size, &shm_offset);
+	if (rc < 0) {
+		pthread_mutex_unlock(&c->lock);
+		return rc;
+	}
+
+	res_id = ++c->next_resource_id;
+	memset((uint8_t *)c->shm_base + shm_offset, 0, (size_t)aligned_size);
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_BLOB_CREATE;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = ++c->next_request_id;
+	hdr.ctx_id = ctx_id;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.resource_id = res_id;
+	cmd.blob_mem = blob_mem;
+	cmd.blob_flags = blob_flags;
+	cmd.blob_id = blob_id;
+	cmd.shm_offset = shm_offset;
+	cmd.size = aligned_size;
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	if (rc < 0) {
+		(void)venus_arena_free(&c->arena, shm_offset, aligned_size);
+		pthread_mutex_unlock(&c->lock);
+		return rc;
+	}
+
+	out_blob->resource_id = res_id;
+	out_blob->shm_offset = shm_offset;
+	out_blob->size = aligned_size;
+	out_blob->host_ptr = (uint8_t *)c->shm_base + shm_offset;
+
+	pthread_mutex_unlock(&c->lock);
+	return 0;
+}
+
+
+int
+venus_client_blob_destroy(struct venus_client *c, uint32_t ctx_id,
+	struct venus_blob *blob)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_blob_op cmd;
+	int rc;
+
+	if (c == NULL || blob == NULL || blob->resource_id == 0)
+		return VENUS_ERR_INVALID;
+
+	pthread_mutex_lock(&c->lock);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_BLOB_DESTROY;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = ++c->next_request_id;
+	hdr.ctx_id = ctx_id;
+
+	cmd.resource_id = blob->resource_id;
+	cmd.reserved = 0;
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+
+	(void)venus_arena_free(&c->arena, blob->shm_offset, blob->size);
+	memset(blob, 0, sizeof(*blob));
+	pthread_mutex_unlock(&c->lock);
+	return rc;
+}
+
+
+int
+venus_client_submit_cs(struct venus_client *c, uint32_t ctx_id,
+	const struct venus_blob *cs_blob, uint64_t cs_offset,
+	const void *inline_data, uint32_t cs_size, uint32_t ring_idx,
+	bool wait_reply, uint64_t *out_fence_id)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_submit_cs cmd;
+	uint64_t fence_id = 0;
+	const void *extra = NULL;
+	uint32_t extra_len = 0;
+	int rc;
+
+	if (c == NULL || cs_size == 0)
+		return VENUS_ERR_INVALID;
+
+	if (cs_blob != NULL) {
+		if (cs_offset + cs_size < cs_offset ||
+		    cs_offset + cs_size > cs_blob->size)
+			return VENUS_ERR_INVALID;
+	} else {
+		if (inline_data == NULL ||
+		    cs_size + sizeof(cmd) > VENUS_MAX_MSG_PAYLOAD)
+			return VENUS_ERR_MSGSIZE;
+		extra = inline_data;
+		extra_len = cs_size;
+	}
+
+	pthread_mutex_lock(&c->lock);
+	if (out_fence_id != NULL)
+		fence_id = ++c->next_fence_id;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_SUBMIT_CS;
+	hdr.flags = (wait_reply ? VENUS_MSG_FLAG_SYNC : 0U)
+		| (fence_id != 0 ? VENUS_MSG_FLAG_FENCE : 0U);
+	hdr.request_id = ++c->next_request_id;
+	hdr.ctx_id = ctx_id;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.ring_idx = ring_idx;
+	cmd.cs_size = cs_size;
+	cmd.fence_id = fence_id;
+	if (cs_blob != NULL) {
+		cmd.cs_resource_id = cs_blob->resource_id;
+		cmd.cs_shm_offset = cs_blob->shm_offset + cs_offset;
+		cmd.inline_size = 0;
+	} else {
+		cmd.inline_size = cs_size;
+	}
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd),
+		extra, extra_len, VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0 && wait_reply) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	if (rc == 0 && out_fence_id != NULL)
+		*out_fence_id = fence_id;
+	pthread_mutex_unlock(&c->lock);
+	return rc;
+}
+
+
+int
+venus_client_wait_fence(struct venus_client *c, uint64_t fence_id,
+	uint32_t timeout_ms)
+{
+	uint64_t deadline;
+	uint8_t scratch[VENUS_MAX_MSG_PAYLOAD];
+	unsigned int spins = 0;
+
+	if (c == NULL)
+		return VENUS_ERR_INVALID;
+	if (fence_id == 0)
+		return VENUS_OK;
+	if (timeout_ms == 0)
+		timeout_ms = VENUS_DEFAULT_TIMEOUT_MS;
+
+	deadline = venus_monotonic_ms() + timeout_ms;
+
+	/* Fast lock-free check against shared timeline counter first. */
+	if (venus_atomic_load_acq(&c->hdr->completed_fence) >= fence_id)
+		return VENUS_OK;
+
+	pthread_mutex_lock(&c->lock);
+	for (;;) {
+		uint64_t shared_done = venus_atomic_load_acq(&c->hdr->completed_fence);
+		if (shared_done > c->highest_fence)
+			c->highest_fence = shared_done;
+		if (c->highest_fence >= fence_id) {
+			pthread_mutex_unlock(&c->lock);
+			return VENUS_OK;
+		}
+
+		struct venus_msg_header hdr;
+		int rc = venus_ring_pop(&c->g2h, &hdr, scratch, sizeof(scratch));
+		if (rc == 0) {
+			spins = 0;
+			if (hdr.opcode == VENUS_EVT_FENCE_SIGNAL &&
+			    hdr.payload_size >= sizeof(struct venus_evt_fence_signal)) {
+				struct venus_evt_fence_signal evt;
+				memcpy(&evt, scratch, sizeof(evt));
+				if (evt.fence_id > c->highest_fence)
+					c->highest_fence = evt.fence_id;
+			} else if (hdr.opcode == VENUS_EVT_GUEST_SHUTDOWN) {
+				pthread_mutex_unlock(&c->lock);
+				return VENUS_ERR_PIPE;
+			}
+			continue;
+		}
+		if (rc != VENUS_ERR_AGAIN) {
+			pthread_mutex_unlock(&c->lock);
+			return rc;
+		}
+
+		if (spins++ < VENUS_SPIN_ITERS) {
+			sched_yield();
+			continue;
+		}
+		rc = venus_wait_guest_activity(c, deadline);
+		if (rc < 0) {
+			pthread_mutex_unlock(&c->lock);
+			return rc;
+		}
+	}
+}
+
+
+int
+venus_client_present_blit(struct venus_client *c, uint32_t ctx_id,
+	uint32_t src_resource_id, const struct venus_blob *dst_blob,
+	uint32_t width, uint32_t height, uint32_t stride, uint32_t format,
+	uint32_t frame_index, struct venus_rsp_present_blit *out_rsp)
+{
+	struct venus_msg_header hdr;
+	struct venus_cmd_present_blit cmd;
+	struct venus_rsp_present_blit rsp;
+	uint32_t rsp_len = 0;
+	uint64_t needed;
+	int rc;
+
+	if (c == NULL || dst_blob == NULL || width == 0 || height == 0)
+		return VENUS_ERR_INVALID;
+	if (stride < width * 4U)
+		return VENUS_ERR_INVALID;
+	needed = (uint64_t)stride * (uint64_t)height;
+	if (needed > dst_blob->size)
+		return VENUS_ERR_INVALID;
+
+	pthread_mutex_lock(&c->lock);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_PRESENT_BLIT;
+	hdr.flags = VENUS_MSG_FLAG_SYNC | VENUS_MSG_FLAG_FENCE;
+	hdr.request_id = ++c->next_request_id;
+	hdr.ctx_id = ctx_id;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.src_resource_id = src_resource_id;
+	cmd.dst_resource_id = dst_blob->resource_id;
+	cmd.dst_shm_offset = dst_blob->shm_offset;
+	cmd.width = width;
+	cmd.height = height;
+	cmd.stride = stride;
+	cmd.format = format;
+	cmd.frame_index = frame_index;
+	cmd.fence_id = ++c->next_fence_id;
+
+	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_PRESENT_BLIT, &rsp, sizeof(rsp), &rsp_len,
+			VENUS_DEFAULT_TIMEOUT_MS);
+		if (rc == 0 && rsp_len < sizeof(rsp))
+			rc = VENUS_ERR_PROTO;
+	}
+	if (rc == 0 && out_rsp != NULL)
+		*out_rsp = rsp;
+	pthread_mutex_unlock(&c->lock);
+	return rc;
+}

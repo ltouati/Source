@@ -1,0 +1,2676 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ */
+
+#define _GNU_SOURCE
+
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <graphics/venus/venus_protocol.h>
+#include <graphics/venus/venus_ring.h>
+
+/* -------------------------------------------------------------------------- */
+/* Minimal ABI-exact Vulkan 1.0/1.3 definitions for dlopen("libvulkan.so.1")  */
+/* -------------------------------------------------------------------------- */
+
+typedef uint32_t VkFlags;
+typedef uint32_t VkBool32;
+typedef uint64_t VkDeviceSize;
+typedef int32_t VkResult;
+
+typedef struct VkInstance_T *VkInstance;
+typedef struct VkPhysicalDevice_T *VkPhysicalDevice;
+typedef struct VkDevice_T *VkDevice;
+typedef struct VkQueue_T *VkQueue;
+typedef struct VkCommandPool_T *VkCommandPool;
+typedef struct VkCommandBuffer_T *VkCommandBuffer;
+typedef struct VkFence_T *VkFence;
+typedef struct VkSemaphore_T *VkSemaphore;
+typedef uint64_t VkImage;
+typedef uint64_t VkImageView;
+typedef uint64_t VkBuffer;
+typedef uint64_t VkDeviceMemory;
+typedef uint64_t VkRenderPass;
+typedef uint64_t VkFramebuffer;
+typedef uint64_t VkShaderModule;
+typedef uint64_t VkPipelineLayout;
+typedef uint64_t VkPipeline;
+typedef uint64_t VkPipelineCache;
+
+#define VK_SUCCESS				0
+#define VK_WHOLE_SIZE				(~0ULL)
+#define VK_API_VERSION_1_0			((1U << 22) | (0U << 12) | 0U)
+#define VK_PHYSICAL_DEVICE_TYPE_CPU		4U
+
+#define VK_STRUCTURE_TYPE_APPLICATION_INFO		0
+#define VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO		1
+#define VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO	2
+#define VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO		3
+#define VK_STRUCTURE_TYPE_SUBMIT_INFO			4
+#define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO		5
+#define VK_STRUCTURE_TYPE_FENCE_CREATE_INFO		8
+#define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO		12
+#define VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO		14
+#define VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO	15
+#define VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO	16
+#define VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO 18
+#define VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO 19
+#define VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO 20
+#define VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO 22
+#define VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO 23
+#define VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO 24
+#define VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO 26
+#define VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO	28
+#define VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO	30
+#define VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO	37
+#define VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO	38
+#define VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO	39
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO	40
+#define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO	42
+#define VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO	43
+#define VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER		45
+
+#define VK_QUEUE_GRAPHICS_BIT			0x00000001U
+#define VK_QUEUE_TRANSFER_BIT			0x00000004U
+#define VK_FORMAT_R8G8B8A8_UNORM		37
+#define VK_FORMAT_B8G8R8A8_UNORM		44
+#define VK_FORMAT_R32G32B32_SFLOAT		106
+#define VK_IMAGE_TYPE_2D			1
+#define VK_IMAGE_VIEW_TYPE_2D			1
+#define VK_IMAGE_TILING_OPTIMAL			0
+#define VK_IMAGE_USAGE_TRANSFER_SRC_BIT		0x00000001U
+#define VK_IMAGE_USAGE_TRANSFER_DST_BIT		0x00000002U
+#define VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT	0x00000010U
+#define VK_BUFFER_USAGE_TRANSFER_DST_BIT	0x00000002U
+#define VK_BUFFER_USAGE_VERTEX_BUFFER_BIT	0x00000080U
+#define VK_SHARING_MODE_EXCLUSIVE		0
+#define VK_SAMPLE_COUNT_1_BIT			1
+#define VK_IMAGE_LAYOUT_UNDEFINED		0
+#define VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL 2
+#define VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL	6
+#define VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL	7
+#define VK_IMAGE_ASPECT_COLOR_BIT		0x00000001U
+#define VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT	0x00000001U
+#define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT	0x00000002U
+#define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT	0x00000004U
+#define VK_COMMAND_BUFFER_LEVEL_PRIMARY		0
+#define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x00000001U
+#define VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT	0x00000001U
+#define VK_PIPELINE_STAGE_TRANSFER_BIT		0x00001000U
+#define VK_PIPELINE_STAGE_HOST_BIT		0x00004000U
+#define VK_ACCESS_TRANSFER_READ_BIT		0x00000800U
+#define VK_ACCESS_TRANSFER_WRITE_BIT		0x00001000U
+#define VK_ACCESS_HOST_READ_BIT			0x00002000U
+#define VK_QUEUE_FAMILY_IGNORED			(~0U)
+#define VK_ATTACHMENT_LOAD_OP_CLEAR		1
+#define VK_ATTACHMENT_LOAD_OP_DONT_CARE		2
+#define VK_ATTACHMENT_STORE_OP_STORE		0
+#define VK_ATTACHMENT_STORE_OP_DONT_CARE	1
+#define VK_PIPELINE_BIND_POINT_GRAPHICS		0
+#define VK_SHADER_STAGE_VERTEX_BIT		0x00000001U
+#define VK_SHADER_STAGE_FRAGMENT_BIT		0x00000010U
+#define VK_VERTEX_INPUT_RATE_VERTEX		0
+#define VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST	3
+#define VK_POLYGON_MODE_FILL			0
+#define VK_CULL_MODE_BACK_BIT			2
+#define VK_FRONT_FACE_COUNTER_CLOCKWISE		0
+#define VK_SUBPASS_CONTENTS_INLINE		0
+
+struct VkApplicationInfo {
+	int sType;
+	const void *pNext;
+	const char *pApplicationName;
+	uint32_t applicationVersion;
+	const char *pEngineName;
+	uint32_t engineVersion;
+	uint32_t apiVersion;
+};
+
+struct VkInstanceCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	const struct VkApplicationInfo *pApplicationInfo;
+	uint32_t enabledLayerCount;
+	const char *const *ppEnabledLayerNames;
+	uint32_t enabledExtensionCount;
+	const char *const *ppEnabledExtensionNames;
+};
+
+struct VkPhysicalDeviceProperties {
+	uint32_t apiVersion;
+	uint32_t driverVersion;
+	uint32_t vendorID;
+	uint32_t deviceID;
+	uint32_t deviceType;
+	char deviceName[256];
+	uint8_t pipelineCacheUUID[16];
+	uint8_t limits_and_sparse[1024]; /* oversized safe padding */
+};
+
+struct VkQueueFamilyProperties {
+	VkFlags queueFlags;
+	uint32_t queueCount;
+	uint32_t timestampValidBits;
+	uint32_t minImageTransferGranularity[3];
+};
+
+struct VkDeviceQueueCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t queueFamilyIndex;
+	uint32_t queueCount;
+	const float *pQueuePriorities;
+};
+
+struct VkDeviceCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t queueCreateInfoCount;
+	const struct VkDeviceQueueCreateInfo *pQueueCreateInfos;
+	uint32_t enabledLayerCount;
+	const char *const *ppEnabledLayerNames;
+	uint32_t enabledExtensionCount;
+	const char *const *ppEnabledExtensionNames;
+	const void *pEnabledFeatures;
+};
+
+struct VkMemoryType {
+	VkFlags propertyFlags;
+	uint32_t heapIndex;
+};
+
+struct VkMemoryHeap {
+	VkDeviceSize size;
+	VkFlags flags;
+};
+
+struct VkPhysicalDeviceMemoryProperties {
+	uint32_t memoryTypeCount;
+	struct VkMemoryType memoryTypes[32];
+	uint32_t memoryHeapCount;
+	struct VkMemoryHeap memoryHeaps[16];
+};
+
+struct VkMemoryRequirements {
+	VkDeviceSize size;
+	VkDeviceSize alignment;
+	uint32_t memoryTypeBits;
+};
+
+struct VkMemoryAllocateInfo {
+	int sType;
+	const void *pNext;
+	VkDeviceSize allocationSize;
+	uint32_t memoryTypeIndex;
+};
+
+struct VkExtent3D {
+	uint32_t width;
+	uint32_t height;
+	uint32_t depth;
+};
+
+struct VkOffset3D {
+	int32_t x;
+	int32_t y;
+	int32_t z;
+};
+
+struct VkImageCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	int imageType;
+	int format;
+	struct VkExtent3D extent;
+	uint32_t mipLevels;
+	uint32_t arrayLayers;
+	int samples;
+	int tiling;
+	VkFlags usage;
+	int sharingMode;
+	uint32_t queueFamilyIndexCount;
+	const uint32_t *pQueueFamilyIndices;
+	int initialLayout;
+};
+
+struct VkBufferCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	VkDeviceSize size;
+	VkFlags usage;
+	int sharingMode;
+	uint32_t queueFamilyIndexCount;
+	const uint32_t *pQueueFamilyIndices;
+};
+
+struct VkCommandPoolCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t queueFamilyIndex;
+};
+
+struct VkCommandBufferAllocateInfo {
+	int sType;
+	const void *pNext;
+	VkCommandPool commandPool;
+	int level;
+	uint32_t commandBufferCount;
+};
+
+struct VkCommandBufferBeginInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	const void *pInheritanceInfo;
+};
+
+struct VkFenceCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+};
+
+struct VkImageSubresourceRange {
+	VkFlags aspectMask;
+	uint32_t baseMipLevel;
+	uint32_t levelCount;
+	uint32_t baseArrayLayer;
+	uint32_t layerCount;
+};
+
+struct VkImageSubresourceLayers {
+	VkFlags aspectMask;
+	uint32_t mipLevel;
+	uint32_t baseArrayLayer;
+	uint32_t layerCount;
+};
+
+struct VkImageMemoryBarrier {
+	int sType;
+	const void *pNext;
+	VkFlags srcAccessMask;
+	VkFlags dstAccessMask;
+	int oldLayout;
+	int newLayout;
+	uint32_t srcQueueFamilyIndex;
+	uint32_t dstQueueFamilyIndex;
+	VkImage image;
+	struct VkImageSubresourceRange subresourceRange;
+};
+
+union VkClearColorValue {
+	float float32[4];
+	int32_t int32[4];
+	uint32_t uint32[4];
+};
+
+struct VkBufferImageCopy {
+	VkDeviceSize bufferOffset;
+	uint32_t bufferRowLength;
+	uint32_t bufferImageHeight;
+	struct VkImageSubresourceLayers imageSubresource;
+	struct VkOffset3D imageOffset;
+	struct VkExtent3D imageExtent;
+};
+
+struct VkSubmitInfo {
+	int sType;
+	const void *pNext;
+	uint32_t waitSemaphoreCount;
+	const VkSemaphore *pWaitSemaphores;
+	const VkFlags *pWaitDstStageMask;
+	uint32_t commandBufferCount;
+	const VkCommandBuffer *pCommandBuffers;
+	uint32_t signalSemaphoreCount;
+	const VkSemaphore *pSignalSemaphores;
+};
+
+struct VkComponentMapping {
+	int r, g, b, a;
+};
+
+struct VkImageViewCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	VkImage image;
+	int viewType;
+	int format;
+	struct VkComponentMapping components;
+	struct VkImageSubresourceRange subresourceRange;
+};
+
+struct VkShaderModuleCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	size_t codeSize;
+	const uint32_t *pCode;
+};
+
+struct VkAttachmentDescription {
+	VkFlags flags;
+	int format;
+	int samples;
+	int loadOp;
+	int storeOp;
+	int stencilLoadOp;
+	int stencilStoreOp;
+	int initialLayout;
+	int finalLayout;
+};
+
+struct VkAttachmentReference {
+	uint32_t attachment;
+	int layout;
+};
+
+struct VkSubpassDescription {
+	VkFlags flags;
+	int pipelineBindPoint;
+	uint32_t inputAttachmentCount;
+	const struct VkAttachmentReference *pInputAttachments;
+	uint32_t colorAttachmentCount;
+	const struct VkAttachmentReference *pColorAttachments;
+	const struct VkAttachmentReference *pResolveAttachments;
+	const struct VkAttachmentReference *pDepthStencilAttachment;
+	uint32_t preserveAttachmentCount;
+	const uint32_t *pPreserveAttachments;
+};
+
+struct VkRenderPassCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t attachmentCount;
+	const struct VkAttachmentDescription *pAttachments;
+	uint32_t subpassCount;
+	const struct VkSubpassDescription *pSubpasses;
+	uint32_t dependencyCount;
+	const void *pDependencies;
+};
+
+struct VkFramebufferCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	VkRenderPass renderPass;
+	uint32_t attachmentCount;
+	const VkImageView *pAttachments;
+	uint32_t width;
+	uint32_t height;
+	uint32_t layers;
+};
+
+struct VkPushConstantRange {
+	VkFlags stageFlags;
+	uint32_t offset;
+	uint32_t size;
+};
+
+struct VkPipelineLayoutCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t setLayoutCount;
+	const void *pSetLayouts;
+	uint32_t pushConstantRangeCount;
+	const struct VkPushConstantRange *pPushConstantRanges;
+};
+
+struct VkPipelineShaderStageCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	VkFlags stage;
+	VkShaderModule module;
+	const char *pName;
+	const void *pSpecializationInfo;
+};
+
+struct VkVertexInputBindingDescription {
+	uint32_t binding;
+	uint32_t stride;
+	int inputRate;
+};
+
+struct VkVertexInputAttributeDescription {
+	uint32_t location;
+	uint32_t binding;
+	int format;
+	uint32_t offset;
+};
+
+struct VkPipelineVertexInputStateCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t vertexBindingDescriptionCount;
+	const struct VkVertexInputBindingDescription *pVertexBindingDescriptions;
+	uint32_t vertexAttributeDescriptionCount;
+	const struct VkVertexInputAttributeDescription *pVertexAttributeDescriptions;
+};
+
+struct VkPipelineInputAssemblyStateCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	int topology;
+	VkBool32 primitiveRestartEnable;
+};
+
+struct VkViewport {
+	float x, y, width, height, minDepth, maxDepth;
+};
+
+struct VkOffset2D {
+	int32_t x, y;
+};
+
+struct VkExtent2D {
+	uint32_t width, height;
+};
+
+struct VkRect2D {
+	struct VkOffset2D offset;
+	struct VkExtent2D extent;
+};
+
+struct VkPipelineViewportStateCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t viewportCount;
+	const struct VkViewport *pViewports;
+	uint32_t scissorCount;
+	const struct VkRect2D *pScissors;
+};
+
+struct VkPipelineRasterizationStateCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	VkBool32 depthClampEnable;
+	VkBool32 rasterizerDiscardEnable;
+	int polygonMode;
+	VkFlags cullMode;
+	int frontFace;
+	VkBool32 depthBiasEnable;
+	float depthBiasConstantFactor;
+	float depthBiasClamp;
+	float depthBiasSlopeFactor;
+	float lineWidth;
+};
+
+struct VkPipelineMultisampleStateCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	int rasterizationSamples;
+	VkBool32 sampleShadingEnable;
+	float minSampleShading;
+	const uint32_t *pSampleMask;
+	VkBool32 alphaToCoverageEnable;
+	VkBool32 alphaToOneEnable;
+};
+
+struct VkPipelineColorBlendAttachmentState {
+	VkBool32 blendEnable;
+	int srcColorBlendFactor;
+	int dstColorBlendFactor;
+	int colorBlendOp;
+	int srcAlphaBlendFactor;
+	int dstAlphaBlendFactor;
+	int alphaBlendOp;
+	VkFlags colorWriteMask;
+};
+
+struct VkPipelineColorBlendStateCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	VkBool32 logicOpEnable;
+	int logicOp;
+	uint32_t attachmentCount;
+	const struct VkPipelineColorBlendAttachmentState *pAttachments;
+	float blendConstants[4];
+};
+
+struct VkGraphicsPipelineCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags flags;
+	uint32_t stageCount;
+	const struct VkPipelineShaderStageCreateInfo *pStages;
+	const struct VkPipelineVertexInputStateCreateInfo *pVertexInputState;
+	const struct VkPipelineInputAssemblyStateCreateInfo *pInputAssemblyState;
+	const void *pTessellationState;
+	const struct VkPipelineViewportStateCreateInfo *pViewportState;
+	const struct VkPipelineRasterizationStateCreateInfo *pRasterizationState;
+	const struct VkPipelineMultisampleStateCreateInfo *pMultisampleState;
+	const void *pDepthStencilState;
+	const struct VkPipelineColorBlendStateCreateInfo *pColorBlendState;
+	const void *pDynamicState;
+	VkPipelineLayout layout;
+	VkRenderPass renderPass;
+	uint32_t subpass;
+	VkPipeline basePipelineHandle;
+	int32_t basePipelineIndex;
+};
+
+union VkClearValue {
+	union VkClearColorValue color;
+	struct { float depth; uint32_t stencil; } depthStencil;
+};
+
+struct VkRenderPassBeginInfo {
+	int sType;
+	const void *pNext;
+	VkRenderPass renderPass;
+	VkFramebuffer framebuffer;
+	struct VkRect2D renderArea;
+	uint32_t clearValueCount;
+	const union VkClearValue *pClearValues;
+};
+
+struct vk_funcs {
+	void *lib;
+	VkResult (*CreateInstance)(const struct VkInstanceCreateInfo *, const void *, VkInstance *);
+	void (*DestroyInstance)(VkInstance, const void *);
+	VkResult (*EnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
+	void (*GetPhysicalDeviceProperties)(VkPhysicalDevice, struct VkPhysicalDeviceProperties *);
+	void (*GetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, struct VkPhysicalDeviceMemoryProperties *);
+	void (*GetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, struct VkQueueFamilyProperties *);
+	VkResult (*CreateDevice)(VkPhysicalDevice, const struct VkDeviceCreateInfo *, const void *, VkDevice *);
+	void (*DestroyDevice)(VkDevice, const void *);
+	void (*GetDeviceQueue)(VkDevice, uint32_t, uint32_t, VkQueue *);
+	VkResult (*CreateCommandPool)(VkDevice, const struct VkCommandPoolCreateInfo *, const void *, VkCommandPool *);
+	void (*DestroyCommandPool)(VkDevice, VkCommandPool, const void *);
+	VkResult (*AllocateCommandBuffers)(VkDevice, const struct VkCommandBufferAllocateInfo *, VkCommandBuffer *);
+	void (*FreeCommandBuffers)(VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer *);
+	VkResult (*CreateImage)(VkDevice, const struct VkImageCreateInfo *, const void *, VkImage *);
+	void (*DestroyImage)(VkDevice, VkImage, const void *);
+	void (*GetImageMemoryRequirements)(VkDevice, VkImage, struct VkMemoryRequirements *);
+	VkResult (*BindImageMemory)(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
+	VkResult (*CreateImageView)(VkDevice, const struct VkImageViewCreateInfo *, const void *, VkImageView *);
+	void (*DestroyImageView)(VkDevice, VkImageView, const void *);
+	VkResult (*CreateShaderModule)(VkDevice, const struct VkShaderModuleCreateInfo *, const void *, VkShaderModule *);
+	void (*DestroyShaderModule)(VkDevice, VkShaderModule, const void *);
+	VkResult (*CreateRenderPass)(VkDevice, const struct VkRenderPassCreateInfo *, const void *, VkRenderPass *);
+	void (*DestroyRenderPass)(VkDevice, VkRenderPass, const void *);
+	VkResult (*CreateFramebuffer)(VkDevice, const struct VkFramebufferCreateInfo *, const void *, VkFramebuffer *);
+	void (*DestroyFramebuffer)(VkDevice, VkFramebuffer, const void *);
+	VkResult (*CreatePipelineLayout)(VkDevice, const struct VkPipelineLayoutCreateInfo *, const void *, VkPipelineLayout *);
+	void (*DestroyPipelineLayout)(VkDevice, VkPipelineLayout, const void *);
+	VkResult (*CreateGraphicsPipelines)(VkDevice, VkPipelineCache, uint32_t,
+		const struct VkGraphicsPipelineCreateInfo *, const void *, VkPipeline *);
+	void (*DestroyPipeline)(VkDevice, VkPipeline, const void *);
+	VkResult (*CreateBuffer)(VkDevice, const struct VkBufferCreateInfo *, const void *, VkBuffer *);
+	void (*DestroyBuffer)(VkDevice, VkBuffer, const void *);
+	void (*GetBufferMemoryRequirements)(VkDevice, VkBuffer, struct VkMemoryRequirements *);
+	VkResult (*BindBufferMemory)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
+	VkResult (*AllocateMemory)(VkDevice, const struct VkMemoryAllocateInfo *, const void *, VkDeviceMemory *);
+	void (*FreeMemory)(VkDevice, VkDeviceMemory, const void *);
+	VkResult (*MapMemory)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void **);
+	void (*UnmapMemory)(VkDevice, VkDeviceMemory);
+	VkResult (*CreateFence)(VkDevice, const struct VkFenceCreateInfo *, const void *, VkFence *);
+	void (*DestroyFence)(VkDevice, VkFence, const void *);
+	VkResult (*WaitForFences)(VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t);
+	VkResult (*BeginCommandBuffer)(VkCommandBuffer, const struct VkCommandBufferBeginInfo *);
+	VkResult (*EndCommandBuffer)(VkCommandBuffer);
+	void (*CmdBeginRenderPass)(VkCommandBuffer, const struct VkRenderPassBeginInfo *, int);
+	void (*CmdEndRenderPass)(VkCommandBuffer);
+	void (*CmdBindPipeline)(VkCommandBuffer, int, VkPipeline);
+	void (*CmdBindVertexBuffers)(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer *, const VkDeviceSize *);
+	void (*CmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void *);
+	void (*CmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
+	void (*CmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags,
+		uint32_t, const void *, uint32_t, const void *,
+		uint32_t, const struct VkImageMemoryBarrier *);
+	void (*CmdClearColorImage)(VkCommandBuffer, VkImage, int,
+		const union VkClearColorValue *, uint32_t,
+		const struct VkImageSubresourceRange *);
+	void (*CmdCopyImageToBuffer)(VkCommandBuffer, VkImage, int, VkBuffer,
+		uint32_t, const struct VkBufferImageCopy *);
+	VkResult (*QueueSubmit)(VkQueue, uint32_t, const struct VkSubmitInfo *, VkFence);
+};
+
+/* -------------------------------------------------------------------------- */
+/* Optional virglrenderer dynamic ABI (VIRGL_RENDERER_VENUS)                  */
+/* -------------------------------------------------------------------------- */
+
+#define VIRGL_RENDERER_USE_ASYNC_FENCE_CB	(1U << 6)
+#define VIRGL_RENDERER_RENDER_SERVER		(1U << 10)
+#define VIRGL_RENDERER_VENUS			(1U << 12)
+#define VIRGL_RENDERER_NO_VIRGL			(1U << 13)
+
+struct virgl_renderer_callbacks {
+	int version;
+	void (*write_fence)(void *cookie, uint32_t fence);
+	void *(*create_gl_context)(void *cookie, int scanout_idx, void *param);
+	void (*destroy_gl_context)(void *cookie, void *ctx);
+	int (*make_current)(void *cookie, int scanout_idx, void *ctx);
+	int (*get_drm_fd)(void *cookie);
+	void (*write_context_fence)(void *cookie, uint32_t ctx_id,
+		uint32_t ring_idx, uint64_t fence_id);
+	int (*get_server_fd)(void *cookie, uint32_t version);
+};
+
+struct virgl_renderer_resource_create_blob_args {
+	uint32_t res_handle;
+	uint32_t ctx_id;
+	uint32_t blob_mem;
+	uint32_t blob_flags;
+	uint64_t blob_id;
+	uint64_t size;
+	const struct iovec *iovecs;
+	uint32_t num_iovs;
+};
+
+struct virgl_funcs {
+	void *lib;
+	bool active;
+	int (*init)(void *cookie, int flags, struct virgl_renderer_callbacks *cb);
+	void (*poll)(void);
+	void (*fill_caps)(uint32_t set, uint32_t version, void *caps);
+	int (*context_create_with_flags)(uint32_t ctx_id, uint32_t ctx_flags,
+		uint32_t nlen, const char *name);
+	void (*context_destroy)(uint32_t handle);
+	int (*resource_create_blob)(
+		const struct virgl_renderer_resource_create_blob_args *args);
+	void (*resource_unref)(uint32_t res_handle);
+	void (*ctx_attach_resource)(int ctx_id, int res_handle);
+	void (*ctx_detach_resource)(int ctx_id, int res_handle);
+	int (*submit_cmd)(void *buffer, int ctx_id, int ndw);
+	int (*context_create_fence)(uint32_t ctx_id, uint32_t flags,
+		uint32_t ring_idx, uint64_t fence_id);
+};
+
+/* -------------------------------------------------------------------------- */
+/* Guest Daemon State                                                         */
+/* -------------------------------------------------------------------------- */
+
+#define GUESTD_MAX_CONTEXTS	32U
+#define GUESTD_MAX_BLOBS	256U
+
+struct guest_blob_entry {
+	bool in_use;
+	uint32_t resource_id;
+	uint32_t ctx_id;
+	uint64_t shm_offset;
+	uint64_t size;
+	struct iovec iov;
+};
+
+struct guest_ctx_entry {
+	bool in_use;
+	uint32_t ctx_id;
+	uint32_t capset_id;
+	char name[64];
+};
+
+struct guestd_state {
+	bool loopback;
+	bool prefer_lavapipe;
+	bool verbose;
+
+	/* Shared memory & rings */
+	uint8_t *shm_base;
+	uint64_t shm_size;
+	struct venus_shm_layout shm_layout;
+	struct venus_shm_header *hdr;
+	struct venus_ring_view h2g;
+	struct venus_ring_view g2h;
+
+	/* PCI mode */
+	volatile uint32_t *bar0;
+	int bar0_fd;
+	int bar2_fd;
+	int uio_fd;
+
+	/* Loopback mode */
+	int shm_fd;
+	int listen_fd;
+	int client_fd;
+	char socket_path[108];
+
+	/* Renderer backends */
+	struct virgl_funcs virgl;
+	struct vk_funcs vk;
+	bool vk_ready;
+	VkInstance vk_instance;
+	VkPhysicalDevice vk_phys;
+	VkDevice vk_device;
+	VkQueue vk_queue;
+	VkCommandPool vk_cmd_pool;
+	uint32_t vk_queue_family;
+	struct VkPhysicalDeviceProperties vk_props;
+	struct VkPhysicalDeviceMemoryProperties vk_mem_props;
+
+	/* Active contexts & blobs */
+	struct guest_ctx_entry contexts[GUESTD_MAX_CONTEXTS];
+	struct guest_blob_entry blobs[GUESTD_MAX_BLOBS];
+	uint64_t highest_completed_fence;
+};
+
+static volatile sig_atomic_t g_quit = 0;
+
+
+static void
+on_signal(int sig)
+{
+	(void)sig;
+	g_quit = 1;
+}
+
+
+static uint64_t
+monotonic_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+
+static void
+guestd_kick_host(struct guestd_state *g)
+{
+	if (!g->loopback && g->bar0 != NULL) {
+		g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
+	} else if (g->loopback && g->client_fd >= 0) {
+		struct venus_ctrl_msg ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.magic = VENUS_CTRL_MAGIC;
+		ev.type = VENUS_CTRL_GUEST_EVENT;
+		(void)send(g->client_fd, &ev, sizeof(ev),
+			MSG_DONTWAIT | MSG_NOSIGNAL);
+	}
+	venus_atomic_store_rel(&g->hdr->g2h_doorbells,
+		venus_atomic_load_rlx(&g->hdr->g2h_doorbells) + 1);
+}
+
+
+static void
+guestd_push_g2h(struct guestd_state *g, const struct venus_msg_header *hdr,
+	const void *payload, uint32_t payload_len)
+{
+	bool need_notify = false;
+	int tries = 0;
+
+	while (tries++ < 5000 && !g_quit) {
+		int rc = venus_ring_push(&g->g2h, hdr, payload, payload_len,
+			&need_notify);
+		if (rc == 0) {
+			venus_atomic_store_rel(&g->hdr->g2h_messages,
+				venus_atomic_load_rlx(&g->hdr->g2h_messages) + 1);
+			if (need_notify)
+				guestd_kick_host(g);
+			return;
+		}
+		if (rc != VENUS_ERR_AGAIN)
+			return;
+		guestd_kick_host(g);
+		usleep(200);
+	}
+}
+
+
+static void
+guestd_signal_fence(struct guestd_state *g, uint32_t ctx_id,
+	uint32_t ring_idx, uint64_t fence_id)
+{
+	if (fence_id == 0)
+		return;
+
+	if (fence_id > g->highest_completed_fence) {
+		g->highest_completed_fence = fence_id;
+		venus_atomic_store_rel(&g->hdr->completed_fence, fence_id);
+	}
+
+	struct venus_msg_header hdr;
+	struct venus_evt_fence_signal evt;
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_EVT_FENCE_SIGNAL;
+	hdr.ctx_id = ctx_id;
+
+	evt.fence_id = fence_id;
+	evt.ring_idx = ring_idx;
+	evt.flags = 0;
+
+	guestd_push_g2h(g, &hdr, &evt, sizeof(evt));
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Vulkan / lavapipe Direct Backend                                           */
+/* -------------------------------------------------------------------------- */
+
+static uint32_t
+vk_find_memory_type(const struct VkPhysicalDeviceMemoryProperties *props,
+	uint32_t type_filter, VkFlags required)
+{
+	uint32_t i;
+	for (i = 0; i < props->memoryTypeCount; i++) {
+		if ((type_filter & (1U << i)) != 0 &&
+		    (props->memoryTypes[i].propertyFlags & required) == required)
+			return i;
+	}
+	return UINT32_MAX;
+}
+
+
+static bool
+guestd_init_vulkan(struct guestd_state *g)
+{
+	struct vk_funcs *vk = &g->vk;
+	vk->lib = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
+	if (vk->lib == NULL)
+		return false;
+
+#define LOAD_VK(name) do { \
+	*(void **)(&vk->name) = dlsym(vk->lib, "vk" #name); \
+	if (vk->name == NULL) goto fail; \
+} while (0)
+
+	LOAD_VK(CreateInstance);
+	LOAD_VK(DestroyInstance);
+	LOAD_VK(EnumeratePhysicalDevices);
+	LOAD_VK(GetPhysicalDeviceProperties);
+	LOAD_VK(GetPhysicalDeviceMemoryProperties);
+	LOAD_VK(GetPhysicalDeviceQueueFamilyProperties);
+	LOAD_VK(CreateDevice);
+	LOAD_VK(DestroyDevice);
+	LOAD_VK(GetDeviceQueue);
+	LOAD_VK(CreateCommandPool);
+	LOAD_VK(DestroyCommandPool);
+	LOAD_VK(AllocateCommandBuffers);
+	LOAD_VK(FreeCommandBuffers);
+	LOAD_VK(CreateImage);
+	LOAD_VK(DestroyImage);
+	LOAD_VK(GetImageMemoryRequirements);
+	LOAD_VK(BindImageMemory);
+	LOAD_VK(CreateImageView);
+	LOAD_VK(DestroyImageView);
+	LOAD_VK(CreateShaderModule);
+	LOAD_VK(DestroyShaderModule);
+	LOAD_VK(CreateRenderPass);
+	LOAD_VK(DestroyRenderPass);
+	LOAD_VK(CreateFramebuffer);
+	LOAD_VK(DestroyFramebuffer);
+	LOAD_VK(CreatePipelineLayout);
+	LOAD_VK(DestroyPipelineLayout);
+	LOAD_VK(CreateGraphicsPipelines);
+	LOAD_VK(DestroyPipeline);
+	LOAD_VK(CreateBuffer);
+	LOAD_VK(DestroyBuffer);
+	LOAD_VK(GetBufferMemoryRequirements);
+	LOAD_VK(BindBufferMemory);
+	LOAD_VK(AllocateMemory);
+	LOAD_VK(FreeMemory);
+	LOAD_VK(MapMemory);
+	LOAD_VK(UnmapMemory);
+	LOAD_VK(CreateFence);
+	LOAD_VK(DestroyFence);
+	LOAD_VK(WaitForFences);
+	LOAD_VK(BeginCommandBuffer);
+	LOAD_VK(EndCommandBuffer);
+	LOAD_VK(CmdBeginRenderPass);
+	LOAD_VK(CmdEndRenderPass);
+	LOAD_VK(CmdBindPipeline);
+	LOAD_VK(CmdBindVertexBuffers);
+	LOAD_VK(CmdPushConstants);
+	LOAD_VK(CmdDraw);
+	LOAD_VK(CmdPipelineBarrier);
+	LOAD_VK(CmdClearColorImage);
+	LOAD_VK(CmdCopyImageToBuffer);
+	LOAD_VK(QueueSubmit);
+#undef LOAD_VK
+
+	struct VkApplicationInfo app;
+	memset(&app, 0, sizeof(app));
+	app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+	app.pApplicationName = "renku-venus-guestd";
+	app.applicationVersion = 1;
+	app.pEngineName = "RenkuOS-ReverseVenus";
+	app.engineVersion = 1;
+	app.apiVersion = VK_API_VERSION_1_0;
+
+	struct VkInstanceCreateInfo ici;
+	memset(&ici, 0, sizeof(ici));
+	ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	ici.pApplicationInfo = &app;
+
+	if (vk->CreateInstance(&ici, NULL, &g->vk_instance) != VK_SUCCESS)
+		goto fail;
+
+	uint32_t dev_count = 0;
+	if (vk->EnumeratePhysicalDevices(g->vk_instance, &dev_count, NULL) != VK_SUCCESS ||
+	    dev_count == 0)
+		goto fail;
+
+	if (dev_count > 16)
+		dev_count = 16;
+	VkPhysicalDevice devs[16];
+	if (vk->EnumeratePhysicalDevices(g->vk_instance, &dev_count, devs) != VK_SUCCESS)
+		goto fail;
+
+	/* Select lavapipe / CPU device if requested, otherwise first device. */
+	uint32_t chosen = 0;
+	uint32_t i;
+	for (i = 0; i < dev_count; i++) {
+		struct VkPhysicalDeviceProperties props;
+		memset(&props, 0, sizeof(props));
+		vk->GetPhysicalDeviceProperties(devs[i], &props);
+		if (g->prefer_lavapipe &&
+		    (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
+		     strstr(props.deviceName, "llvmpipe") != NULL ||
+		     strstr(props.deviceName, "lavapipe") != NULL)) {
+			chosen = i;
+			break;
+		}
+	}
+
+	g->vk_phys = devs[chosen];
+	memset(&g->vk_props, 0, sizeof(g->vk_props));
+	vk->GetPhysicalDeviceProperties(g->vk_phys, &g->vk_props);
+	vk->GetPhysicalDeviceMemoryProperties(g->vk_phys, &g->vk_mem_props);
+
+	uint32_t qcount = 0;
+	vk->GetPhysicalDeviceQueueFamilyProperties(g->vk_phys, &qcount, NULL);
+	if (qcount == 0)
+		goto fail;
+	if (qcount > 16)
+		qcount = 16;
+	struct VkQueueFamilyProperties qprops[16];
+	vk->GetPhysicalDeviceQueueFamilyProperties(g->vk_phys, &qcount, qprops);
+
+	g->vk_queue_family = UINT32_MAX;
+	for (i = 0; i < qcount; i++) {
+		if ((qprops[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT)) != 0) {
+			g->vk_queue_family = i;
+			break;
+		}
+	}
+	if (g->vk_queue_family == UINT32_MAX)
+		goto fail;
+
+	float prio = 1.0f;
+	struct VkDeviceQueueCreateInfo qci;
+	memset(&qci, 0, sizeof(qci));
+	qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+	qci.queueFamilyIndex = g->vk_queue_family;
+	qci.queueCount = 1;
+	qci.pQueuePriorities = &prio;
+
+	struct VkDeviceCreateInfo dci;
+	memset(&dci, 0, sizeof(dci));
+	dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+	dci.queueCreateInfoCount = 1;
+	dci.pQueueCreateInfos = &qci;
+
+	if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS)
+		goto fail;
+
+	vk->GetDeviceQueue(g->vk_device, g->vk_queue_family, 0, &g->vk_queue);
+
+	struct VkCommandPoolCreateInfo cpci;
+	memset(&cpci, 0, sizeof(cpci));
+	cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	cpci.queueFamilyIndex = g->vk_queue_family;
+	if (vk->CreateCommandPool(g->vk_device, &cpci, NULL, &g->vk_cmd_pool) != VK_SUCCESS)
+		goto fail;
+
+	g->vk_ready = true;
+	fprintf(stderr, "venus_guestd: Vulkan ready on '%s' (API %u.%u.%u)\n",
+		g->vk_props.deviceName,
+		g->vk_props.apiVersion >> 22,
+		(g->vk_props.apiVersion >> 12) & 0x3FFU,
+		g->vk_props.apiVersion & 0xFFFU);
+	return true;
+
+fail:
+	if (g->vk_cmd_pool != NULL)
+		vk->DestroyCommandPool(g->vk_device, g->vk_cmd_pool, NULL);
+	if (g->vk_device != NULL)
+		vk->DestroyDevice(g->vk_device, NULL);
+	if (g->vk_instance != NULL)
+		vk->DestroyInstance(g->vk_instance, NULL);
+	if (vk->lib != NULL)
+		dlclose(vk->lib);
+	memset(vk, 0, sizeof(*vk));
+	g->vk_ready = false;
+	return false;
+}
+
+
+/* Embedded SPIR-V 1.0 vertex & fragment shaders for 3D shaded cube */
+static const uint32_t kCubeVertSpv[186] = {
+	0x07230203U, 0x00010000U, 0x00000000U, 0x00000028U, 0x00000000U, 0x00020011U,
+	0x00000001U, 0x0003000eU, 0x00000000U, 0x00000001U, 0x0009000fU, 0x00000000U,
+	0x00000003U, 0x6e69616dU, 0x00000000U, 0x0000000cU, 0x0000000eU, 0x0000000fU,
+	0x00000011U, 0x00040047U, 0x0000000cU, 0x0000000bU, 0x00000000U, 0x00040047U,
+	0x0000000eU, 0x0000001eU, 0x00000000U, 0x00040047U, 0x0000000fU, 0x0000001eU,
+	0x00000001U, 0x00040047U, 0x00000011U, 0x0000001eU, 0x00000000U, 0x00030047U,
+	0x00000012U, 0x00000002U, 0x00040048U, 0x00000012U, 0x00000000U, 0x00000005U,
+	0x00050048U, 0x00000012U, 0x00000000U, 0x00000023U, 0x00000000U, 0x00050048U,
+	0x00000012U, 0x00000000U, 0x00000007U, 0x00000010U, 0x00020013U, 0x00000001U,
+	0x00030021U, 0x00000002U, 0x00000001U, 0x00030016U, 0x00000004U, 0x00000020U,
+	0x00040017U, 0x00000005U, 0x00000004U, 0x00000003U, 0x00040017U, 0x00000006U,
+	0x00000004U, 0x00000004U, 0x00040018U, 0x00000007U, 0x00000006U, 0x00000004U,
+	0x00040015U, 0x00000009U, 0x00000020U, 0x00000001U, 0x0004002bU, 0x00000004U,
+	0x00000008U, 0x3f800000U, 0x0004002bU, 0x00000009U, 0x0000000aU, 0x00000000U,
+	0x00040020U, 0x0000000bU, 0x00000003U, 0x00000006U, 0x0004003bU, 0x0000000bU,
+	0x0000000cU, 0x00000003U, 0x00040020U, 0x0000000dU, 0x00000001U, 0x00000005U,
+	0x0004003bU, 0x0000000dU, 0x0000000eU, 0x00000001U, 0x0004003bU, 0x0000000dU,
+	0x0000000fU, 0x00000001U, 0x00040020U, 0x00000010U, 0x00000003U, 0x00000005U,
+	0x0004003bU, 0x00000010U, 0x00000011U, 0x00000003U, 0x0003001eU, 0x00000012U,
+	0x00000007U, 0x00040020U, 0x00000013U, 0x00000009U, 0x00000012U, 0x0004003bU,
+	0x00000013U, 0x00000014U, 0x00000009U, 0x00040020U, 0x00000015U, 0x00000009U,
+	0x00000007U, 0x00050036U, 0x00000001U, 0x00000003U, 0x00000000U, 0x00000002U,
+	0x000200f8U, 0x00000016U, 0x0004003dU, 0x00000005U, 0x00000017U, 0x0000000eU,
+	0x00050051U, 0x00000004U, 0x00000018U, 0x00000017U, 0x00000000U, 0x00050051U,
+	0x00000004U, 0x00000019U, 0x00000017U, 0x00000001U, 0x00050051U, 0x00000004U,
+	0x0000001aU, 0x00000017U, 0x00000002U, 0x00070050U, 0x00000006U, 0x0000001bU,
+	0x00000018U, 0x00000019U, 0x0000001aU, 0x00000008U, 0x00050041U, 0x00000015U,
+	0x0000001cU, 0x00000014U, 0x0000000aU, 0x0004003dU, 0x00000007U, 0x0000001dU,
+	0x0000001cU, 0x00050091U, 0x00000006U, 0x0000001eU, 0x0000001dU, 0x0000001bU,
+	0x0003003eU, 0x0000000cU, 0x0000001eU, 0x0004003dU, 0x00000005U, 0x0000001fU,
+	0x0000000fU, 0x0003003eU, 0x00000011U, 0x0000001fU, 0x000100fdU, 0x00010038U,
+};
+
+static const uint32_t kCubeFragSpv[102] = {
+	0x07230203U, 0x00010000U, 0x00000000U, 0x00000019U, 0x00000000U, 0x00020011U,
+	0x00000001U, 0x0003000eU, 0x00000000U, 0x00000001U, 0x0007000fU, 0x00000004U,
+	0x00000003U, 0x6e69616dU, 0x00000000U, 0x0000000aU, 0x0000000cU, 0x00030010U,
+	0x00000003U, 0x00000007U, 0x00040047U, 0x0000000aU, 0x0000001eU, 0x00000000U,
+	0x00040047U, 0x0000000cU, 0x0000001eU, 0x00000000U, 0x00020013U, 0x00000001U,
+	0x00030021U, 0x00000002U, 0x00000001U, 0x00030016U, 0x00000004U, 0x00000020U,
+	0x00040017U, 0x00000005U, 0x00000004U, 0x00000003U, 0x00040017U, 0x00000006U,
+	0x00000004U, 0x00000004U, 0x0004002bU, 0x00000004U, 0x00000008U, 0x3f800000U,
+	0x00040020U, 0x00000009U, 0x00000001U, 0x00000005U, 0x0004003bU, 0x00000009U,
+	0x0000000aU, 0x00000001U, 0x00040020U, 0x0000000bU, 0x00000003U, 0x00000006U,
+	0x0004003bU, 0x0000000bU, 0x0000000cU, 0x00000003U, 0x00050036U, 0x00000001U,
+	0x00000003U, 0x00000000U, 0x00000002U, 0x000200f8U, 0x0000000dU, 0x0004003dU,
+	0x00000005U, 0x0000000eU, 0x0000000aU, 0x00050051U, 0x00000004U, 0x0000000fU,
+	0x0000000eU, 0x00000000U, 0x00050051U, 0x00000004U, 0x00000010U, 0x0000000eU,
+	0x00000001U, 0x00050051U, 0x00000004U, 0x00000011U, 0x0000000eU, 0x00000002U,
+	0x00070050U, 0x00000006U, 0x00000012U, 0x0000000fU, 0x00000010U, 0x00000011U,
+	0x00000008U, 0x0003003eU, 0x0000000cU, 0x00000012U, 0x000100fdU, 0x00010038U,
+};
+
+struct cube_vertex {
+	float pos[3];
+	float color[3];
+};
+
+/* 6 faces * 2 CCW triangles = 36 vertices with vibrant per-vertex shading */
+static const struct cube_vertex kCubeVertices[36] = {
+	/* +Z Front (Coral -> Gold) */
+	{{ -1.0f, -1.0f,  1.0f }, { 0.96f, 0.30f, 0.28f }},
+	{{  1.0f, -1.0f,  1.0f }, { 0.98f, 0.56f, 0.22f }},
+	{{  1.0f,  1.0f,  1.0f }, { 1.00f, 0.85f, 0.28f }},
+	{{ -1.0f, -1.0f,  1.0f }, { 0.96f, 0.30f, 0.28f }},
+	{{  1.0f,  1.0f,  1.0f }, { 1.00f, 0.85f, 0.28f }},
+	{{ -1.0f,  1.0f,  1.0f }, { 0.98f, 0.42f, 0.55f }},
+	/* -Z Back (Cyan -> Indigo) */
+	{{  1.0f, -1.0f, -1.0f }, { 0.14f, 0.78f, 0.92f }},
+	{{ -1.0f, -1.0f, -1.0f }, { 0.22f, 0.45f, 0.96f }},
+	{{ -1.0f,  1.0f, -1.0f }, { 0.48f, 0.32f, 0.98f }},
+	{{  1.0f, -1.0f, -1.0f }, { 0.14f, 0.78f, 0.92f }},
+	{{ -1.0f,  1.0f, -1.0f }, { 0.48f, 0.32f, 0.98f }},
+	{{  1.0f,  1.0f, -1.0f }, { 0.18f, 0.92f, 0.76f }},
+	/* +X Right (Emerald -> Lime) */
+	{{  1.0f, -1.0f,  1.0f }, { 0.14f, 0.72f, 0.48f }},
+	{{  1.0f, -1.0f, -1.0f }, { 0.10f, 0.58f, 0.62f }},
+	{{  1.0f,  1.0f, -1.0f }, { 0.36f, 0.90f, 0.64f }},
+	{{  1.0f, -1.0f,  1.0f }, { 0.14f, 0.72f, 0.48f }},
+	{{  1.0f,  1.0f, -1.0f }, { 0.36f, 0.90f, 0.64f }},
+	{{  1.0f,  1.0f,  1.0f }, { 0.68f, 0.96f, 0.36f }},
+	/* -X Left (Magenta -> Violet) */
+	{{ -1.0f, -1.0f, -1.0f }, { 0.58f, 0.20f, 0.88f }},
+	{{ -1.0f, -1.0f,  1.0f }, { 0.88f, 0.22f, 0.68f }},
+	{{ -1.0f,  1.0f,  1.0f }, { 0.98f, 0.44f, 0.80f }},
+	{{ -1.0f, -1.0f, -1.0f }, { 0.58f, 0.20f, 0.88f }},
+	{{ -1.0f,  1.0f,  1.0f }, { 0.98f, 0.44f, 0.80f }},
+	{{ -1.0f,  1.0f, -1.0f }, { 0.44f, 0.46f, 0.98f }},
+	/* +Y Top (Sky -> Pearl) */
+	{{ -1.0f,  1.0f,  1.0f }, { 0.34f, 0.76f, 1.00f }},
+	{{  1.0f,  1.0f,  1.0f }, { 0.72f, 0.92f, 1.00f }},
+	{{  1.0f,  1.0f, -1.0f }, { 0.94f, 0.98f, 1.00f }},
+	{{ -1.0f,  1.0f,  1.0f }, { 0.34f, 0.76f, 1.00f }},
+	{{  1.0f,  1.0f, -1.0f }, { 0.94f, 0.98f, 1.00f }},
+	{{ -1.0f,  1.0f, -1.0f }, { 0.54f, 0.66f, 0.98f }},
+	/* -Y Bottom (Amber -> Deep Orange) */
+	{{ -1.0f, -1.0f, -1.0f }, { 0.80f, 0.36f, 0.12f }},
+	{{  1.0f, -1.0f, -1.0f }, { 0.95f, 0.62f, 0.16f }},
+	{{  1.0f, -1.0f,  1.0f }, { 0.98f, 0.80f, 0.24f }},
+	{{ -1.0f, -1.0f, -1.0f }, { 0.80f, 0.36f, 0.12f }},
+	{{  1.0f, -1.0f,  1.0f }, { 0.98f, 0.80f, 0.24f }},
+	{{ -1.0f, -1.0f,  1.0f }, { 0.76f, 0.24f, 0.26f }},
+};
+
+static void
+mat4_mul(float out[16], const float a[16], const float b[16])
+{
+	int c, r, k;
+	float res[16];
+	for (c = 0; c < 4; c++) {
+		for (r = 0; r < 4; r++) {
+			float sum = 0.0f;
+			for (k = 0; k < 4; k++)
+				sum += a[k * 4 + r] * b[c * 4 + k];
+			res[c * 4 + r] = sum;
+		}
+	}
+	memcpy(out, res, sizeof(res));
+}
+
+static void
+build_cube_mvp(float mvp[16], uint32_t width, uint32_t height,
+	uint32_t frame_index)
+{
+	float aspect = (float)width / (float)height;
+	float fov = 45.0f * (3.14159265f / 180.0f);
+	float f = 1.0f / tanf(fov * 0.5f);
+	float znear = 0.1f, zfar = 20.0f;
+
+	/* Vulkan clip-space perspective matrix (Y flipped downward, Z in [0, 1]) */
+	float proj[16];
+	memset(proj, 0, sizeof(proj));
+	proj[0] = f / aspect;
+	proj[5] = -f;
+	proj[10] = zfar / (znear - zfar);
+	proj[11] = -1.0f;
+	proj[14] = (zfar * znear) / (znear - zfar);
+
+	float angle_y = 0.55f + (float)frame_index * 0.14f;
+	float angle_x = 0.42f + (float)frame_index * 0.07f;
+	float cy = cosf(angle_y), sy = sinf(angle_y);
+	float cx = cosf(angle_x), sx = sinf(angle_x);
+
+	float rot_y[16] = {
+		 cy, 0, -sy, 0,
+		  0, 1,   0, 0,
+		 sy, 0,  cy, 0,
+		  0, 0,   0, 1
+	};
+	float rot_x[16] = {
+		1,   0,  0, 0,
+		0,  cx, sx, 0,
+		0, -sx, cx, 0,
+		0,   0,  0, 1
+	};
+	float trans[16] = {
+		1, 0, 0, 0,
+		0, 1, 0, 0,
+		0, 0, 1, 0,
+		0, 0, -4.4f, 1
+	};
+
+	float rot[16], mv[16];
+	mat4_mul(rot, rot_x, rot_y);
+	mat4_mul(mv, trans, rot);
+	mat4_mul(mvp, proj, mv);
+}
+
+/*
+ * Execute a full Vulkan 3D graphics pipeline (SPIR-V vertex + fragment shaders,
+ * backface-culled shaded rotating cube) on lavapipe/GPU and copy the rendered
+ * framebuffer into the zero-copy BAR2 shared-memory blob.
+ */
+static bool
+guestd_vulkan_render_frame(struct guestd_state *g, uint8_t *dst_pixels,
+	uint32_t width, uint32_t height, uint32_t stride, uint32_t format,
+	uint32_t frame_index)
+{
+	if (!g->vk_ready)
+		return false;
+
+	struct vk_funcs *vk = &g->vk;
+	VkImage image = 0;
+	VkImageView image_view = 0;
+	VkDeviceMemory image_mem = 0;
+	VkBuffer staging_buf = 0;
+	VkDeviceMemory staging_mem = 0;
+	VkBuffer vbo = 0;
+	VkDeviceMemory vbo_mem = 0;
+	VkRenderPass render_pass = 0;
+	VkFramebuffer framebuffer = 0;
+	VkShaderModule vert_mod = 0;
+	VkShaderModule frag_mod = 0;
+	VkPipelineLayout pipe_layout = 0;
+	VkPipeline pipeline = 0;
+	VkCommandBuffer cmd_buf = NULL;
+	VkFence fence = NULL;
+	bool ok = false;
+
+	int vk_format = (format == VENUS_PIXEL_FORMAT_BGRA8888)
+		? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+	VkDeviceSize pixel_bytes = (VkDeviceSize)width * (VkDeviceSize)height * 4ULL;
+
+	/* 1. Offscreen color attachment image */
+	struct VkImageCreateInfo ici;
+	memset(&ici, 0, sizeof(ici));
+	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = vk_format;
+	ici.extent.width = width;
+	ici.extent.height = height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vk->CreateImage(g->vk_device, &ici, NULL, &image) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkMemoryRequirements img_req;
+	vk->GetImageMemoryRequirements(g->vk_device, image, &img_req);
+	uint32_t img_mem_idx = vk_find_memory_type(&g->vk_mem_props,
+		img_req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (img_mem_idx == UINT32_MAX)
+		img_mem_idx = vk_find_memory_type(&g->vk_mem_props, img_req.memoryTypeBits, 0);
+	if (img_mem_idx == UINT32_MAX)
+		goto cleanup;
+
+	struct VkMemoryAllocateInfo img_alloc;
+	memset(&img_alloc, 0, sizeof(img_alloc));
+	img_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	img_alloc.allocationSize = img_req.size;
+	img_alloc.memoryTypeIndex = img_mem_idx;
+	if (vk->AllocateMemory(g->vk_device, &img_alloc, NULL, &image_mem) != VK_SUCCESS ||
+	    vk->BindImageMemory(g->vk_device, image, image_mem, 0) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkImageViewCreateInfo ivci;
+	memset(&ivci, 0, sizeof(ivci));
+	ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	ivci.image = image;
+	ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	ivci.format = vk_format;
+	ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	ivci.subresourceRange.levelCount = 1;
+	ivci.subresourceRange.layerCount = 1;
+	if (vk->CreateImageView(g->vk_device, &ivci, NULL, &image_view) != VK_SUCCESS)
+		goto cleanup;
+
+	/* 2. Vertex buffer (host-visible cube geometry) */
+	struct VkBufferCreateInfo vbci;
+	memset(&vbci, 0, sizeof(vbci));
+	vbci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	vbci.size = sizeof(kCubeVertices);
+	vbci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+	vbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vk->CreateBuffer(g->vk_device, &vbci, NULL, &vbo) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkMemoryRequirements vbo_req;
+	vk->GetBufferMemoryRequirements(g->vk_device, vbo, &vbo_req);
+	uint32_t host_mem_idx = vk_find_memory_type(&g->vk_mem_props,
+		vbo_req.memoryTypeBits,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	if (host_mem_idx == UINT32_MAX)
+		goto cleanup;
+
+	struct VkMemoryAllocateInfo vbo_alloc;
+	memset(&vbo_alloc, 0, sizeof(vbo_alloc));
+	vbo_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	vbo_alloc.allocationSize = vbo_req.size;
+	vbo_alloc.memoryTypeIndex = host_mem_idx;
+	if (vk->AllocateMemory(g->vk_device, &vbo_alloc, NULL, &vbo_mem) != VK_SUCCESS ||
+	    vk->BindBufferMemory(g->vk_device, vbo, vbo_mem, 0) != VK_SUCCESS)
+		goto cleanup;
+
+	void *vbo_ptr = NULL;
+	if (vk->MapMemory(g->vk_device, vbo_mem, 0, sizeof(kCubeVertices), 0, &vbo_ptr) != VK_SUCCESS)
+		goto cleanup;
+	memcpy(vbo_ptr, kCubeVertices, sizeof(kCubeVertices));
+	vk->UnmapMemory(g->vk_device, vbo_mem);
+
+	/* 3. Staging readback buffer */
+	struct VkBufferCreateInfo bci;
+	memset(&bci, 0, sizeof(bci));
+	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bci.size = pixel_bytes;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vk->CreateBuffer(g->vk_device, &bci, NULL, &staging_buf) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkMemoryRequirements buf_req;
+	vk->GetBufferMemoryRequirements(g->vk_device, staging_buf, &buf_req);
+	uint32_t buf_mem_idx = vk_find_memory_type(&g->vk_mem_props,
+		buf_req.memoryTypeBits,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	if (buf_mem_idx == UINT32_MAX)
+		goto cleanup;
+
+	struct VkMemoryAllocateInfo buf_alloc;
+	memset(&buf_alloc, 0, sizeof(buf_alloc));
+	buf_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	buf_alloc.allocationSize = buf_req.size;
+	buf_alloc.memoryTypeIndex = buf_mem_idx;
+	if (vk->AllocateMemory(g->vk_device, &buf_alloc, NULL, &staging_mem) != VK_SUCCESS ||
+	    vk->BindBufferMemory(g->vk_device, staging_buf, staging_mem, 0) != VK_SUCCESS)
+		goto cleanup;
+
+	/* 4. RenderPass & Framebuffer (transitions finalLayout -> TRANSFER_SRC_OPTIMAL) */
+	struct VkAttachmentDescription att;
+	memset(&att, 0, sizeof(att));
+	att.format = vk_format;
+	att.samples = VK_SAMPLE_COUNT_1_BIT;
+	att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+	struct VkAttachmentReference color_ref;
+	color_ref.attachment = 0;
+	color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	struct VkSubpassDescription subpass;
+	memset(&subpass, 0, sizeof(subpass));
+	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpass.colorAttachmentCount = 1;
+	subpass.pColorAttachments = &color_ref;
+
+	struct VkRenderPassCreateInfo rpci;
+	memset(&rpci, 0, sizeof(rpci));
+	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	rpci.attachmentCount = 1;
+	rpci.pAttachments = &att;
+	rpci.subpassCount = 1;
+	rpci.pSubpasses = &subpass;
+	if (vk->CreateRenderPass(g->vk_device, &rpci, NULL, &render_pass) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkFramebufferCreateInfo fbci;
+	memset(&fbci, 0, sizeof(fbci));
+	fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+	fbci.renderPass = render_pass;
+	fbci.attachmentCount = 1;
+	fbci.pAttachments = &image_view;
+	fbci.width = width;
+	fbci.height = height;
+	fbci.layers = 1;
+	if (vk->CreateFramebuffer(g->vk_device, &fbci, NULL, &framebuffer) != VK_SUCCESS)
+		goto cleanup;
+
+	/* 5. SPIR-V Shader Modules & Graphics Pipeline */
+	struct VkShaderModuleCreateInfo smci;
+	memset(&smci, 0, sizeof(smci));
+	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	smci.codeSize = sizeof(kCubeVertSpv);
+	smci.pCode = kCubeVertSpv;
+	if (vk->CreateShaderModule(g->vk_device, &smci, NULL, &vert_mod) != VK_SUCCESS)
+		goto cleanup;
+
+	smci.codeSize = sizeof(kCubeFragSpv);
+	smci.pCode = kCubeFragSpv;
+	if (vk->CreateShaderModule(g->vk_device, &smci, NULL, &frag_mod) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkPushConstantRange pcr;
+	pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+	pcr.offset = 0;
+	pcr.size = 64; /* mat4 */
+
+	struct VkPipelineLayoutCreateInfo plci;
+	memset(&plci, 0, sizeof(plci));
+	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	plci.pushConstantRangeCount = 1;
+	plci.pPushConstantRanges = &pcr;
+	if (vk->CreatePipelineLayout(g->vk_device, &plci, NULL, &pipe_layout) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkPipelineShaderStageCreateInfo stages[2];
+	memset(stages, 0, sizeof(stages));
+	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = vert_mod;
+	stages[0].pName = "main";
+	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = frag_mod;
+	stages[1].pName = "main";
+
+	struct VkVertexInputBindingDescription bind_desc;
+	bind_desc.binding = 0;
+	bind_desc.stride = sizeof(struct cube_vertex);
+	bind_desc.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+	struct VkVertexInputAttributeDescription attr_desc[2];
+	attr_desc[0].location = 0;
+	attr_desc[0].binding = 0;
+	attr_desc[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+	attr_desc[0].offset = 0;
+	attr_desc[1].location = 1;
+	attr_desc[1].binding = 0;
+	attr_desc[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+	attr_desc[1].offset = 12;
+
+	struct VkPipelineVertexInputStateCreateInfo vi;
+	memset(&vi, 0, sizeof(vi));
+	vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+	vi.vertexBindingDescriptionCount = 1;
+	vi.pVertexBindingDescriptions = &bind_desc;
+	vi.vertexAttributeDescriptionCount = 2;
+	vi.pVertexAttributeDescriptions = attr_desc;
+
+	struct VkPipelineInputAssemblyStateCreateInfo ia;
+	memset(&ia, 0, sizeof(ia));
+	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+	struct VkViewport vp;
+	vp.x = 0.0f; vp.y = 0.0f;
+	vp.width = (float)width; vp.height = (float)height;
+	vp.minDepth = 0.0f; vp.maxDepth = 1.0f;
+
+	struct VkRect2D scissor;
+	scissor.offset.x = 0; scissor.offset.y = 0;
+	scissor.extent.width = width; scissor.extent.height = height;
+
+	struct VkPipelineViewportStateCreateInfo vps;
+	memset(&vps, 0, sizeof(vps));
+	vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	vps.viewportCount = 1;
+	vps.pViewports = &vp;
+	vps.scissorCount = 1;
+	vps.pScissors = &scissor;
+
+	struct VkPipelineRasterizationStateCreateInfo rs;
+	memset(&rs, 0, sizeof(rs));
+	rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = VK_CULL_MODE_BACK_BIT;
+	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	rs.lineWidth = 1.0f;
+
+	struct VkPipelineMultisampleStateCreateInfo ms;
+	memset(&ms, 0, sizeof(ms));
+	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	struct VkPipelineColorBlendAttachmentState cba;
+	memset(&cba, 0, sizeof(cba));
+	cba.colorWriteMask = 0xFU;
+
+	struct VkPipelineColorBlendStateCreateInfo cb;
+	memset(&cb, 0, sizeof(cb));
+	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+	cb.attachmentCount = 1;
+	cb.pAttachments = &cba;
+
+	struct VkGraphicsPipelineCreateInfo gpci;
+	memset(&gpci, 0, sizeof(gpci));
+	gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	gpci.stageCount = 2;
+	gpci.pStages = stages;
+	gpci.pVertexInputState = &vi;
+	gpci.pInputAssemblyState = &ia;
+	gpci.pViewportState = &vps;
+	gpci.pRasterizationState = &rs;
+	gpci.pMultisampleState = &ms;
+	gpci.pColorBlendState = &cb;
+	gpci.layout = pipe_layout;
+	gpci.renderPass = render_pass;
+	if (vk->CreateGraphicsPipelines(g->vk_device, 0, 1, &gpci, NULL, &pipeline) != VK_SUCCESS)
+		goto cleanup;
+
+	/* 6. Record & submit render pass + copy to readback buffer */
+	struct VkCommandBufferAllocateInfo cbai;
+	memset(&cbai, 0, sizeof(cbai));
+	cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cbai.commandPool = g->vk_cmd_pool;
+	cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cbai.commandBufferCount = 1;
+	if (vk->AllocateCommandBuffers(g->vk_device, &cbai, &cmd_buf) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkCommandBufferBeginInfo cbbi;
+	memset(&cbbi, 0, sizeof(cbbi));
+	cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (vk->BeginCommandBuffer(cmd_buf, &cbbi) != VK_SUCCESS)
+		goto cleanup;
+
+	union VkClearValue clear_val;
+	clear_val.color.float32[0] = 0.07f;
+	clear_val.color.float32[1] = 0.09f;
+	clear_val.color.float32[2] = 0.14f;
+	clear_val.color.float32[3] = 1.0f;
+
+	struct VkRenderPassBeginInfo rpbi;
+	memset(&rpbi, 0, sizeof(rpbi));
+	rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	rpbi.renderPass = render_pass;
+	rpbi.framebuffer = framebuffer;
+	rpbi.renderArea = scissor;
+	rpbi.clearValueCount = 1;
+	rpbi.pClearValues = &clear_val;
+
+	float mvp[16];
+	build_cube_mvp(mvp, width, height, frame_index);
+	VkDeviceSize vbo_off = 0;
+
+	vk->CmdBeginRenderPass(cmd_buf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+	vk->CmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	vk->CmdPushConstants(cmd_buf, pipe_layout, VK_SHADER_STAGE_VERTEX_BIT,
+		0, sizeof(mvp), mvp);
+	vk->CmdBindVertexBuffers(cmd_buf, 0, 1, &vbo, &vbo_off);
+	vk->CmdDraw(cmd_buf, 36, 1, 0, 0);
+	vk->CmdEndRenderPass(cmd_buf);
+
+	struct VkBufferImageCopy region;
+	memset(&region, 0, sizeof(region));
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent.width = width;
+	region.imageExtent.height = height;
+	region.imageExtent.depth = 1;
+	vk->CmdCopyImageToBuffer(cmd_buf, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		staging_buf, 1, &region);
+
+	if (vk->EndCommandBuffer(cmd_buf) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkFenceCreateInfo fci;
+	memset(&fci, 0, sizeof(fci));
+	fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	if (vk->CreateFence(g->vk_device, &fci, NULL, &fence) != VK_SUCCESS)
+		goto cleanup;
+
+	struct VkSubmitInfo si;
+	memset(&si, 0, sizeof(si));
+	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &cmd_buf;
+	if (vk->QueueSubmit(g->vk_queue, 1, &si, fence) != VK_SUCCESS)
+		goto cleanup;
+
+	if (vk->WaitForFences(g->vk_device, 1, &fence, 1, 5000000000ULL) != VK_SUCCESS)
+		goto cleanup;
+
+	void *mapped = NULL;
+	if (vk->MapMemory(g->vk_device, staging_mem, 0, pixel_bytes, 0, &mapped) != VK_SUCCESS)
+		goto cleanup;
+
+	uint32_t y;
+	const uint8_t *src = (const uint8_t *)mapped;
+	for (y = 0; y < height; y++)
+		memcpy(dst_pixels + (size_t)y * stride, src + (size_t)y * width * 4U,
+			(size_t)width * 4U);
+
+	vk->UnmapMemory(g->vk_device, staging_mem);
+	ok = true;
+
+cleanup:
+	if (fence != NULL)
+		vk->DestroyFence(g->vk_device, fence, NULL);
+	if (cmd_buf != NULL)
+		vk->FreeCommandBuffers(g->vk_device, g->vk_cmd_pool, 1, &cmd_buf);
+	if (pipeline != 0)
+		vk->DestroyPipeline(g->vk_device, pipeline, NULL);
+	if (pipe_layout != 0)
+		vk->DestroyPipelineLayout(g->vk_device, pipe_layout, NULL);
+	if (vert_mod != 0)
+		vk->DestroyShaderModule(g->vk_device, vert_mod, NULL);
+	if (frag_mod != 0)
+		vk->DestroyShaderModule(g->vk_device, frag_mod, NULL);
+	if (framebuffer != 0)
+		vk->DestroyFramebuffer(g->vk_device, framebuffer, NULL);
+	if (render_pass != 0)
+		vk->DestroyRenderPass(g->vk_device, render_pass, NULL);
+	if (vbo != 0)
+		vk->DestroyBuffer(g->vk_device, vbo, NULL);
+	if (vbo_mem != 0)
+		vk->FreeMemory(g->vk_device, vbo_mem, NULL);
+	if (staging_buf != 0)
+		vk->DestroyBuffer(g->vk_device, staging_buf, NULL);
+	if (staging_mem != 0)
+		vk->FreeMemory(g->vk_device, staging_mem, NULL);
+	if (image_view != 0)
+		vk->DestroyImageView(g->vk_device, image_view, NULL);
+	if (image != 0)
+		vk->DestroyImage(g->vk_device, image, NULL);
+	if (image_mem != 0)
+		vk->FreeMemory(g->vk_device, image_mem, NULL);
+	return ok;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Optional virglrenderer Venus Backend                                       */
+/* -------------------------------------------------------------------------- */
+
+static void
+virgl_cb_write_fence(void *cookie, uint32_t fence)
+{
+	struct guestd_state *g = (struct guestd_state *)cookie;
+	guestd_signal_fence(g, 0, 0, (uint64_t)fence);
+}
+
+
+static void
+virgl_cb_write_context_fence(void *cookie, uint32_t ctx_id,
+	uint32_t ring_idx, uint64_t fence_id)
+{
+	struct guestd_state *g = (struct guestd_state *)cookie;
+	guestd_signal_fence(g, ctx_id, ring_idx, fence_id);
+}
+
+
+static void *
+virgl_cb_create_gl_context(void *cookie, int scanout_idx, void *param)
+{
+	(void)cookie; (void)scanout_idx; (void)param;
+	return NULL;
+}
+
+
+static void
+virgl_cb_destroy_gl_context(void *cookie, void *ctx)
+{
+	(void)cookie; (void)ctx;
+}
+
+
+static int
+virgl_cb_make_current(void *cookie, int scanout_idx, void *ctx)
+{
+	(void)cookie; (void)scanout_idx; (void)ctx;
+	return -1;
+}
+
+
+static int
+virgl_cb_get_drm_fd(void *cookie)
+{
+	(void)cookie;
+	return -1;
+}
+
+
+static int
+virgl_cb_get_server_fd(void *cookie, uint32_t version)
+{
+	(void)cookie; (void)version;
+	return -1;
+}
+
+
+static bool
+guestd_init_virgl(struct guestd_state *g)
+{
+	struct virgl_funcs *v = &g->virgl;
+
+	/*
+	 * virglrenderer's Venus server runs out-of-process via virgl_render_server.
+	 * Only enable it if the render server binary is available.
+	 */
+	const char *srv_path = getenv("RENDER_SERVER_EXEC_PATH");
+	if (srv_path == NULL || srv_path[0] == '\0')
+		srv_path = "/usr/libexec/virgl_render_server";
+	if (access(srv_path, X_OK) != 0)
+		return false;
+
+	v->lib = dlopen("libvirglrenderer.so.1", RTLD_LAZY | RTLD_LOCAL);
+	if (v->lib == NULL)
+		return false;
+
+#define LOAD_V(field, sym) do { \
+	*(void **)(&v->field) = dlsym(v->lib, sym); \
+	if (v->field == NULL) goto fail; \
+} while (0)
+
+	LOAD_V(init, "virgl_renderer_init");
+	LOAD_V(poll, "virgl_renderer_poll");
+	LOAD_V(fill_caps, "virgl_renderer_fill_caps");
+	LOAD_V(context_create_with_flags, "virgl_renderer_context_create_with_flags");
+	LOAD_V(context_destroy, "virgl_renderer_context_destroy");
+	LOAD_V(resource_create_blob, "virgl_renderer_resource_create_blob");
+	LOAD_V(resource_unref, "virgl_renderer_resource_unref");
+	LOAD_V(ctx_attach_resource, "virgl_renderer_ctx_attach_resource");
+	LOAD_V(ctx_detach_resource, "virgl_renderer_ctx_detach_resource");
+	LOAD_V(submit_cmd, "virgl_renderer_submit_cmd");
+	LOAD_V(context_create_fence, "virgl_renderer_context_create_fence");
+#undef LOAD_V
+
+	static struct virgl_renderer_callbacks cbs;
+	memset(&cbs, 0, sizeof(cbs));
+	cbs.version = 3;
+	cbs.write_fence = virgl_cb_write_fence;
+	cbs.create_gl_context = virgl_cb_create_gl_context;
+	cbs.destroy_gl_context = virgl_cb_destroy_gl_context;
+	cbs.make_current = virgl_cb_make_current;
+	cbs.get_drm_fd = virgl_cb_get_drm_fd;
+	cbs.write_context_fence = virgl_cb_write_context_fence;
+	cbs.get_server_fd = virgl_cb_get_server_fd;
+
+	int flags = VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_VENUS
+		| VIRGL_RENDERER_USE_ASYNC_FENCE_CB | VIRGL_RENDERER_NO_VIRGL;
+	if (v->init(g, flags, &cbs) != 0)
+		goto fail;
+
+	v->active = true;
+	fprintf(stderr, "venus_guestd: virglrenderer Venus backend initialized\n");
+	return true;
+
+fail:
+	if (v->lib != NULL)
+		dlclose(v->lib);
+	memset(v, 0, sizeof(*v));
+	return false;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Command Dispatcher                                                         */
+/* -------------------------------------------------------------------------- */
+
+static bool
+guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset,
+	uint64_t len)
+{
+	uint64_t arena_start = g->shm_layout.arena_offset;
+	uint64_t arena_end = arena_start + g->shm_layout.arena_size;
+
+	if (len == 0)
+		return false;
+	if (offset < arena_start || offset > arena_end)
+		return false;
+	if (len > arena_end - offset)
+		return false;
+	return true;
+}
+
+
+static struct guest_blob_entry *
+find_blob(struct guestd_state *g, uint32_t res_id)
+{
+	size_t i;
+	for (i = 0; i < GUESTD_MAX_BLOBS; i++) {
+		if (g->blobs[i].in_use && g->blobs[i].resource_id == res_id)
+			return &g->blobs[i];
+	}
+	return NULL;
+}
+
+
+static void
+send_generic_reply(struct guestd_state *g, const struct venus_msg_header *req,
+	int32_t status)
+{
+	if ((req->flags & VENUS_MSG_FLAG_SYNC) == 0)
+		return;
+	struct venus_msg_header rsp;
+	memset(&rsp, 0, sizeof(rsp));
+	rsp.opcode = VENUS_RSP_GENERIC;
+	rsp.request_id = req->request_id;
+	rsp.ctx_id = req->ctx_id;
+	rsp.status = status;
+	guestd_push_g2h(g, &rsp, NULL, 0);
+}
+
+
+static void
+handle_command(struct guestd_state *g, const struct venus_msg_header *req,
+	const uint8_t *payload)
+{
+	switch (req->opcode) {
+		case VENUS_CMD_HELLO: {
+			struct venus_msg_header rsp_hdr;
+			struct venus_rsp_hello rsp;
+			memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+			memset(&rsp, 0, sizeof(rsp));
+
+			rsp_hdr.opcode = VENUS_RSP_HELLO;
+			rsp_hdr.request_id = req->request_id;
+			rsp.protocol_version = VENUS_PROTOCOL_VERSION;
+			rsp.max_contexts = GUESTD_MAX_CONTEXTS;
+			rsp.server_features = VENUS_FEAT_BLOB_ZERO_COPY
+				| VENUS_FEAT_TIMELINE_FENCE | VENUS_FEAT_PRESENT_BLIT;
+
+			if (g->virgl.active)
+				rsp.server_features |= VENUS_FEAT_VIRGL_VENUS;
+			if (g->vk_ready) {
+				rsp.server_features |= VENUS_FEAT_VULKAN_DIRECT;
+				rsp.vk_api_version = g->vk_props.apiVersion;
+				rsp.vk_driver_version = g->vk_props.driverVersion;
+				rsp.vk_vendor_id = g->vk_props.vendorID;
+				rsp.vk_device_id = g->vk_props.deviceID;
+				rsp.vk_device_type = g->vk_props.deviceType;
+				snprintf(rsp.device_name, sizeof(rsp.device_name), "%.*s",
+					(int)(sizeof(rsp.device_name) - 1),
+					g->vk_props.deviceName);
+			} else {
+				snprintf(rsp.device_name, sizeof(rsp.device_name),
+					"RenkuOS-Software-Fallback");
+			}
+
+			snprintf(rsp.backend_name, sizeof(rsp.backend_name), "%s",
+				g->virgl.active ? "virglrenderer+venus"
+				: (g->vk_ready ? "vulkan-direct" : "software-fallback"));
+
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			break;
+		}
+
+		case VENUS_CMD_PING: {
+			struct venus_msg_header rsp_hdr;
+			memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+			rsp_hdr.opcode = VENUS_RSP_PONG;
+			rsp_hdr.request_id = req->request_id;
+			guestd_push_g2h(g, &rsp_hdr, payload, req->payload_size);
+			break;
+		}
+
+		case VENUS_CMD_GET_CAPSET: {
+			struct venus_cmd_get_capset cmd;
+			struct venus_msg_header rsp_hdr;
+			struct venus_rsp_get_capset rsp;
+
+			memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+			memset(&rsp, 0, sizeof(rsp));
+			rsp_hdr.opcode = VENUS_RSP_GET_CAPSET;
+			rsp_hdr.request_id = req->request_id;
+
+			if (req->payload_size < sizeof(cmd)) {
+				rsp_hdr.status = VENUS_ERR_INVALID;
+				guestd_push_g2h(g, &rsp_hdr, &rsp,
+					offsetof(struct venus_rsp_get_capset, data));
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+			rsp.capset_id = cmd.capset_id;
+			rsp.capset_version = cmd.capset_version;
+
+			if (g->virgl.active) {
+				g->virgl.fill_caps(cmd.capset_id, cmd.capset_version, rsp.data);
+				rsp.data_size = 256;
+			} else {
+				/* Minimal Venus capset v0 descriptor for direct/PoC mode */
+				uint32_t caps[8];
+				memset(caps, 0, sizeof(caps));
+				caps[0] = 1U;	/* wire_format_version */
+				caps[1] = g->vk_ready ? g->vk_props.apiVersion : VK_API_VERSION_1_0;
+				caps[2] = 1U;	/* vk_ext_command_serialization_spec_version */
+				caps[3] = 1U;	/* vk_mesa_venus_protocol_spec_version */
+				caps[4] = 1U;	/* supports_blob_id_0 */
+				memcpy(rsp.data, caps, sizeof(caps));
+				rsp.data_size = sizeof(caps);
+			}
+
+			guestd_push_g2h(g, &rsp_hdr, &rsp,
+				(uint32_t)(offsetof(struct venus_rsp_get_capset, data)
+					+ rsp.data_size));
+			break;
+		}
+
+		case VENUS_CMD_CTX_CREATE: {
+			struct venus_cmd_ctx_create cmd;
+			int32_t status = VENUS_OK;
+			if (req->payload_size < sizeof(cmd)) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+			cmd.name[sizeof(cmd.name) - 1] = '\0';
+			uint32_t safe_name_len = (uint32_t)strnlen(cmd.name,
+				sizeof(cmd.name) - 1);
+			if (cmd.name_len < safe_name_len) {
+				safe_name_len = cmd.name_len;
+				cmd.name[safe_name_len] = '\0';
+			}
+
+			if (cmd.ctx_id == 0) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+
+			size_t i;
+			struct guest_ctx_entry *slot = NULL;
+			for (i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
+				if (g->contexts[i].in_use &&
+				    g->contexts[i].ctx_id == cmd.ctx_id) {
+					status = VENUS_ERR_INVALID;
+					break;
+				}
+				if (!g->contexts[i].in_use && slot == NULL)
+					slot = &g->contexts[i];
+			}
+			if (status == VENUS_OK && slot == NULL) {
+				status = VENUS_ERR_NOSPC;
+			} else if (status == VENUS_OK) {
+				if (g->virgl.active) {
+					int rc = g->virgl.context_create_with_flags(
+						cmd.ctx_id, cmd.capset_id,
+						safe_name_len, cmd.name);
+					if (rc != 0)
+						status = (rc < 0) ? rc : VENUS_ERR_IO;
+				}
+				if (status == VENUS_OK) {
+					slot->in_use = true;
+					slot->ctx_id = cmd.ctx_id;
+					slot->capset_id = cmd.capset_id;
+					snprintf(slot->name, sizeof(slot->name), "%s", cmd.name);
+				}
+			}
+			send_generic_reply(g, req, status);
+			break;
+		}
+
+		case VENUS_CMD_CTX_DESTROY: {
+			struct venus_cmd_ctx_destroy cmd;
+			if (req->payload_size < sizeof(cmd)) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+
+			size_t i;
+			for (i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
+				if (g->contexts[i].in_use &&
+				    g->contexts[i].ctx_id == cmd.ctx_id) {
+					if (g->virgl.active)
+						g->virgl.context_destroy(cmd.ctx_id);
+					g->contexts[i].in_use = false;
+					break;
+				}
+			}
+			send_generic_reply(g, req, VENUS_OK);
+			break;
+		}
+
+		case VENUS_CMD_BLOB_CREATE: {
+			struct venus_cmd_blob_create cmd;
+			int32_t status = VENUS_OK;
+			if (req->payload_size < sizeof(cmd)) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+
+			if (cmd.resource_id == 0 ||
+			    !guestd_shm_range_valid(g, cmd.shm_offset, cmd.size) ||
+			    find_blob(g, cmd.resource_id) != NULL) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+
+			size_t i;
+			struct guest_blob_entry *slot = NULL;
+			for (i = 0; i < GUESTD_MAX_BLOBS; i++) {
+				if (!g->blobs[i].in_use) {
+					slot = &g->blobs[i];
+					break;
+				}
+			}
+			if (slot == NULL) {
+				status = VENUS_ERR_NOSPC;
+			} else {
+				slot->resource_id = cmd.resource_id;
+				slot->ctx_id = req->ctx_id;
+				slot->shm_offset = cmd.shm_offset;
+				slot->size = cmd.size;
+				slot->iov.iov_base = g->shm_base + cmd.shm_offset;
+				slot->iov.iov_len = (size_t)cmd.size;
+
+				if (g->virgl.active) {
+					struct virgl_renderer_resource_create_blob_args args;
+					memset(&args, 0, sizeof(args));
+					args.res_handle = cmd.resource_id;
+					args.ctx_id = req->ctx_id;
+					args.blob_mem = cmd.blob_mem;
+					args.blob_flags = cmd.blob_flags;
+					args.blob_id = cmd.blob_id;
+					args.size = cmd.size;
+					args.iovecs = &slot->iov;
+					args.num_iovs = 1;
+					int rc = g->virgl.resource_create_blob(&args);
+					if (rc != 0)
+						status = (rc < 0) ? rc : VENUS_ERR_IO;
+					else if (req->ctx_id != 0)
+						g->virgl.ctx_attach_resource((int)req->ctx_id,
+							(int)cmd.resource_id);
+				}
+				if (status == VENUS_OK)
+					slot->in_use = true;
+			}
+			send_generic_reply(g, req, status);
+			break;
+		}
+
+		case VENUS_CMD_BLOB_DESTROY: {
+			struct venus_cmd_blob_op cmd;
+			if (req->payload_size < sizeof(cmd)) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+
+			struct guest_blob_entry *b = find_blob(g, cmd.resource_id);
+			if (b != NULL) {
+				if (g->virgl.active) {
+					if (b->ctx_id != 0)
+						g->virgl.ctx_detach_resource((int)b->ctx_id,
+							(int)b->resource_id);
+					g->virgl.resource_unref(b->resource_id);
+				}
+				b->in_use = false;
+			}
+			send_generic_reply(g, req, VENUS_OK);
+			break;
+		}
+
+		case VENUS_CMD_SUBMIT_CS: {
+			struct venus_cmd_submit_cs cmd;
+			int32_t status = VENUS_OK;
+			const void *cs_ptr = NULL;
+
+			if (req->payload_size < sizeof(cmd)) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+
+			if (cmd.cs_size == 0) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+
+			if (cmd.inline_size > 0) {
+				if (cmd.cs_size != cmd.inline_size ||
+				    (uint64_t)req->payload_size < sizeof(cmd) + (uint64_t)cmd.inline_size) {
+					send_generic_reply(g, req, VENUS_ERR_INVALID);
+					break;
+				}
+				cs_ptr = payload + sizeof(cmd);
+			} else {
+				if (!guestd_shm_range_valid(g, cmd.cs_shm_offset, cmd.cs_size)) {
+					send_generic_reply(g, req, VENUS_ERR_INVALID);
+					break;
+				}
+				cs_ptr = g->shm_base + cmd.cs_shm_offset;
+			}
+
+			if (g->virgl.active) {
+				if ((cmd.cs_size & 3U) != 0) {
+					send_generic_reply(g, req, VENUS_ERR_INVALID);
+					break;
+				}
+				int rc = g->virgl.submit_cmd((void *)cs_ptr,
+					(int)req->ctx_id, (int)(cmd.cs_size / 4U));
+				if (rc != 0)
+					status = (rc < 0) ? rc : VENUS_ERR_IO;
+				if (status == VENUS_OK && cmd.fence_id != 0) {
+					(void)g->virgl.context_create_fence(
+						req->ctx_id, 0, cmd.ring_idx, cmd.fence_id);
+					g->virgl.poll();
+				}
+			} else if (cmd.fence_id != 0) {
+				guestd_signal_fence(g, req->ctx_id, cmd.ring_idx,
+					cmd.fence_id);
+			}
+
+			send_generic_reply(g, req, status);
+			break;
+		}
+
+		case VENUS_CMD_PRESENT_BLIT: {
+			struct venus_cmd_present_blit cmd;
+			struct venus_msg_header rsp_hdr;
+			struct venus_rsp_present_blit rsp;
+
+			memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+			memset(&rsp, 0, sizeof(rsp));
+			rsp_hdr.opcode = VENUS_RSP_PRESENT_BLIT;
+			rsp_hdr.request_id = req->request_id;
+			rsp_hdr.ctx_id = req->ctx_id;
+
+			if (req->payload_size < sizeof(cmd)) {
+				rsp_hdr.status = VENUS_ERR_INVALID;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+
+			uint64_t row_bytes = (uint64_t)cmd.width * 4ULL;
+			uint64_t needed = (uint64_t)cmd.stride * (uint64_t)cmd.height;
+			if (cmd.width == 0 || cmd.height == 0 ||
+			    cmd.width > 8192U || cmd.height > 8192U ||
+			    (uint64_t)cmd.stride < row_bytes ||
+			    !guestd_shm_range_valid(g, cmd.dst_shm_offset, needed)) {
+				rsp_hdr.status = VENUS_ERR_INVALID;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+
+			uint8_t *dst = g->shm_base + cmd.dst_shm_offset;
+			uint64_t t0 = monotonic_ns();
+			bool used_vk = guestd_vulkan_render_frame(g, dst,
+				cmd.width, cmd.height, cmd.stride, cmd.format,
+				cmd.frame_index);
+			if (!used_vk) {
+				/* Deterministic software fallback pattern */
+				uint32_t y, x;
+				for (y = 0; y < cmd.height; y++) {
+					uint32_t *row = (uint32_t *)(dst + (size_t)y * cmd.stride);
+					for (x = 0; x < cmd.width; x++) {
+						uint8_t r = (uint8_t)((x + cmd.frame_index * 7U) & 0xFFU);
+						uint8_t gr = (uint8_t)((y + cmd.frame_index * 3U) & 0xFFU);
+						uint8_t b = (uint8_t)(((x ^ y) + cmd.frame_index * 11U) & 0xFFU);
+						row[x] = (0xFFU << 24) | ((uint32_t)r << 16)
+							| ((uint32_t)gr << 8) | b;
+					}
+				}
+			}
+			uint64_t t1 = monotonic_ns();
+
+			rsp.frame_index = cmd.frame_index;
+			rsp.pixel_crc32 = venus_crc32(dst, (size_t)needed);
+			rsp.render_time_ns = (t1 >= t0) ? (t1 - t0) : 0;
+			rsp.width = cmd.width;
+			rsp.height = cmd.height;
+			rsp.used_vulkan = used_vk ? 1U : 0U;
+
+			guestd_signal_fence(g, req->ctx_id, 0, cmd.fence_id);
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			break;
+		}
+
+		default:
+			send_generic_reply(g, req, VENUS_ERR_NOSYS);
+			break;
+	}
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* PCI Device Transport Setup (Inside Linux MicroVM)                          */
+/* -------------------------------------------------------------------------- */
+
+static bool
+read_hex_file(const char *path, uint32_t *out_val)
+{
+	FILE *f = fopen(path, "r");
+	if (f == NULL)
+		return false;
+	unsigned int v = 0;
+	bool ok = (fscanf(f, "%x", &v) == 1);
+	fclose(f);
+	if (ok)
+		*out_val = (uint32_t)v;
+	return ok;
+}
+
+
+static int
+find_venus_pci_device(char *bdf_out, size_t bdf_cap)
+{
+	DIR *dir = opendir("/sys/bus/pci/devices");
+	if (dir == NULL)
+		return -errno;
+
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.')
+			continue;
+		char path[512];
+		uint32_t vid = 0, did = 0;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", de->d_name);
+		if (!read_hex_file(path, &vid) || vid != RENKU_VENUS_PCI_VENDOR_ID)
+			continue;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/device", de->d_name);
+		if (!read_hex_file(path, &did) || did != RENKU_VENUS_PCI_DEVICE_ID)
+			continue;
+		snprintf(bdf_out, bdf_cap, "%.*s", (int)(bdf_cap - 1), de->d_name);
+		closedir(dir);
+		return 0;
+	}
+
+	closedir(dir);
+	return -ENOENT;
+}
+
+
+static bool
+is_valid_pci_bdf(const char *s)
+{
+	size_t i, len;
+	if (s == NULL || s[0] == '\0')
+		return false;
+	len = strlen(s);
+	if (len > 32)
+		return false;
+	for (i = 0; i < len; i++) {
+		char ch = s[i];
+		bool ok = (ch >= '0' && ch <= '9')
+			|| (ch >= 'a' && ch <= 'f')
+			|| (ch >= 'A' && ch <= 'F')
+			|| ch == ':' || ch == '.';
+		if (!ok)
+			return false;
+	}
+	if (strstr(s, "..") != NULL)
+		return false;
+	return true;
+}
+
+
+static int
+open_pci_transport(struct guestd_state *g, const char *explicit_bdf)
+{
+	char bdf[64];
+	if (explicit_bdf != NULL && explicit_bdf[0] != '\0') {
+		if (!is_valid_pci_bdf(explicit_bdf))
+			return VENUS_ERR_INVALID;
+		snprintf(bdf, sizeof(bdf), "%s", explicit_bdf);
+	} else {
+		int rc = find_venus_pci_device(bdf, sizeof(bdf));
+		if (rc < 0) {
+			fprintf(stderr, "venus_guestd: renku-venus PCI device (%04x:%04x) not found\n",
+				RENKU_VENUS_PCI_VENDOR_ID, RENKU_VENUS_PCI_DEVICE_ID);
+			return rc;
+		}
+	}
+
+	char path[512];
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/enable", bdf);
+	int en_fd = open(path, O_WRONLY);
+	if (en_fd >= 0) {
+		ssize_t wn = write(en_fd, "1\n", 2);
+		(void)wn;
+		close(en_fd);
+	}
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource0", bdf);
+	g->bar0_fd = open(path, O_RDWR | O_SYNC);
+	if (g->bar0_fd < 0)
+		return venus_from_errno(errno);
+	g->bar0 = (volatile uint32_t *)mmap(NULL, VENUS_BAR0_SIZE,
+		PROT_READ | PROT_WRITE, MAP_SHARED, g->bar0_fd, 0);
+	if (g->bar0 == MAP_FAILED) {
+		g->bar0 = NULL;
+		return venus_from_errno(errno);
+	}
+
+	if (g->bar0[VENUS_REG_MAGIC / 4U] != VENUS_SHM_MAGIC) {
+		fprintf(stderr, "venus_guestd: unexpected BAR0 magic 0x%08x\n",
+			g->bar0[VENUS_REG_MAGIC / 4U]);
+		return VENUS_ERR_PROTO;
+	}
+
+	uint64_t shm_size = ((uint64_t)g->bar0[VENUS_REG_SHM_SIZE_HI / 4U] << 32)
+		| (uint64_t)g->bar0[VENUS_REG_SHM_SIZE_LO / 4U];
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2", bdf);
+	g->bar2_fd = open(path, O_RDWR);
+	if (g->bar2_fd < 0)
+		return venus_from_errno(errno);
+
+	struct stat st;
+	if (fstat(g->bar2_fd, &st) == 0 && st.st_size > 0)
+		shm_size = (uint64_t)st.st_size;
+
+	if (shm_size < VENUS_SHM_HEADER_SIZE || shm_size > (512ULL << 20))
+		return VENUS_ERR_INVALID;
+
+	g->shm_base = (uint8_t *)mmap(NULL, (size_t)shm_size,
+		PROT_READ | PROT_WRITE, MAP_SHARED, g->bar2_fd, 0);
+	if (g->shm_base == MAP_FAILED) {
+		g->shm_base = NULL;
+		return venus_from_errno(errno);
+	}
+	g->shm_size = shm_size;
+	g->hdr = (struct venus_shm_header *)g->shm_base;
+
+	int rc = venus_shm_validate_layout(g->hdr, g->shm_size, &g->shm_layout);
+	if (rc < 0)
+		return rc;
+
+	venus_ring_bind_h2g_layout(g->hdr, &g->shm_layout, false, &g->h2g);
+	venus_ring_bind_g2h_layout(g->hdr, &g->shm_layout, false, &g->g2h);
+	g->bar0[VENUS_REG_STATUS / 4U] = VENUS_STATUS_GUEST_READY;
+	venus_atomic_store_rel(&g->hdr->guest_status, VENUS_STATUS_GUEST_READY);
+
+	fprintf(stderr, "venus_guestd: attached PCI %s (BAR2 SHM %llu MiB)\n",
+		bdf, (unsigned long long)(shm_size >> 20));
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Loopback Shared-Memory Transport (For Host End-to-End Verification)        */
+/* -------------------------------------------------------------------------- */
+
+static int
+send_attach_fd(int sock_fd, const struct venus_ctrl_msg *rsp, int shm_fd)
+{
+	struct iovec iov;
+	struct msghdr msgh;
+	union {
+		char buf[CMSG_SPACE(sizeof(int))];
+		struct cmsghdr align;
+	} cmsg_buf;
+
+	memset(&msgh, 0, sizeof(msgh));
+	memset(&cmsg_buf, 0, sizeof(cmsg_buf));
+	iov.iov_base = (void *)rsp;
+	iov.iov_len = sizeof(*rsp);
+	msgh.msg_iov = &iov;
+	msgh.msg_iovlen = 1;
+	msgh.msg_control = cmsg_buf.buf;
+	msgh.msg_controllen = sizeof(cmsg_buf.buf);
+
+	struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msgh);
+	cmsg->cmsg_level = SOL_SOCKET;
+	cmsg->cmsg_type = SCM_RIGHTS;
+	cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+	memcpy(CMSG_DATA(cmsg), &shm_fd, sizeof(int));
+
+	return (sendmsg(sock_fd, &msgh, MSG_NOSIGNAL) == (ssize_t)sizeof(*rsp))
+		? 0 : -errno;
+}
+
+
+static int
+open_loopback_transport(struct guestd_state *g, const char *socket_path,
+	uint64_t shm_size)
+{
+	char tmpl[] = "/tmp/renku-venus-shm-XXXXXX";
+	g->shm_fd = mkstemp(tmpl);
+	if (g->shm_fd < 0)
+		return -errno;
+	unlink(tmpl);
+
+	if (ftruncate(g->shm_fd, (off_t)shm_size) < 0)
+		return -errno;
+
+	g->shm_base = (uint8_t *)mmap(NULL, (size_t)shm_size,
+		PROT_READ | PROT_WRITE, MAP_SHARED, g->shm_fd, 0);
+	if (g->shm_base == MAP_FAILED) {
+		g->shm_base = NULL;
+		return -errno;
+	}
+	g->shm_size = shm_size;
+
+	int rc = venus_shm_init(g->shm_base, shm_size, VENUS_DEFAULT_RING_SIZE);
+	if (rc < 0)
+		return rc;
+
+	g->hdr = (struct venus_shm_header *)g->shm_base;
+	rc = venus_shm_validate_layout(g->hdr, g->shm_size, &g->shm_layout);
+	if (rc < 0)
+		return rc;
+
+	venus_ring_bind_h2g_layout(g->hdr, &g->shm_layout, false, &g->h2g);
+	venus_ring_bind_g2h_layout(g->hdr, &g->shm_layout, false, &g->g2h);
+	venus_atomic_store_rel(&g->hdr->guest_status, VENUS_STATUS_GUEST_READY);
+
+	unlink(socket_path);
+	g->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (g->listen_fd < 0)
+		return venus_from_errno(errno);
+
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	if (strlen(socket_path) >= sizeof(addr.sun_path))
+		return VENUS_ERR_NAMETOOLONG;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
+
+	mode_t prev_umask = umask(0177);
+	int bind_rc = bind(g->listen_fd, (struct sockaddr *)&addr, sizeof(addr));
+	int bind_err = errno;
+	umask(prev_umask);
+	if (bind_rc < 0)
+		return venus_from_errno(bind_err);
+	(void)chmod(socket_path, 0600);
+	if (listen(g->listen_fd, 4) < 0)
+		return venus_from_errno(errno);
+
+	snprintf(g->socket_path, sizeof(g->socket_path), "%s", socket_path);
+	fprintf(stderr, "venus_guestd: loopback listening on %s (SHM %llu MiB)\n",
+		socket_path, (unsigned long long)(shm_size >> 20));
+	return 0;
+}
+
+
+static void
+poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
+{
+	struct pollfd pfds[2];
+	nfds_t nfds = 0;
+
+	pfds[nfds].fd = g->listen_fd;
+	pfds[nfds].events = POLLIN;
+	pfds[nfds].revents = 0;
+	nfds++;
+
+	if (g->client_fd >= 0) {
+		pfds[nfds].fd = g->client_fd;
+		pfds[nfds].events = POLLIN;
+		pfds[nfds].revents = 0;
+		nfds++;
+	}
+
+	if (poll(pfds, nfds, timeout_ms) <= 0)
+		return;
+
+	if ((pfds[0].revents & POLLIN) != 0) {
+		int nfd = accept(g->listen_fd, NULL, NULL);
+		if (nfd >= 0) {
+			if (g->client_fd >= 0)
+				close(g->client_fd);
+			g->client_fd = nfd;
+		}
+	}
+
+	if (nfds == 2 && pfds[1].revents != 0) {
+		struct venus_ctrl_msg msg;
+		ssize_t n = recv(g->client_fd, &msg, sizeof(msg), MSG_DONTWAIT);
+		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+			close(g->client_fd);
+			g->client_fd = -1;
+		} else if (n == (ssize_t)sizeof(msg) &&
+		           msg.magic == VENUS_CTRL_MAGIC &&
+		           msg.type == VENUS_CTRL_ATTACH_REQ) {
+			struct venus_ctrl_msg rsp;
+			memset(&rsp, 0, sizeof(rsp));
+			rsp.magic = VENUS_CTRL_MAGIC;
+			rsp.type = VENUS_CTRL_ATTACH_RSP;
+			rsp.status = 0;
+			rsp.area_id = -1;
+			rsp.shm_size = g->shm_size;
+			rsp.shm_gpa = 0;
+			(void)send_attach_fd(g->client_fd, &rsp, g->shm_fd);
+		}
+	}
+}
+
+
+static void
+run_event_loop(struct guestd_state *g)
+{
+	uint8_t payload[VENUS_MAX_MSG_PAYLOAD];
+
+	while (!g_quit) {
+		bool did_work = false;
+		struct venus_msg_header req;
+
+		while (venus_ring_pop(&g->h2g, &req, payload, sizeof(payload)) == 0) {
+			handle_command(g, &req, payload);
+			did_work = true;
+		}
+
+		if (g->virgl.active)
+			g->virgl.poll();
+
+		if (did_work)
+			continue;
+
+		venus_atomic_store_seq(&g->hdr->guest_waiting, 1);
+		venus_atomic_fence_seq();
+		if (venus_ring_used(&g->h2g) > 0) {
+			venus_atomic_store_rel(&g->hdr->guest_waiting, 0);
+			continue;
+		}
+
+		if (g->loopback) {
+			poll_loopback_ctrl(g, 10);
+		} else {
+			if (g->bar0 != NULL)
+				g->bar0[VENUS_REG_DOORBELL_H2G_ACK / 4U] = VENUS_IRQ_H2G_RING;
+			usleep(500);
+		}
+		venus_atomic_store_rel(&g->hdr->guest_waiting, 0);
+	}
+}
+
+
+int
+main(int argc, char **argv)
+{
+	struct guestd_state g;
+	const char *pci_bdf = NULL;
+	const char *loopback_sock = NULL;
+	uint64_t shm_size = 16ULL * 1024ULL * 1024ULL;
+
+	memset(&g, 0, sizeof(g));
+	g.bar0_fd = -1;
+	g.bar2_fd = -1;
+	g.uio_fd = -1;
+	g.shm_fd = -1;
+	g.listen_fd = -1;
+	g.client_fd = -1;
+	g.prefer_lavapipe = true;
+
+	static const struct option long_opts[] = {
+		{ "pci", required_argument, NULL, 'p' },
+		{ "loopback", required_argument, NULL, 'l' },
+		{ "shm-mb", required_argument, NULL, 's' },
+		{ "hardware-vk", no_argument, NULL, 'H' },
+		{ "verbose", no_argument, NULL, 'v' },
+		{ "help", no_argument, NULL, 'h' },
+		{ NULL, 0, NULL, 0 }
+	};
+
+	int opt;
+	while ((opt = getopt_long(argc, argv, "p:l:s:Hvh", long_opts, NULL)) != -1) {
+		switch (opt) {
+			case 'p':
+				pci_bdf = optarg;
+				break;
+			case 'l':
+				loopback_sock = optarg;
+				g.loopback = true;
+				break;
+			case 's': {
+				unsigned long mb = strtoul(optarg, NULL, 10);
+				if (mb < 4 || mb > 512) {
+					fprintf(stderr, "venus_guestd: --shm-mb must be 4..512\n");
+					return 1;
+				}
+				shm_size = (uint64_t)mb * 1024ULL * 1024ULL;
+				break;
+			}
+			case 'H':
+				g.prefer_lavapipe = false;
+				break;
+			case 'v':
+				g.verbose = true;
+				break;
+			case 'h':
+			default:
+				fprintf(stderr,
+					"Usage: %s [--pci <bdf> | --loopback <socket>] [--shm-mb <N>] [--hardware-vk]\n",
+					argv[0]);
+				return (opt == 'h') ? 0 : 1;
+		}
+	}
+
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+
+	/* Initialize Vulkan (lavapipe) and optional virglrenderer Venus backends. */
+	(void)guestd_init_vulkan(&g);
+	(void)guestd_init_virgl(&g);
+
+	int rc;
+	if (g.loopback)
+		rc = open_loopback_transport(&g, loopback_sock, shm_size);
+	else
+		rc = open_pci_transport(&g, pci_bdf);
+
+	if (rc < 0) {
+		fprintf(stderr, "venus_guestd: transport init failed: %s\n",
+			strerror(-rc));
+		return 1;
+	}
+
+	run_event_loop(&g);
+
+	if (g.vk_ready) {
+		if (g.vk_cmd_pool != NULL)
+			g.vk.DestroyCommandPool(g.vk_device, g.vk_cmd_pool, NULL);
+		if (g.vk_device != NULL)
+			g.vk.DestroyDevice(g.vk_device, NULL);
+		if (g.vk_instance != NULL)
+			g.vk.DestroyInstance(g.vk_instance, NULL);
+		if (g.vk.lib != NULL)
+			dlclose(g.vk.lib);
+	}
+	if (g.virgl.lib != NULL)
+		dlclose(g.virgl.lib);
+	if (g.socket_path[0] != '\0')
+		unlink(g.socket_path);
+	if (g.client_fd >= 0)
+		close(g.client_fd);
+	if (g.listen_fd >= 0)
+		close(g.listen_fd);
+	if (g.shm_base != NULL)
+		munmap(g.shm_base, (size_t)g.shm_size);
+	if (g.bar0 != NULL)
+		munmap((void *)g.bar0, VENUS_BAR0_SIZE);
+	if (g.shm_fd >= 0)
+		close(g.shm_fd);
+	if (g.bar0_fd >= 0)
+		close(g.bar0_fd);
+	if (g.bar2_fd >= 0)
+		close(g.bar2_fd);
+	return 0;
+}

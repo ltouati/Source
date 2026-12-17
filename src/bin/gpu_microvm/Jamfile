@@ -1,0 +1,19 @@
+SubDir HAIKU_TOP src bin gpu_microvm ;
+
+if $(TARGET_ARCH) = x86_64 {
+	UseHeaders [ FDirName $(HAIKU_TOP) headers compatibility bsd ] : true ;
+	UseHeaders [ FDirName $(HAIKU_TOP) headers libs nvmm ] : true ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm ] : true ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm driver include ] : true ;
+	UsePrivateHeaders graphics ;
+
+	BinCommand gpu_microvm :
+		linux_boot.c
+		main.c
+		pci_bus.c
+		uart16550.c
+		venus_pci_dev.c
+		vmm_nvmm.c
+		: libnvmm.so libbsd.so libnetwork.so [ TargetLibstdc++ ]
+	;
+}
