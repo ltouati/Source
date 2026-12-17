@@ -960,6 +960,10 @@ nvmm_gpa_unmap(struct nvmm_owner *owner, struct nvmm_ioc_gpa_unmap *args)
 		error = EINVAL;
 		goto out;
 	}
+	if (nvmm_pt_gpa_is_pinned(mach, gpa, args->size)) {
+		error = EBUSY;
+		goto out;
+	}
 
 	/* Unmap the memory from the machine. */
 	vmmap = os_vmspace_get_vmmap(mach->vm);
