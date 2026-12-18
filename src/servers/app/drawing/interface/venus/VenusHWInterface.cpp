@@ -249,8 +249,8 @@ VenusHWInterface::_FreeDesktopSurface()
 status_t
 VenusHWInterface::SetMode(const display_mode& mode)
 {
-	if (fClient == NULL)
-		return B_NO_INIT;
+	if (fClient == NULL || fClientDead)
+		return fClientDead ? B_OK : B_NO_INIT;
 
 	struct venus_cmd_kms_set_mode cmd;
 	memset(&cmd, 0, sizeof(cmd));
@@ -270,7 +270,12 @@ VenusHWInterface::SetMode(const display_mode& mode)
 	cmd.refresh_mhz = refreshMhz;
 	cmd.vrr_enable = 0xFFFFFFFFU;
 
-	if (venus_client_kms_set_mode(fClient, &cmd) != 0)
+	int rc = venus_client_kms_set_mode(fClient, &cmd);
+	if (rc == VENUS_ERR_PIPE) {
+		fClientDead = true;
+		return B_OK;
+	}
+	if (rc != 0)
 		return B_ERROR;
 
 	status_t status = _AllocateDesktopSurface(cmd.width, cmd.height);
@@ -436,12 +441,22 @@ VenusHWInterface::SetDPMSMode(uint32 state)
 {
 	if (fClient == NULL)
 		return B_NO_INIT;
+	if (fClientDead) {
+		fDPMSState = state;
+		return B_OK;
+	}
 	struct venus_cmd_kms_set_mode cmd;
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.output_id = fOutputIndex;
 	cmd.dpms_state = state;
 	cmd.vrr_enable = 0xFFFFFFFFU;
-	if (venus_client_kms_set_mode(fClient, &cmd) != 0)
+	int rc = venus_client_kms_set_mode(fClient, &cmd);
+	if (rc == VENUS_ERR_PIPE) {
+		fClientDead = true;
+		fDPMSState = state;
+		return B_OK;
+	}
+	if (rc != 0)
 		return B_ERROR;
 	fDPMSState = state;
 	return B_OK;
@@ -500,8 +515,8 @@ void
 VenusHWInterface::SetCursor(ServerCursor* cursor)
 {
 	bool cursorUploaded = false;
-	if (fClient != NULL && cursor != NULL && fCursorBlob.host_ptr != NULL
-		&& cursor->Bits() != NULL) {
+	if (fClient != NULL && !fClientDead && cursor != NULL
+		&& fCursorBlob.host_ptr != NULL && cursor->Bits() != NULL) {
 		uint32 w = (uint32)cursor->Width();
 		uint32 h = (uint32)cursor->Height();
 		if (w > 0 && h > 0 && w <= VENUS_KMS_MAX_CURSOR_DIM
@@ -525,8 +540,11 @@ VenusHWInterface::SetCursor(ServerCursor* cursor)
 			cmd.height = h;
 			cmd.cursor_resource_id = fCursorBlob.resource_id;
 			cmd.cursor_shm_offset = fCursorBlob.shm_offset;
-			if (venus_client_kms_set_cursor(fClient, &cmd) == 0)
+			int rc = venus_client_kms_set_cursor(fClient, &cmd);
+			if (rc == 0)
 				cursorUploaded = true;
+			else if (rc == VENUS_ERR_PIPE)
+				fClientDead = true;
 		}
 	}
 
@@ -548,7 +566,8 @@ VenusHWInterface::SetCursorVisible(bool visible)
 	cmd.visible = visible ? 1U : 0U;
 	cmd.x = (int32)CursorPosition().x;
 	cmd.y = (int32)CursorPosition().y;
-	(void)venus_client_kms_set_cursor(fClient, &cmd);
+	if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
+		fClientDead = true;
 }
 
 
@@ -601,7 +620,7 @@ void
 VenusHWInterface::SetDragBitmap(const ServerBitmap* bitmap,
 	const BPoint& offsetFromCursor)
 {
-	if (fClient != NULL && fCursorUploaded) {
+	if (fClient != NULL && !fClientDead && fCursorUploaded) {
 		bool enableHwCursor = (bitmap == NULL);
 		fHardwareCursorEnabled = enableHwCursor;
 		struct venus_cmd_kms_set_cursor cmd;
@@ -610,7 +629,8 @@ VenusHWInterface::SetDragBitmap(const ServerBitmap* bitmap,
 		cmd.visible = (enableHwCursor && IsCursorVisible()) ? 1U : 0U;
 		cmd.x = (int32)CursorPosition().x;
 		cmd.y = (int32)CursorPosition().y;
-		(void)venus_client_kms_set_cursor(fClient, &cmd);
+		if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
+			fClientDead = true;
 	}
 	HWInterface::SetDragBitmap(bitmap, offsetFromCursor);
 }
