@@ -14,6 +14,6 @@ if $(TARGET_ARCH) = x86_64 {
 		uart16550.c
 		venus_pci_dev.c
 		vmm_nvmm.c
-		: libnvmm.so libbsd.so libnetwork.so [ TargetLibstdc++ ]
+		: libnvmm.so libvenus_transport.so libbsd.so libnetwork.so [ TargetLibstdc++ ]
 	;
 }

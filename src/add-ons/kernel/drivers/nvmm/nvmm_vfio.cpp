@@ -206,10 +206,10 @@ nvmm_pt_read_bars(pci_module_info *pci, const pci_info *pinfo,
 	for (int i = 0; i < 6; i++) {
 		uint32_t raw_size = pinfo->u.h0.base_register_sizes[i];
 		uint8_t raw_flags = pinfo->u.h0.base_register_flags[i];
-		if (raw_size == 0)
-			continue;
 
 		if ((raw_flags & PCI_address_space) != 0) {
+			if (raw_size == 0)
+				continue;
 			bars[i].hpa = pinfo->u.h0.base_registers[i];
 			bars[i].size = raw_size;
 			bars[i].flags = NVMM_PT_BAR_IO;
@@ -227,13 +227,16 @@ nvmm_pt_read_bars(pci_module_info *pci, const pci_info *pinfo,
 			uint32_t hi = pci->read_pci_config(pinfo->bus, pinfo->device,
 				pinfo->function, (uint16_t)(PCI_base_registers + (i + 1) * 4), 4);
 			hpa |= ((uint64_t)hi << 32);
-			if (hpa != 0 && size >= B_PAGE_SIZE) {
+			size |= ((uint64_t)pinfo->u.h0.base_register_sizes[i + 1] << 32);
+			if (hpa != 0 && size >= B_PAGE_SIZE &&
+			    (size & (size - 1ULL)) == 0 && hpa + size > hpa) {
 				bars[i].hpa = hpa;
 				bars[i].size = size;
 				bars[i].flags = bflags;
 			}
 			i++; /* Skip upper 32-bit BAR slot */
-		} else if (hpa != 0 && size >= B_PAGE_SIZE) {
+		} else if (hpa != 0 && size >= B_PAGE_SIZE &&
+		    (size & (size - 1ULL)) == 0 && hpa + size > hpa) {
 			bars[i].hpa = hpa;
 			bars[i].size = size;
 			bars[i].flags = bflags;
@@ -288,16 +291,16 @@ nvmm_pt_machine_destroy(struct nvmm_machine *mach)
 			continue;
 
 		/* Unmap any EPT/RVI BAR mappings belonging to this device first */
-	for (uint32_t i = 0; i < NVMM_PT_MAX_MMIO_MAPS; i++) {
-		if (!pt->mmio_maps[i].present ||
-		    pt->mmio_maps[i].pt_handle != ptd->handle)
-			continue;
-		os_vmspace_unmap_mmio(mach->vm, pt->mmio_maps[i].gpa,
-			pt->mmio_maps[i].size);
-		pt->mmio_maps[i].present = false;
-	}
+		for (uint32_t j = 0; j < NVMM_PT_MAX_MMIO_MAPS; j++) {
+			if (!pt->mmio_maps[j].present ||
+			    pt->mmio_maps[j].pt_handle != ptd->handle)
+				continue;
+			os_vmspace_unmap_mmio(mach->vm, pt->mmio_maps[j].gpa,
+				pt->mmio_maps[j].size);
+			pt->mmio_maps[j].present = false;
+		}
 
-	nvmm_pt_unmap_msi_locked(have_pci ? pci : NULL, ptd);
+		nvmm_pt_unmap_msi_locked(have_pci ? pci : NULL, ptd);
 		if (have_pci) {
 			nvmm_pt_do_flr(pci, ptd->bus, ptd->dev, ptd->func,
 				ptd->has_flr, ptd->pcie_cap_off);
@@ -701,12 +704,18 @@ nvmm_pt_pci_msi_map(struct nvmm_machine *mach, struct nvmm_ioc_pci_msi_map *args
 			put_module(B_PCI_MODULE_NAME);
 			return ENOTSUP;
 		}
-		if (maxVec > NVMM_PT_MAX_MSI_VECTORS)
-			maxVec = NVMM_PT_MAX_MSI_VECTORS;
+		/*
+		 * For legacy MSI, allocate a single vector matching the guest's
+		 * 1-vector MSI capability (vector_index == 0) so the device never
+		 * fires unserviced secondary vectors.
+		 */
+		uint32_t reqVec = args->use_msix ? maxVec : 1U;
+		if (reqVec > NVMM_PT_MAX_MSI_VECTORS)
+			reqVec = NVMM_PT_MAX_MSI_VECTORS;
 
 		status_t st = args->use_msix
-			? pci->configure_msix(ptd->bus, ptd->dev, ptd->func, maxVec, &startVec)
-			: pci->configure_msi(ptd->bus, ptd->dev, ptd->func, maxVec, &startVec);
+			? pci->configure_msix(ptd->bus, ptd->dev, ptd->func, reqVec, &startVec)
+			: pci->configure_msi(ptd->bus, ptd->dev, ptd->func, reqVec, &startVec);
 		if (st != B_OK) {
 			mutex_unlock(&pt->lock);
 			put_module(B_PCI_MODULE_NAME);
@@ -722,7 +731,7 @@ nvmm_pt_pci_msi_map(struct nvmm_machine *mach, struct nvmm_ioc_pci_msi_map *args
 			return EIO;
 		}
 		ptd->msi_start_vector = startVec;
-		ptd->msi_vector_count = maxVec;
+		ptd->msi_vector_count = reqVec;
 		ptd->msi_configured = !args->use_msix;
 		ptd->msix_configured = (args->use_msix != 0);
 	} else if ((args->use_msix != 0) != ptd->msix_configured) {
@@ -782,16 +791,6 @@ nvmm_pt_pci_msi_unmap(struct nvmm_machine *mach,
 		if (have_pci)
 			put_module(B_PCI_MODULE_NAME);
 		return ENOENT;
-	}
-
-	/* Unmap any EPT/RVI BAR mappings belonging to this device first */
-	for (uint32_t i = 0; i < NVMM_PT_MAX_MMIO_MAPS; i++) {
-		if (!pt->mmio_maps[i].present ||
-		    pt->mmio_maps[i].pt_handle != ptd->handle)
-			continue;
-		os_vmspace_unmap_mmio(mach->vm, pt->mmio_maps[i].gpa,
-			pt->mmio_maps[i].size);
-		pt->mmio_maps[i].present = false;
 	}
 
 	nvmm_pt_unmap_msi_locked(have_pci ? pci : NULL, ptd);

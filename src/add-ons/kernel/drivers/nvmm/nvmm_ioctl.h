@@ -227,10 +227,14 @@ struct nvmm_pci_bar {
 	uint32_t reserved;
 };
 
+#define NVMM_IOMMU_NONE			0U
+#define NVMM_IOMMU_INTEL_VTD		1U	/* Intel VT-d (ACPI DMAR) */
+#define NVMM_IOMMU_AMD_VI		2U	/* AMD-Vi (ACPI IVRS) */
+
 struct nvmm_ioc_iommu_info {
-	uint32_t available;		/* 1 if VT-d DMAR hardware found */
+	uint32_t available;		/* NVMM_IOMMU_NONE / INTEL_VTD / AMD_VI */
 	uint32_t enabled;		/* 1 if translation is active */
-	uint32_t drhd_count;
+	uint32_t drhd_count;		/* DRHD (VT-d) or IVHD (AMD-Vi) units */
 	uint32_t host_addr_width;
 	uint32_t agaw_bits;		/* 39 or 48 */
 	uint32_t snoop_coherent;

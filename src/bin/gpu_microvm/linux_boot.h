@@ -26,6 +26,8 @@ extern "C" {
 #define MICROVM_ACPI_XSDT_GPA		0x000E0100ULL
 #define MICROVM_ACPI_MADT_GPA		0x000E0200ULL
 #define MICROVM_ACPI_FADT_GPA		0x000E0400ULL
+#define MICROVM_ACPI_DSDT_GPA		0x000E0600ULL
+#define MICROVM_ACPI_EXTRA_GPA		0x000E1000ULL	/* 124 KiB extra ACPI tables */
 #define MICROVM_KERNEL_GPA		0x00100000ULL
 
 #define MICROVM_GDT_CODE64_SEL		0x0008U
@@ -43,6 +45,7 @@ struct linux_boot_info {
 	uint64_t initrd_gpa;
 	uint64_t initrd_size;
 	uint16_t boot_protocol_version;
+	uint64_t acpi_extra_cursor_gpa;	/* Next free GPA in extra ACPI region */
 };
 
 /*
@@ -56,6 +59,22 @@ int linux_boot_prepare(uint8_t *guest_ram, uint64_t ram_size,
 	const uint8_t *initrd, size_t initrd_size,
 	const char *cmdline,
 	struct linux_boot_info *out_info);
+
+/*
+ * Patch Entry 0's PCI bus/device/function in an AMD ACPI VFCT table
+ * (GOP VBIOS image header at VBIOSImageOffset) and recompute its ACPI
+ * checksum so Linux amdgpu binds the forwarded VBIOS to the guest GPU BDF.
+ */
+int linux_boot_patch_vfct_bdf(uint8_t *vfct, size_t len,
+	uint8_t guest_bus, uint8_t guest_dev, uint8_t guest_func);
+
+/*
+ * Inject an additional ACPI SDT table (such as VFCT for AMD iGPU VBIOS)
+ * into guest_ram and append its GPA to the XSDT with updated checksums.
+ */
+int linux_boot_add_acpi_table(uint8_t *guest_ram, uint64_t ram_size,
+	struct linux_boot_info *info,
+	const uint8_t *table, size_t table_size);
 
 uint8_t acpi_checksum(const void *data, size_t len);
 

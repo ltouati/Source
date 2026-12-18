@@ -14,7 +14,8 @@
 extern "C" {
 #endif
 
-#define MICROVM_MAX_PT_DEVICES	4U
+#define MICROVM_MAX_PT_DEVICES		4U
+#define MICROVM_MAX_ACPI_TABLES		4U
 
 struct microvm_pt_bdf {
 	uint16_t segment;
@@ -33,6 +34,10 @@ struct microvm_config {
 	uint32_t num_vcpus;	/* Default 1 */
 	uint32_t pt_count;
 	struct microvm_pt_bdf pt_devs[MICROVM_MAX_PT_DEVICES];
+	uint32_t acpi_table_count;
+	const char *acpi_tables[MICROVM_MAX_ACPI_TABLES];
+	bool has_vfct_bdf;
+	struct microvm_pt_bdf vfct_bdf;
 	bool verbose;
 };
 

@@ -13,6 +13,34 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __HAIKU__
+#include <syscalls.h>
+#include <safemode_defs.h>
+#endif
+
+
+static bool
+is_disabled_by_safemode(void)
+{
+	const char *env = getenv("RENKU_DISABLE_GPU_MICROVM");
+	if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0)
+		return true;
+
+#ifdef __HAIKU__
+	char buf[16];
+	size_t sz = sizeof(buf);
+	if (_kern_get_safemode_option(B_SAFEMODE_FAIL_SAFE_VIDEO_MODE, buf, &sz) == B_OK &&
+	    (strcmp(buf, "true") == 0 || strcmp(buf, "1") == 0))
+		return true;
+
+	sz = sizeof(buf);
+	if (_kern_get_safemode_option("disable_gpu_microvm", buf, &sz) == B_OK &&
+	    (strcmp(buf, "true") == 0 || strcmp(buf, "1") == 0))
+		return true;
+#endif
+	return false;
+}
+
 
 static void
 print_usage(const char *prog)
@@ -20,15 +48,20 @@ print_usage(const char *prog)
 	fprintf(stderr,
 		"Usage: %s --kernel <bzImage> [options]\n"
 		"Options:\n"
-		"  -k, --kernel <path>   Linux x86_64 bzImage path (required)\n"
-		"  -i, --initrd <path>   Initial ramdisk (cpio/cpio.gz) path\n"
-		"  -c, --cmdline <str>   Linux kernel command line\n"
-		"  -m, --mem <MiB>       Guest RAM in MiB (default: 512)\n"
-		"  -s, --shm <MiB>       Reverse Venus BAR2 SHM in MiB, power-of-2 (default: 64)\n"
-		"  -u, --socket <path>   Host control Unix socket (default: %s)\n"
-		"  -p, --passthrough BDF Pass through real PCIe device (bus:dev.func, repeatable)\n"
-		"  -v, --verbose         Verbose exit logging\n"
-		"  -h, --help            Show this message\n",
+		"  -k, --kernel <path>     Linux x86_64 bzImage path (required)\n"
+		"  -i, --initrd <path>     Initial ramdisk (cpio/cpio.gz) path\n"
+		"  -c, --cmdline <str>     Linux kernel command line\n"
+		"  -m, --mem <MiB>         Guest RAM in MiB (default: 512)\n"
+		"  -s, --shm <MiB>         Reverse Venus BAR2 SHM in MiB, power-of-2 (default: 64)\n"
+		"  -u, --socket <path>     Host control Unix socket (default: %s)\n"
+		"  -p, --passthrough BDF   Pass through real PCIe device (bus:dev.func, repeatable)\n"
+		"  -a, --acpi-table <path> Forward extra ACPI SDT table (e.g. AMD VFCT, repeatable)\n"
+		"      --vfct-bdf <BDF>    Guest PCI BDF to patch into forwarded VFCT table\n"
+		"  -v, --verbose           Verbose exit logging\n"
+		"  -h, --help              Show this message\n"
+		"Signals:\n"
+		"  SIGUSR1                 Quiesce GPU microVM for host suspend\n"
+		"  SIGUSR2                 Resume GPU microVM after host wake\n",
 		prog, VENUS_CTRL_DEFAULT_SOCKET);
 }
 
@@ -43,6 +76,10 @@ main(int argc, char **argv)
 	cfg.socket_path = VENUS_CTRL_DEFAULT_SOCKET;
 	cfg.num_vcpus = 1;
 
+	enum {
+		OPT_VFCT_BDF = 256,
+	};
+
 	static const struct option long_opts[] = {
 		{ "kernel", required_argument, NULL, 'k' },
 		{ "initrd", required_argument, NULL, 'i' },
@@ -51,13 +88,15 @@ main(int argc, char **argv)
 		{ "shm", required_argument, NULL, 's' },
 		{ "socket", required_argument, NULL, 'u' },
 		{ "passthrough", required_argument, NULL, 'p' },
+		{ "acpi-table", required_argument, NULL, 'a' },
+		{ "vfct-bdf", required_argument, NULL, OPT_VFCT_BDF },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "k:i:c:m:s:u:p:vh", long_opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "k:i:c:m:s:u:p:a:vh", long_opts, NULL)) != -1) {
 		switch (opt) {
 			case 'k':
 				cfg.kernel_path = optarg;
@@ -109,6 +148,28 @@ main(int argc, char **argv)
 				cfg.pt_count++;
 				break;
 			}
+			case 'a':
+				if (cfg.acpi_table_count >= MICROVM_MAX_ACPI_TABLES) {
+					fprintf(stderr, "gpu_microvm: at most %u ACPI tables supported\n",
+						MICROVM_MAX_ACPI_TABLES);
+					return 1;
+				}
+				cfg.acpi_tables[cfg.acpi_table_count++] = optarg;
+				break;
+			case OPT_VFCT_BDF: {
+				unsigned int bus = 0, dev = 0, func = 0;
+				if (sscanf(optarg, "%x:%x.%x", &bus, &dev, &func) != 3 ||
+				    bus > 255 || dev > 31 || func > 7) {
+					fprintf(stderr, "gpu_microvm: invalid --vfct-bdf '%s' (expected BB:DD.F)\n",
+						optarg);
+					return 1;
+				}
+				cfg.has_vfct_bdf = true;
+				cfg.vfct_bdf.bus = (uint8_t)bus;
+				cfg.vfct_bdf.dev = (uint8_t)dev;
+				cfg.vfct_bdf.func = (uint8_t)func;
+				break;
+			}
 			case 'v':
 				cfg.verbose = true;
 				break;
@@ -124,6 +185,12 @@ main(int argc, char **argv)
 	if (cfg.kernel_path == NULL) {
 		print_usage(argv[0]);
 		return 1;
+	}
+
+	if (is_disabled_by_safemode()) {
+		fprintf(stderr,
+			"gpu_microvm: disabled by safe-mode / disable_gpu_microvm setting\n");
+		return 0;
 	}
 
 	int rc = microvm_run_nvmm(&cfg);
