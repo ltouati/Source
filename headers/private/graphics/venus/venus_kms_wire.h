@@ -116,7 +116,7 @@ struct venus_kms_overlay_rect {
 	uint32_t src_w;
 	uint32_t src_h;
 	uint32_t z_order;
-	uint32_t reserved;
+	uint32_t owner_ch;	/* 0 = auto/shareable lookup, 1..15 = explicit client channel */
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_kms_overlay_rect) == 40,
 	"venus_kms_overlay_rect size mismatch");

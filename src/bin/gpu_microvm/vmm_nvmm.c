@@ -138,8 +138,8 @@ vm_power_thread(void *opaque)
 		uint32_t target = (req == 1) ? VENUS_POWER_CMD_SUSPEND
 			: VENUS_POWER_CMD_RESUME;
 		struct venus_client *vc = NULL;
-		int err = venus_client_connect(vm->venus_dev.socket_path,
-			"gpu_microvm_power", &vc);
+		int err = venus_client_connect_ex(vm->venus_dev.socket_path,
+			"gpu_microvm_power", VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
 		if (err == 0 && vc != NULL) {
 			struct venus_rsp_power_state rsp;
 			memset(&rsp, 0, sizeof(rsp));
@@ -196,6 +196,85 @@ vm_msi_handler(void *opaque, uint64_t addr, uint32_t data)
 	struct microvm_state *vm = (struct microvm_state *)opaque;
 	if (nvmm_vlapic_msi(&vm->mach, addr, data) == 0)
 		vm_wake_vcpu(vm);
+}
+
+
+static int
+vm_venus_slot_alloc(void *opaque, uint32_t ch_id, uint64_t slot_gpa,
+	uint64_t slot_size, void **hva_out, int32_t *area_id_out, int *shm_fd_out,
+	bool *iommu_mapped_out)
+{
+	struct microvm_state *vm = (struct microvm_state *)opaque;
+	(void)ch_id;
+
+	void *hva = mmap(NULL, (size_t)slot_size, PROT_READ | PROT_WRITE,
+		MAP_ANON | MAP_PRIVATE, -1, 0);
+	if (hva == MAP_FAILED)
+		return venus_from_errno(errno);
+
+	if (nvmm_hva_map(&vm->mach, (uintptr_t)hva, (size_t)slot_size) == -1) {
+		int err = venus_from_errno(errno);
+		munmap(hva, (size_t)slot_size);
+		return err;
+	}
+	if (nvmm_gpa_map(&vm->mach, (uintptr_t)hva, slot_gpa, (size_t)slot_size,
+	    PROT_READ | PROT_WRITE) == -1) {
+		int err = venus_from_errno(errno);
+		(void)nvmm_hva_unmap(&vm->mach, (uintptr_t)hva, (size_t)slot_size);
+		return err;
+	}
+
+	area_id aid = area_for(hva);
+	if (aid < 0) {
+		(void)nvmm_gpa_unmap(&vm->mach, (uintptr_t)hva, slot_gpa,
+			(size_t)slot_size);
+		(void)nvmm_hva_unmap(&vm->mach, (uintptr_t)hva, (size_t)slot_size);
+		return VENUS_ERR_FAULT;
+	}
+	if (set_area_protection(aid,
+	    B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA) != B_OK) {
+		(void)nvmm_gpa_unmap(&vm->mach, (uintptr_t)hva, slot_gpa,
+			(size_t)slot_size);
+		(void)nvmm_hva_unmap(&vm->mach, (uintptr_t)hva, (size_t)slot_size);
+		return VENUS_ERR_ACCES;
+	}
+
+	bool iommu_mapped = false;
+	if (vm->iommu_shm_mapped) {
+		if (nvmm_iommu_map(&vm->mach, (uintptr_t)hva, slot_gpa,
+		    (size_t)slot_size, NVMM_PROT_READ | NVMM_PROT_WRITE) == 0) {
+			iommu_mapped = true;
+		} else {
+			fprintf(stderr, "gpu_microvm: warning: nvmm_iommu_map(ch=%u gpa=0x%llx) failed: %s\n",
+				ch_id, (unsigned long long)slot_gpa, strerror(errno));
+		}
+	}
+
+	*hva_out = hva;
+	*area_id_out = (int32_t)aid;
+	*shm_fd_out = -1;
+	*iommu_mapped_out = iommu_mapped;
+	return VENUS_OK;
+}
+
+
+static void
+vm_venus_slot_free(void *opaque, uint32_t ch_id, uint64_t slot_gpa,
+	uint64_t slot_size, void *hva, int32_t area_id, int shm_fd,
+	bool iommu_mapped)
+{
+	struct microvm_state *vm = (struct microvm_state *)opaque;
+	(void)ch_id;
+	(void)area_id;
+	(void)shm_fd;
+
+	if (hva == NULL || slot_size == 0)
+		return;
+	if (iommu_mapped)
+		(void)nvmm_iommu_unmap(&vm->mach, slot_gpa, (size_t)slot_size);
+	(void)nvmm_gpa_unmap(&vm->mach, (uintptr_t)hva, slot_gpa,
+		(size_t)slot_size);
+	(void)nvmm_hva_unmap(&vm->mach, (uintptr_t)hva, (size_t)slot_size);
 }
 
 
@@ -995,6 +1074,8 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 		goto out;
 	}
 	venus_dev_init = true;
+	venus_pci_dev_set_slot_allocator(&vm.venus_dev,
+		vm_venus_slot_alloc, vm_venus_slot_free, VENUS_CLIENT_SLOT_SIZE);
 
 	rc = venus_pci_dev_start_ctrl_server(&vm.venus_dev, cfg->socket_path);
 	if (rc < 0) {

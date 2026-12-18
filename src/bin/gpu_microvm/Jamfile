@@ -5,9 +5,10 @@ if $(TARGET_ARCH) = x86_64 {
 	UseHeaders [ FDirName $(HAIKU_TOP) headers libs nvmm ] : true ;
 	UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm ] : true ;
 	UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm driver include ] : true ;
-	UsePrivateHeaders graphics ;
+	UsePrivateHeaders graphics system ;
+	UsePrivateSystemHeaders ;
 
-	BinCommand gpu_microvm :
+	Application gpu_microvm :
 		linux_boot.c
 		main.c
 		pci_bus.c

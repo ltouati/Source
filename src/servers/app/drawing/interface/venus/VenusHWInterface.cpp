@@ -149,7 +149,8 @@ VenusHWInterface::Initialize()
 
 	int connectRc = -1;
 	for (;;) {
-		connectRc = venus_client_connect(sock, "app_server-kms", &fClient);
+		connectRc = venus_client_connect_ex(sock, "app_server-kms",
+			VENUS_CHAN_CLASS_KMS_REALTIME, &fClient);
 		if (connectRc == 0)
 			break;
 		if (!hasTrustedBootMarker() || system_time() >= deadline)

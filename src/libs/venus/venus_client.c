@@ -51,7 +51,8 @@ struct venus_client {
 	struct venus_rsp_hello server_info;
 
 	pthread_mutex_t lock;
-	int client_slot;
+	uint32_t channel_id;
+	uint32_t channel_flags;
 	uint64_t next_request_id;
 	uint64_t next_fence_id;
 	uint32_t next_ctx_id;
@@ -64,26 +65,12 @@ static void
 venus_client_lock(struct venus_client *c)
 {
 	pthread_mutex_lock(&c->lock);
-	if (c->hdr != NULL) {
-		unsigned int spins = 0;
-		for (;;) {
-			uint32_t expected = 0;
-			if (venus_atomic_cas_acq(&c->hdr->host_ring_lock, &expected, 1U))
-				break;
-			if (++spins < 256U)
-				sched_yield();
-			else
-				usleep(100);
-		}
-	}
 }
 
 
 static void
 venus_client_unlock(struct venus_client *c)
 {
-	if (c->hdr != NULL)
-		venus_atomic_store_rel(&c->hdr->host_ring_lock, 0U);
 	pthread_mutex_unlock(&c->lock);
 }
 
@@ -91,8 +78,6 @@ venus_client_unlock(struct venus_client *c)
 static uint64_t
 venus_alloc_request_id(struct venus_client *c)
 {
-	if (c->hdr != NULL)
-		return venus_atomic_fetch_add_rlx(&c->hdr->next_request_id, 1ULL) + 1ULL;
 	return ++c->next_request_id;
 }
 
@@ -100,8 +85,6 @@ venus_alloc_request_id(struct venus_client *c)
 static uint32_t
 venus_alloc_ctx_id(struct venus_client *c)
 {
-	if (c->hdr != NULL)
-		return venus_atomic_fetch_add_rlx(&c->hdr->next_ctx_id, 1U) + 1U;
 	return ++c->next_ctx_id;
 }
 
@@ -109,45 +92,7 @@ venus_alloc_ctx_id(struct venus_client *c)
 static uint32_t
 venus_alloc_resource_id(struct venus_client *c)
 {
-	if (c->hdr != NULL)
-		return venus_atomic_fetch_add_rlx(&c->hdr->next_resource_id, 1U) + 1U;
 	return ++c->next_resource_id;
-}
-
-
-static int
-venus_acquire_client_slot(struct venus_shm_header *hdr)
-{
-	for (unsigned int tries = 0; tries < 64; tries++) {
-		uint32_t mask = venus_atomic_load_acq(&hdr->client_slot_mask);
-		for (int s = 0; s < (int)VENUS_MAX_CLIENT_SLOTS; s++) {
-			uint32_t bit = (1U << (unsigned int)s);
-			if ((mask & bit) != 0)
-				continue;
-			uint32_t expected = mask;
-			if (venus_atomic_cas_acq(&hdr->client_slot_mask, &expected,
-					mask | bit))
-				return s;
-			break;
-		}
-	}
-	return -1;
-}
-
-
-static void
-venus_release_client_slot(struct venus_shm_header *hdr, int slot)
-{
-	if (hdr == NULL || slot < 0 || slot >= (int)VENUS_MAX_CLIENT_SLOTS)
-		return;
-	uint32_t bit = (1U << (unsigned int)slot);
-	for (;;) {
-		uint32_t mask = venus_atomic_load_acq(&hdr->client_slot_mask);
-		uint32_t expected = mask;
-		if (venus_atomic_cas_acq(&hdr->client_slot_mask, &expected,
-				mask & ~bit))
-			return;
-	}
 }
 
 
@@ -238,6 +183,7 @@ venus_kick_guest(struct venus_client *c)
 	memset(&kick, 0, sizeof(kick));
 	kick.magic = VENUS_CTRL_MAGIC;
 	kick.type = VENUS_CTRL_KICK_GUEST;
+	kick.channel_id = c->channel_id;
 	int rc = venus_ctrl_send_all(c->ctrl_fd, &kick);
 	if (rc < 0)
 		return VENUS_ERR_PIPE;
@@ -459,8 +405,8 @@ venus_send_hello_locked(struct venus_client *c, const char *client_name)
 
 
 int
-venus_client_connect(const char *socket_path, const char *client_name,
-	struct venus_client **out_client)
+venus_client_connect_ex(const char *socket_path, const char *client_name,
+	uint32_t channel_class, struct venus_client **out_client)
 {
 	struct venus_client *c;
 	struct sockaddr_un addr;
@@ -480,7 +426,6 @@ venus_client_connect(const char *socket_path, const char *client_name,
 		return VENUS_ERR_NOMEM;
 
 	c->ctrl_fd = -1;
-	c->client_slot = -1;
 #ifdef __HAIKU__
 	c->cloned_area = -1;
 #endif
@@ -508,6 +453,7 @@ venus_client_connect(const char *socket_path, const char *client_name,
 	memset(&req, 0, sizeof(req));
 	req.magic = VENUS_CTRL_MAGIC;
 	req.type = VENUS_CTRL_ATTACH_REQ;
+	req.channel_class = channel_class;
 	rc = venus_ctrl_send_all(c->ctrl_fd, &req);
 	if (rc < 0)
 		goto fail;
@@ -530,6 +476,8 @@ venus_client_connect(const char *socket_path, const char *client_name,
 
 	c->shm_size = rsp.shm_size;
 	c->shm_gpa = rsp.shm_gpa;
+	c->channel_id = rsp.channel_id;
+	c->channel_flags = rsp.channel_class;
 
 #ifdef __HAIKU__
 	if (rsp.area_id >= 0) {
@@ -569,16 +517,8 @@ venus_client_connect(const char *socket_path, const char *client_name,
 	venus_ring_bind_h2g_layout(c->hdr, &layout, true, &c->h2g);
 	venus_ring_bind_g2h_layout(c->hdr, &layout, true, &c->g2h);
 
-	/* Partition BAR2 data arena across up to VENUS_MAX_CLIENT_SLOTS concurrent clients */
-	c->client_slot = venus_acquire_client_slot(c->hdr);
-	uint64_t slice_off = layout.arena_offset;
-	uint64_t slice_size = layout.arena_size;
-	if (c->client_slot >= 0 && layout.arena_size >= (4ULL * 1024ULL * 1024ULL)) {
-		slice_size = (layout.arena_size / VENUS_MAX_CLIENT_SLOTS) & ~4095ULL;
-		slice_off = layout.arena_offset
-			+ (uint64_t)c->client_slot * slice_size;
-	}
-	rc = venus_arena_init(&c->arena, slice_off, slice_size);
+	/* Each channel owns its entire isolated private SHM data arena. */
+	rc = venus_arena_init(&c->arena, layout.arena_offset, layout.arena_size);
 	if (rc < 0)
 		goto fail;
 
@@ -599,16 +539,35 @@ fail:
 }
 
 
+int
+venus_client_connect(const char *socket_path, const char *client_name,
+	struct venus_client **out_client)
+{
+	return venus_client_connect_ex(socket_path, client_name,
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, out_client);
+}
+
+
+uint32_t
+venus_client_channel_id(const struct venus_client *c)
+{
+	return (c != NULL) ? c->channel_id : 0U;
+}
+
+
+uint32_t
+venus_client_channel_flags(const struct venus_client *c)
+{
+	return (c != NULL) ? c->channel_flags : 0U;
+}
+
+
 void
 venus_client_disconnect(struct venus_client *c)
 {
 	if (c == NULL)
 		return;
 
-	if (c->hdr != NULL && c->client_slot >= 0) {
-		venus_release_client_slot(c->hdr, c->client_slot);
-		c->client_slot = -1;
-	}
 #ifdef __HAIKU__
 	if (c->cloned_area >= 0) {
 		delete_area(c->cloned_area);

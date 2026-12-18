@@ -29,11 +29,22 @@ struct venus_blob {
 
 /*
  * Connect to a running gpu_microvm (or loopback venus_guestd) over its Unix
- * control socket, map the zero-copy BAR2 shared memory region (via clone_area()
- * on RenkuOS or SCM_RIGHTS fd mmap on POSIX), and perform the HELLO handshake.
+ * control socket, map the client's isolated zero-copy shared memory channel
+ * (via clone_area() on RenkuOS or SCM_RIGHTS fd mmap on POSIX), and perform
+ * the HELLO handshake.
+ *
+ * venus_client_connect() attaches with VENUS_CHAN_CLASS_CLIENT_NORMAL.
+ * Privileged display/power clients (app_server VenusHWInterface, gpu_microvm
+ * power hooks) use venus_client_connect_ex(..., VENUS_CHAN_CLASS_KMS_REALTIME).
  */
 int venus_client_connect(const char *socket_path, const char *client_name,
 	struct venus_client **out_client);
+
+int venus_client_connect_ex(const char *socket_path, const char *client_name,
+	uint32_t channel_class, struct venus_client **out_client);
+
+uint32_t venus_client_channel_id(const struct venus_client *client);
+uint32_t venus_client_channel_flags(const struct venus_client *client);
 
 void venus_client_disconnect(struct venus_client *client);
 

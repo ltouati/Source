@@ -106,6 +106,10 @@ venus_strerror(int status)
 #define VENUS_REG_DOORBELL_H2G_ACK	0x024U	/* W:  Ack H2G IRQ */
 #define VENUS_REG_IRQ_STATUS		0x028U	/* R:  Pending IRQ bits */
 #define VENUS_REG_IRQ_MASK		0x02CU	/* RW: Enabled IRQ bits */
+#define VENUS_REG_BAR4_GPA_LO		0x030U	/* R:  BAR4 client GPA [31:0] */
+#define VENUS_REG_BAR4_GPA_HI		0x034U	/* R:  BAR4 client GPA [63:32] */
+#define VENUS_REG_BAR4_SIZE_LO		0x038U	/* R:  BAR4 aperture size [31:0] */
+#define VENUS_REG_BAR4_SIZE_HI		0x03CU	/* R:  BAR4 aperture size [63:32] */
 
 #define VENUS_STATUS_HOST_READY		(1U << 0)
 #define VENUS_STATUS_GUEST_READY	(1U << 1)
@@ -129,6 +133,33 @@ venus_strerror(int status)
 #define VENUS_FEAT_KMS_DISPLAY		(1U << 9) /* Mode-B KMS display control */
 #define VENUS_FEAT_VRAM_COMPOSITE	(1U << 10) /* Mode-B zero-readback VRAM composite */
 #define VENUS_FEAT_SUSPEND_RESUME	(1U << 11) /* Host S3/S0ix quiesce/resume */
+#define VENUS_FEAT_MULTI_CLIENT		(1U << 12) /* Per-client isolated SHM channels */
+
+/* Multi-Client Channel & BAR4 Aperture Constants */
+#define VENUS_MAX_CHANNELS		16U	/* ch 0 = KMS_REALTIME, 1..15 = clients */
+#define VENUS_MAX_CLIENT_CHANNELS	(VENUS_MAX_CHANNELS - 1U)
+#define VENUS_CLIENT_SLOT_SIZE		(8ULL * 1024ULL * 1024ULL) /* 8 MiB/client */
+#define VENUS_CLIENT_RING_SIZE		(64U * 1024U)
+#define VENUS_BAR4_APERTURE_SIZE	(128ULL * 1024ULL * 1024ULL) /* 128 MiB */
+
+/* Channel Priority Classes (requested in VENUS_CTRL_ATTACH_REQ) */
+enum venus_channel_class {
+	VENUS_CHAN_CLASS_CLIENT_NORMAL	= 0,	/* Isolated per-client BAR4 SHM */
+	VENUS_CHAN_CLASS_KMS_REALTIME	= 1,	/* Privileged high-priority KMS/power */
+};
+
+/* Broker-granted Channel Flags (stored in BAR2 Channel Directory & ATTACH_RSP) */
+#define VENUS_CHAN_FLAG_KMS		(1U << 0) /* Authorized for KMS display mutations */
+#define VENUS_CHAN_FLAG_PRIVILEGED	(1U << 1) /* Authorized for power state / admin */
+
+/* Channel Directory Protocol States */
+#define VENUS_CHAN_DIR_MAGIC		0x52434452U /* "RCDR" */
+#define VENUS_CHAN_STATE_FREE		0U
+#define VENUS_CHAN_STATE_ACTIVE		1U
+#define VENUS_CHAN_STATE_CLOSING	2U
+
+#define VENUS_CHAN_GUEST_DETACHED	0U
+#define VENUS_CHAN_GUEST_ATTACHED	1U
 
 /* Default Ring Sizes (must be powers of two, page-aligned) */
 #define VENUS_SHM_HEADER_SIZE		4096U
@@ -376,13 +407,15 @@ enum venus_ctrl_msg_type {
 struct venus_ctrl_msg {
 	uint32_t magic;		/* VENUS_CTRL_MAGIC */
 	uint32_t type;		/* enum venus_ctrl_msg_type */
-	int32_t status;		/* 0 or negative errno */
-	int32_t area_id;	/* Haiku area_id (or -1 on POSIX SCM_RIGHTS) */
-	uint64_t shm_size;	/* Total BAR2 shared memory size */
-	uint64_t shm_gpa;	/* Guest physical address of BAR2 SHM */
+	int32_t status;		/* RSP: 0 or negative VENUS_ERR_* */
+	int32_t area_id;	/* RSP: Haiku area_id (or -1 on POSIX SCM_RIGHTS) */
+	uint64_t shm_size;	/* RSP: Private channel SHM size */
+	uint64_t shm_gpa;	/* RSP: Guest physical address of channel SHM */
+	uint32_t channel_id;	/* RSP/KICK/EVT: Assigned channel ID (0..15) */
+	uint32_t channel_class;	/* REQ: enum venus_channel_class; RSP: VENUS_CHAN_FLAG_* */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_ctrl_msg) == 32,
-	"venus_ctrl_msg must be 32 bytes");
+VENUS_STATIC_ASSERT(sizeof(struct venus_ctrl_msg) == 40,
+	"venus_ctrl_msg must be 40 bytes");
 
 #ifdef __cplusplus
 }

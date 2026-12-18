@@ -2208,13 +2208,14 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
 			/* 2. Composite VRAM-resident 3D swapchain overlays directly in GPU VRAM! */
-			if (g->rvk != NULL && vk->CmdBlitImage != NULL) {
+			if (vk->CmdBlitImage != NULL) {
 				for (uint32_t i = 0; i < cmd.overlay_count; i++) {
 					const struct venus_kms_overlay_rect *ov = &cmd.overlays[i];
 					if ((ov->flags & VENUS_KMS_OVERLAY_SRC_VRAM_VK) == 0 ||
 					    ov->dst_w == 0 || ov->dst_h == 0)
 						continue;
-					struct rvk_img_entry *im = rvk_find_img(g->rvk, ov->vk_image_id);
+					struct rvk_img_entry *im = guestd_find_overlay_img(
+						g, ov->owner_ch, ov->vk_image_id);
 					if (im == NULL || im->width == 0 || im->height == 0)
 						continue;
 

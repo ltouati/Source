@@ -39,6 +39,8 @@ struct renku_venus_dev {
 	struct pci_dev *pdev;
 	phys_addr_t bar2_phys;
 	resource_size_t bar2_size;
+	phys_addr_t bar4_phys;
+	resource_size_t bar4_size;
 	struct miscdevice misc;
 	wait_queue_head_t wq;
 	atomic_t irq_seq;
@@ -205,13 +207,24 @@ renku_venus_shm_mmap(struct file *filp, struct vm_area_struct *vma)
 		mutex_unlock(&g_venus_lock);
 		return -ENODEV;
 	}
-	if (pgoff_bytes >= vdev->bar2_size ||
-	    req_size > vdev->bar2_size - pgoff_bytes) {
+	if (pgoff_bytes < vdev->bar2_size) {
+		if (req_size > vdev->bar2_size - pgoff_bytes) {
+			mutex_unlock(&g_venus_lock);
+			return -EINVAL;
+		}
+		pfn = (vdev->bar2_phys + pgoff_bytes) >> PAGE_SHIFT;
+	} else if (vdev->bar4_size > 0) {
+		unsigned long bar4_off = pgoff_bytes - (unsigned long)vdev->bar2_size;
+		if (bar4_off >= vdev->bar4_size ||
+		    req_size > vdev->bar4_size - bar4_off) {
+			mutex_unlock(&g_venus_lock);
+			return -EINVAL;
+		}
+		pfn = (vdev->bar4_phys + bar4_off) >> PAGE_SHIFT;
+	} else {
 		mutex_unlock(&g_venus_lock);
 		return -EINVAL;
 	}
-
-	pfn = (vdev->bar2_phys + pgoff_bytes) >> PAGE_SHIFT;
 
 	/*
 	 * Map BAR2 with hardware-coherent Write-Back (WB) caching.
@@ -248,6 +261,9 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	phys_addr_t bar2_phys;
 	resource_size_t bar2_size;
 	unsigned long bar2_flags;
+	phys_addr_t bar4_phys = 0;
+	resource_size_t bar4_size = 0;
+	unsigned long bar4_flags;
 	int rc;
 
 	(void)id;
@@ -268,6 +284,16 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -EINVAL;
 	}
 
+	bar4_flags = pci_resource_flags(pdev, 4);
+	bar4_phys = pci_resource_start(pdev, 4);
+	bar4_size = pci_resource_len(pdev, 4);
+	if ((bar4_flags & IORESOURCE_MEM) == 0 || bar4_phys == 0 ||
+	    (bar4_phys & (PAGE_SIZE - 1)) != 0 ||
+	    bar4_size < PAGE_SIZE || bar4_size > RENKU_VENUS_MAX_SHM) {
+		bar4_phys = 0;
+		bar4_size = 0;
+	}
+
 	vdev = kzalloc(sizeof(*vdev), GFP_KERNEL);
 	if (vdev == NULL) {
 		pci_disable_device(pdev);
@@ -278,6 +304,8 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	vdev->pdev = pdev;
 	vdev->bar2_phys = bar2_phys;
 	vdev->bar2_size = bar2_size;
+	vdev->bar4_phys = bar4_phys;
+	vdev->bar4_size = bar4_size;
 	vdev->irq = -1;
 	init_waitqueue_head(&vdev->wq);
 	atomic_set(&vdev->irq_seq, 0);
@@ -330,8 +358,9 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	pci_set_drvdata(pdev, vdev);
 	dev_info(&pdev->dev,
-		"BAR2 SHM %llu MiB at %pa exposed via /dev/renku_venus_shm (WB, msi_irq=%d)\n",
-		(unsigned long long)(bar2_size >> 20), &bar2_phys, vdev->irq);
+		"BAR2 SHM %llu MiB at %pa, BAR4 %llu MiB at %pa via /dev/renku_venus_shm (WB, msi_irq=%d)\n",
+		(unsigned long long)(bar2_size >> 20), &bar2_phys,
+		(unsigned long long)(bar4_size >> 20), &bar4_phys, vdev->irq);
 	return 0;
 }
 

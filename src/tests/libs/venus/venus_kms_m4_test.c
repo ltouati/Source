@@ -668,7 +668,8 @@ main(int argc, char **argv)
 	}
 
 	struct venus_client *vc = NULL;
-	int rc = venus_client_connect(socket_path, "venus_kms_m4_test", &vc);
+	int rc = venus_client_connect_ex(socket_path, "venus_kms_m4_test",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
 	if (rc != 0 || vc == NULL) {
 		fprintf(stderr, "venus_client_connect('%s') failed: %s\n",
 			socket_path, venus_strerror(rc));
