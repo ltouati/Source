@@ -257,6 +257,8 @@ VenusHWInterface::_FreeDesktopSurface()
 status_t
 VenusHWInterface::SetMode(const display_mode& mode)
 {
+	AutoWriteLocker _(this);
+
 	if (fClient == NULL || _IsClientDead())
 		return _IsClientDead() ? B_OK : B_NO_INIT;
 
@@ -265,6 +267,9 @@ VenusHWInterface::SetMode(const display_mode& mode)
 	cmd.output_id = fOutputIndex;
 	cmd.width = mode.virtual_width ? mode.virtual_width : mode.timing.h_display;
 	cmd.height = mode.virtual_height ? mode.virtual_height : mode.timing.v_display;
+	if (cmd.width < 64 || cmd.width > 8192 || cmd.height < 64 || cmd.height > 8192)
+		return B_BAD_VALUE;
+
 	uint32 refreshMhz = 60000U;
 	if (mode.timing.pixel_clock > 0 && mode.timing.h_total > 0
 		&& mode.timing.v_total > 0) {
@@ -292,12 +297,15 @@ VenusHWInterface::SetMode(const display_mode& mode)
 
 	fDisplayMode = mode;
 	fDisplayMode.space = B_RGB32;
+	fDisplayMode.timing.h_display = (uint16)cmd.width;
+	fDisplayMode.timing.v_display = (uint16)cmd.height;
 	fDisplayMode.virtual_width = (uint16)cmd.width;
 	fDisplayMode.virtual_height = (uint16)cmd.height;
+	fDisplayMode.flags = B_8_BIT_DAC | B_HARDWARE_CURSOR | B_PARALLEL_ACCESS
+		| B_DPMS;
 	_UpdateRefreshInterval(refreshMhz);
 
 	_NotifyFrameBufferChanged();
-	_WholeScreenChanged();
 	return B_OK;
 }
 
@@ -402,7 +410,15 @@ VenusHWInterface::ProposeMode(display_mode* candidate,
 	(void)high;
 	if (candidate == NULL)
 		return B_BAD_VALUE;
+	uint32 w = candidate->virtual_width ? candidate->virtual_width
+		: candidate->timing.h_display;
+	uint32 h = candidate->virtual_height ? candidate->virtual_height
+		: candidate->timing.v_display;
+	if (w < 64 || w > 8192 || h < 64 || h > 8192)
+		return B_BAD_VALUE;
 	candidate->space = B_RGB32;
+	candidate->flags = B_8_BIT_DAC | B_HARDWARE_CURSOR | B_PARALLEL_ACCESS
+		| B_DPMS;
 	return B_OK;
 }
 

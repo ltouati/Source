@@ -379,6 +379,60 @@ guestd_kms_init(struct guestd_state *g)
 							if (k->drm_crtc_id == 0 && res->count_crtcs > 0)
 								k->drm_crtc_id = res->crtcs[0];
 						}
+						/*
+						 * Fixed-mode laptop panels (eDP/LVDS) typically advertise only
+						 * a single native EDID mode (e.g. 2880x1800 on Retina). Append
+						 * standard scaled resolutions <= native so Haiku's Screen
+						 * preferences can switch resolutions cleanly while keeping
+						 * the physical CRTC locked to the native panel timing.
+						 */
+						if (o->mode_count > 0 && o->mode_count < VENUS_KMS_MAX_MODES) {
+							uint32_t nat_w = o->modes[0].width;
+							uint32_t nat_h = o->modes[0].height;
+							uint32_t nat_ref = o->modes[0].refresh_mhz
+								? o->modes[0].refresh_mhz : 60000U;
+							static const uint32_t scaled_presets[][2] = {
+								{ 2560, 1600 }, { 2560, 1440 }, { 2048, 1280 },
+								{ 1920, 1200 }, { 1920, 1080 }, { 1680, 1050 },
+								{ 1600, 900 },  { 1440, 900 },  { 1366, 768 },
+								{ 1280, 1024 }, { 1280, 800 },  { 1280, 720 },
+								{ 1024, 768 },  { 800, 600 }
+							};
+							/* Include exact 2x HiDPI half-native first when applicable */
+							uint32_t half_w = ((nat_w & 1U) == 0) ? (nat_w / 2U) : 0U;
+							uint32_t half_h = ((nat_h & 1U) == 0) ? (nat_h / 2U) : 0U;
+							size_t preset_count = sizeof(scaled_presets) / sizeof(scaled_presets[0]);
+							for (size_t pi = 0; pi <= preset_count && o->mode_count < VENUS_KMS_MAX_MODES; pi++) {
+								uint32_t cw = (pi == 0) ? half_w : scaled_presets[pi - 1][0];
+								uint32_t ch = (pi == 0) ? half_h : scaled_presets[pi - 1][1];
+								if (cw < 800U || ch < 600U || cw > nat_w || ch > nat_h)
+									continue;
+								bool dup = false;
+								for (uint32_t ei = 0; ei < o->mode_count; ei++) {
+									if (o->modes[ei].width == cw && o->modes[ei].height == ch) {
+										dup = true;
+										break;
+									}
+								}
+								if (dup)
+									continue;
+								struct venus_kms_mode *nm = &o->modes[o->mode_count++];
+								memset(nm, 0, sizeof(*nm));
+								nm->width = cw;
+								nm->height = ch;
+								nm->refresh_mhz = nat_ref;
+								nm->h_sync_start = (uint16_t)(cw + 48U);
+								nm->h_sync_end = (uint16_t)(cw + 80U);
+								nm->h_total = (uint16_t)(cw + 160U);
+								nm->v_sync_start = (uint16_t)(ch + 3U);
+								nm->v_sync_end = (uint16_t)(ch + 8U);
+								nm->v_total = (uint16_t)(ch + 30U);
+								nm->pixel_clock_khz = (uint32_t)(
+									((uint64_t)nm->h_total * (uint64_t)nm->v_total
+									* (uint64_t)nat_ref + 500000ULL) / 1000000ULL);
+								nm->flags = 0;
+							}
+						}
 						found++;
 					}
 					fn_free_conn(cn);
@@ -682,6 +736,156 @@ kms_ensure_drm_scanout(struct kms_state *k)
 }
 
 static void
+kms_compute_viewport(uint32_t src_w, uint32_t src_h,
+	uint32_t dst_w, uint32_t dst_h,
+	uint32_t *vp_x, uint32_t *vp_y, uint32_t *vp_w, uint32_t *vp_h)
+{
+	if (src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) {
+		*vp_x = 0; *vp_y = 0; *vp_w = dst_w; *vp_h = dst_h;
+		return;
+	}
+	if (src_w == dst_w && src_h == dst_h) {
+		*vp_x = 0; *vp_y = 0; *vp_w = dst_w; *vp_h = dst_h;
+		return;
+	}
+	uint32_t vw, vh;
+	if ((uint64_t)src_w * (uint64_t)dst_h >= (uint64_t)dst_w * (uint64_t)src_h) {
+		vw = dst_w;
+		vh = (uint32_t)(((uint64_t)dst_w * (uint64_t)src_h + (src_w / 2U)) / src_w);
+		if (vh == 0)
+			vh = 1;
+		if (vh > dst_h)
+			vh = dst_h;
+	} else {
+		vh = dst_h;
+		vw = (uint32_t)(((uint64_t)dst_h * (uint64_t)src_w + (src_h / 2U)) / src_h);
+		if (vw == 0)
+			vw = 1;
+		if (vw > dst_w)
+			vw = dst_w;
+	}
+	*vp_w = vw;
+	*vp_h = vh;
+	*vp_x = (dst_w - vw) / 2U;
+	*vp_y = (dst_h - vh) / 2U;
+}
+
+static bool
+kms_blit_to_drm_fb(struct kms_state *k, const uint8_t *src_base,
+	uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
+{
+	if (k == NULL || k->drm_fb_ptr == NULL || src_base == NULL ||
+	    src_w == 0 || src_h == 0 || dw == 0 || dh == 0 ||
+	    k->drm_fb_w == 0 || k->drm_fb_h == 0)
+		return false;
+
+	uint32_t vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
+	kms_compute_viewport(src_w, src_h, k->drm_fb_w, k->drm_fb_h,
+		&vp_x, &vp_y, &vp_w, &vp_h);
+
+	uint32_t flush_x = 0, flush_y = 0, flush_w = 0, flush_h = 0;
+
+	if (vp_x == 0 && vp_y == 0 && vp_w == src_w && vp_h == src_h) {
+		/* Native 1:1 direct dirty-rect copy */
+		if (dx >= k->drm_fb_w || dy >= k->drm_fb_h)
+			return false;
+		uint32_t copy_w = dw;
+		uint32_t copy_h = dh;
+		if (copy_w > k->drm_fb_w - dx)
+			copy_w = k->drm_fb_w - dx;
+		if (copy_h > k->drm_fb_h - dy)
+			copy_h = k->drm_fb_h - dy;
+		for (uint32_t y = 0; y < copy_h; y++) {
+			memcpy(k->drm_fb_ptr + (size_t)(dy + y) * k->drm_fb_pitch + (size_t)dx * 4U,
+				src_base + (size_t)(dy + y) * src_stride + (size_t)dx * 4U,
+				(size_t)copy_w * 4U);
+		}
+		flush_x = dx; flush_y = dy; flush_w = copy_w; flush_h = copy_h;
+	} else if (vp_w == src_w * 2U && vp_h == src_h * 2U) {
+		/* Exact 2x integer Retina HiDPI pixel-doubling fast path */
+		uint32_t dst_x = vp_x + dx * 2U;
+		uint32_t dst_y = vp_y + dy * 2U;
+		uint32_t dst_w = dw * 2U;
+		uint32_t dst_h = dh * 2U;
+		size_t row_bytes = (size_t)dst_w * 4U;
+		for (uint32_t y = 0; y < dh; y++) {
+			const uint32_t *srow = (const uint32_t *)(src_base
+				+ (size_t)(dy + y) * src_stride + (size_t)dx * 4U);
+			uint32_t *drow0 = (uint32_t *)(k->drm_fb_ptr
+				+ (size_t)(dst_y + y * 2U) * k->drm_fb_pitch + (size_t)dst_x * 4U);
+			uint32_t *drow1 = (uint32_t *)(k->drm_fb_ptr
+				+ (size_t)(dst_y + y * 2U + 1U) * k->drm_fb_pitch + (size_t)dst_x * 4U);
+			for (uint32_t x = 0; x < dw; x++) {
+				uint32_t px = srow[x];
+				drow0[x * 2U] = px;
+				drow0[x * 2U + 1U] = px;
+			}
+			memcpy(drow1, drow0, row_bytes);
+		}
+		flush_x = dst_x; flush_y = dst_y; flush_w = dst_w; flush_h = dst_h;
+	} else {
+		/* General aspect-preserving scaled dirty-rect blit */
+		uint32_t rx0 = (uint32_t)(((uint64_t)dx * vp_w) / src_w);
+		uint32_t ry0 = (uint32_t)(((uint64_t)dy * vp_h) / src_h);
+		uint32_t rx1 = (uint32_t)(((uint64_t)(dx + dw) * vp_w + src_w - 1U) / src_w);
+		uint32_t ry1 = (uint32_t)(((uint64_t)(dy + dh) * vp_h + src_h - 1U) / src_h);
+		if (rx1 > vp_w)
+			rx1 = vp_w;
+		if (ry1 > vp_h)
+			ry1 = vp_h;
+		if (rx0 >= rx1 || ry0 >= ry1)
+			return false;
+		uint32_t dst_w = rx1 - rx0;
+		uint32_t dst_h = ry1 - ry0;
+		uint32_t step_x = (uint32_t)(((uint64_t)src_w << 16) / vp_w);
+		size_t row_bytes = (size_t)dst_w * 4U;
+		uint32_t prev_sy = UINT32_MAX;
+		const uint8_t *prev_drow = NULL;
+		for (uint32_t ry = ry0; ry < ry1; ry++) {
+			uint32_t sy = (uint32_t)(((uint64_t)ry * src_h) / vp_h);
+			if (sy >= src_h)
+				sy = src_h - 1U;
+			uint8_t *drow_bytes = k->drm_fb_ptr
+				+ (size_t)(vp_y + ry) * k->drm_fb_pitch
+				+ (size_t)(vp_x + rx0) * 4U;
+			if (sy == prev_sy && prev_drow != NULL) {
+				memcpy(drow_bytes, prev_drow, row_bytes);
+				continue;
+			}
+			const uint32_t *srow = (const uint32_t *)(src_base + (size_t)sy * src_stride);
+			uint32_t *drow = (uint32_t *)drow_bytes;
+			uint64_t fx = ((uint64_t)rx0 * ((uint64_t)src_w << 16)) / vp_w;
+			for (uint32_t i = 0; i < dst_w; i++) {
+				uint32_t sx = (uint32_t)(fx >> 16);
+				if (sx >= src_w)
+					sx = src_w - 1U;
+				drow[i] = srow[sx];
+				fx += step_x;
+			}
+			prev_sy = sy;
+			prev_drow = drow_bytes;
+		}
+		flush_x = vp_x + rx0; flush_y = vp_y + ry0;
+		flush_w = dst_w; flush_h = dst_h;
+	}
+
+	kms_clflush_rect(k->drm_fb_ptr, (size_t)k->drm_fb_size,
+		k->drm_fb_pitch, flush_x, flush_y, flush_w, flush_h);
+	if (k->fn_dirty_fb != NULL) {
+		uint32_t cx2 = flush_x + flush_w;
+		uint32_t cy2 = flush_y + flush_h;
+		struct kms_drm_clip_rect clip;
+		clip.x1 = (uint16_t)(flush_x <= 65535U ? flush_x : 65535U);
+		clip.y1 = (uint16_t)(flush_y <= 65535U ? flush_y : 65535U);
+		clip.x2 = (uint16_t)(cx2 <= 65535U ? cx2 : 65535U);
+		clip.y2 = (uint16_t)(cy2 <= 65535U ? cy2 : 65535U);
+		(void)k->fn_dirty_fb(k->drm_fd, k->drm_fb_id, &clip, 1);
+	}
+	return true;
+}
+
+static void
 kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 {
 	if (k == NULL || !k->drm_active || k->drm_fd < 0 ||
@@ -731,14 +935,63 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 		pixels_changed = true;
 	}
 
-	if (pixels_changed && k->cursor_w > 0 && k->cursor_h > 0) {
+	uint32_t log_w = k->cfg.outputs[0].current_mode.width;
+	uint32_t log_h = k->cfg.outputs[0].current_mode.height;
+	uint32_t fb_w = k->drm_fb_w ? k->drm_fb_w : k->drm_cur_mode.hdisplay;
+	uint32_t fb_h = k->drm_fb_h ? k->drm_fb_h : k->drm_cur_mode.vdisplay;
+	if (log_w == 0)
+		log_w = fb_w ? fb_w : 1U;
+	if (log_h == 0)
+		log_h = fb_h ? fb_h : 1U;
+	if (fb_w == 0)
+		fb_w = log_w;
+	if (fb_h == 0)
+		fb_h = log_h;
+
+	uint32_t vp_x = 0, vp_y = 0, vp_w = fb_w, vp_h = fb_h;
+	kms_compute_viewport(log_w, log_h, fb_w, fb_h, &vp_x, &vp_y, &vp_w, &vp_h);
+
+	uint32_t cw = k->cursor_w <= VENUS_KMS_MAX_CURSOR_DIM ? k->cursor_w : VENUS_KMS_MAX_CURSOR_DIM;
+	uint32_t ch = k->cursor_h <= VENUS_KMS_MAX_CURSOR_DIM ? k->cursor_h : VENUS_KMS_MAX_CURSOR_DIM;
+	uint32_t dst_cw = cw;
+	uint32_t dst_ch = ch;
+	if (cw > 0 && ch > 0 && (vp_w != log_w || vp_h != log_h)) {
+		dst_cw = (uint32_t)(((uint64_t)cw * vp_w + log_w / 2U) / log_w);
+		dst_ch = (uint32_t)(((uint64_t)ch * vp_h + log_h / 2U) / log_h);
+		if (dst_cw == 0)
+			dst_cw = 1;
+		if (dst_ch == 0)
+			dst_ch = 1;
+		if (dst_cw > VENUS_KMS_MAX_CURSOR_DIM)
+			dst_cw = VENUS_KMS_MAX_CURSOR_DIM;
+		if (dst_ch > VENUS_KMS_MAX_CURSOR_DIM)
+			dst_ch = VENUS_KMS_MAX_CURSOR_DIM;
+	}
+
+	if (pixels_changed && cw > 0 && ch > 0) {
 		memset(k->drm_cur_ptr, 0, (size_t)k->drm_cur_size);
-		uint32_t cw = k->cursor_w <= VENUS_KMS_MAX_CURSOR_DIM ? k->cursor_w : VENUS_KMS_MAX_CURSOR_DIM;
-		uint32_t ch = k->cursor_h <= VENUS_KMS_MAX_CURSOR_DIM ? k->cursor_h : VENUS_KMS_MAX_CURSOR_DIM;
-		for (uint32_t y = 0; y < ch; y++) {
-			memcpy(k->drm_cur_ptr + (size_t)y * k->drm_cur_pitch,
-				k->cursor_pixels + (size_t)y * k->cursor_w * 4U,
-				(size_t)cw * 4U);
+		if (dst_cw == cw && dst_ch == ch) {
+			for (uint32_t y = 0; y < ch; y++) {
+				memcpy(k->drm_cur_ptr + (size_t)y * k->drm_cur_pitch,
+					k->cursor_pixels + (size_t)y * k->cursor_w * 4U,
+					(size_t)cw * 4U);
+			}
+		} else {
+			for (uint32_t y = 0; y < dst_ch; y++) {
+				uint32_t sy = (uint32_t)(((uint64_t)y * ch) / dst_ch);
+				if (sy >= ch)
+					sy = ch - 1U;
+				const uint32_t *srow = (const uint32_t *)(k->cursor_pixels
+					+ (size_t)sy * k->cursor_w * 4U);
+				uint32_t *drow = (uint32_t *)(k->drm_cur_ptr
+					+ (size_t)y * k->drm_cur_pitch);
+				for (uint32_t x = 0; x < dst_cw; x++) {
+					uint32_t sx = (uint32_t)(((uint64_t)x * cw) / dst_cw);
+					if (sx >= cw)
+						sx = cw - 1U;
+					drow[x] = srow[sx];
+				}
+			}
 		}
 		kms_clflush_rect(k->drm_cur_ptr, (size_t)k->drm_cur_size,
 			k->drm_cur_pitch, 0, 0,
@@ -751,8 +1004,16 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 				k->drm_crtc_id, k->drm_cur_handle, crc_rc, strerror(errno));
 		}
 	}
-	(void)k->fn_move_cursor(k->drm_fd, k->drm_crtc_id,
-		k->cursor_x - k->cursor_hot_x, k->cursor_y - k->cursor_hot_y);
+
+	int hot_x = k->cursor_hot_x;
+	int hot_y = k->cursor_hot_y;
+	if (cw > 0 && ch > 0 && (dst_cw != cw || dst_ch != ch)) {
+		hot_x = (int)(((int64_t)hot_x * (int64_t)dst_cw) / (int64_t)cw);
+		hot_y = (int)(((int64_t)hot_y * (int64_t)dst_ch) / (int64_t)ch);
+	}
+	int px = (int)vp_x + (int)(((int64_t)k->cursor_x * (int64_t)vp_w) / (int64_t)log_w) - hot_x;
+	int py = (int)vp_y + (int)(((int64_t)k->cursor_y * (int64_t)vp_h) / (int64_t)log_h) - hot_y;
+	(void)k->fn_move_cursor(k->drm_fd, k->drm_crtc_id, px, py);
 }
 
 static void
@@ -931,8 +1192,12 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 			if (o->modes[i].width == cmd.width && o->modes[i].height == cmd.height &&
 			    (cmd.refresh_mhz == 0 || o->modes[i].refresh_mhz == cmd.refresh_mhz)) {
 				o->current_mode = o->modes[i];
-				if (cmd.output_id == 0 && i < g->kms->drm_mode_count)
-					g->kms->drm_cur_mode = g->kms->drm_modes[i];
+				if (cmd.output_id == 0 && g->kms->drm_mode_count > 0) {
+					if (i < g->kms->drm_mode_count)
+						g->kms->drm_cur_mode = g->kms->drm_modes[i];
+					else
+						g->kms->drm_cur_mode = g->kms->drm_modes[0];
+				}
 				matched = true;
 				break;
 			}
@@ -941,6 +1206,19 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 			o->current_mode.width = cmd.width;
 			o->current_mode.height = cmd.height;
 			o->current_mode.refresh_mhz = cmd.refresh_mhz ? cmd.refresh_mhz : 60000U;
+			if (cmd.output_id == 0 && g->kms->drm_mode_count > 0)
+				g->kms->drm_cur_mode = g->kms->drm_modes[0];
+		}
+		g->kms->scanout_initialized = false;
+		g->kms->vk_scanout_dirty = true;
+		if (cmd.output_id == 0 && g->kms->drm_active) {
+			if (g->kms->drm_fb_ptr != NULL && g->kms->drm_fb_size > 0) {
+				memset(g->kms->drm_fb_ptr, 0, (size_t)g->kms->drm_fb_size);
+				kms_clflush_rect(g->kms->drm_fb_ptr, (size_t)g->kms->drm_fb_size,
+					g->kms->drm_fb_pitch, 0, 0,
+					g->kms->drm_fb_w, g->kms->drm_fb_h);
+			}
+			kms_update_drm_cursor(g->kms, true);
 		}
 	}
 	if (cmd.dpms_state != 0)
@@ -1077,33 +1355,10 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 			dw = cmd.desktop_width;
 			dh = cmd.desktop_height;
 		}
-		uint32_t copy_w = dw;
-		uint32_t copy_h = dh;
-		if (dx < k->drm_fb_w && dy < k->drm_fb_h) {
-			if (copy_w > k->drm_fb_w - dx)
-				copy_w = k->drm_fb_w - dx;
-			if (copy_h > k->drm_fb_h - dy)
-				copy_h = k->drm_fb_h - dy;
-			const uint8_t *shm_src = g->shm_base + cmd.desktop_shm_offset;
-			for (uint32_t y = 0; y < copy_h; y++) {
-				memcpy(k->drm_fb_ptr + (size_t)(dy + y) * k->drm_fb_pitch + (size_t)dx * 4U,
-					shm_src + (size_t)(dy + y) * cmd.desktop_stride + (size_t)dx * 4U,
-					(size_t)copy_w * 4U);
-			}
-			kms_clflush_rect(k->drm_fb_ptr, (size_t)k->drm_fb_size,
-				k->drm_fb_pitch, dx, dy, copy_w, copy_h);
-			if (k->fn_dirty_fb != NULL) {
-				uint32_t cx2 = dx + copy_w;
-				uint32_t cy2 = dy + copy_h;
-				struct kms_drm_clip_rect clip;
-				clip.x1 = (uint16_t)(dx <= 65535U ? dx : 65535U);
-				clip.y1 = (uint16_t)(dy <= 65535U ? dy : 65535U);
-				clip.x2 = (uint16_t)(cx2 <= 65535U ? cx2 : 65535U);
-				clip.y2 = (uint16_t)(cy2 <= 65535U ? cy2 : 65535U);
-				(void)k->fn_dirty_fb(k->drm_fd, k->drm_fb_id, &clip, 1);
-			}
-			drm_flipped = true;
-		}
+		const uint8_t *shm_src = g->shm_base + cmd.desktop_shm_offset;
+		drm_flipped = kms_blit_to_drm_fb(k, shm_src,
+			cmd.desktop_width, cmd.desktop_height, cmd.desktop_stride,
+			dx, dy, dw, dh);
 		k->scanout_initialized = true;
 		k->vk_scanout_dirty = true;
 	} else if (kms_ensure_vk_targets(g, k, cmd.desktop_width, cmd.desktop_height)) {
@@ -1261,25 +1516,10 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 			k->vk_scanout_dirty = false;
 			used_gpu = 1U;
 			if (want_readback_to_drm && k->stg_ptr != NULL && k->drm_fb_ptr != NULL) {
-				uint32_t copy_w = cmd.desktop_width < k->drm_fb_w ? cmd.desktop_width : k->drm_fb_w;
-				uint32_t copy_h = cmd.desktop_height < k->drm_fb_h ? cmd.desktop_height : k->drm_fb_h;
-				const uint8_t *src = (const uint8_t *)k->stg_ptr;
-				for (uint32_t y = 0; y < copy_h; y++) {
-					memcpy(k->drm_fb_ptr + (size_t)y * k->drm_fb_pitch,
-						src + (size_t)y * cmd.desktop_width * 4U,
-						(size_t)copy_w * 4U);
-				}
-				kms_clflush_rect(k->drm_fb_ptr, (size_t)k->drm_fb_size,
-					k->drm_fb_pitch, 0, 0, copy_w, copy_h);
-				if (k->fn_dirty_fb != NULL) {
-					struct kms_drm_clip_rect clip = {
-						0, 0,
-						(uint16_t)(copy_w <= 65535U ? copy_w : 65535U),
-						(uint16_t)(copy_h <= 65535U ? copy_h : 65535U)
-					};
-					(void)k->fn_dirty_fb(k->drm_fd, k->drm_fb_id, &clip, 1);
-				}
-				drm_flipped = true;
+				drm_flipped = kms_blit_to_drm_fb(k, (const uint8_t *)k->stg_ptr,
+					cmd.desktop_width, cmd.desktop_height,
+					cmd.desktop_width * 4U,
+					0, 0, cmd.desktop_width, cmd.desktop_height);
 			}
 			if ((cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) != 0) {
 				VkDeviceSize fb_bytes = (VkDeviceSize)cmd.desktop_width
