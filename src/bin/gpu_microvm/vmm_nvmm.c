@@ -1029,10 +1029,14 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	if (pthread_create(&vm.power_thread, NULL, vm_power_thread, &vm) == 0)
 		vm.power_thread_started = true;
 
-	signal(SIGINT, handle_signal);
-	signal(SIGTERM, handle_signal);
-	signal(SIGUSR1, handle_signal);
-	signal(SIGUSR2, handle_signal);
+	struct sigaction sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = handle_signal;
+	/* Omit SA_RESTART so SIGTERM/SIGINT break out of nvmm_vcpu_run cleanly */
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGUSR1, &sa, NULL);
+	sigaction(SIGUSR2, &sa, NULL);
 
 	fprintf(stderr, "gpu_microvm: booting Linux (proto 0x%04x, RAM %llu MiB, "
 		"BAR2 SHM %llu MiB area_id=%d, socket=%s)\n",
@@ -1175,6 +1179,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 
 out:
 	g_vm = NULL;
+	unlink("/tmp/renku-venus.booting");
 	if (vm.power_thread_started) {
 		pthread_mutex_lock(&vm.power_lock);
 		vm.power_stop = true;
