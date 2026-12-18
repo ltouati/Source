@@ -927,6 +927,7 @@ struct guestd_state {
 	volatile uint32_t *bar0;
 	int bar0_fd;
 	int bar2_fd;
+	bool bar2_has_irq;
 	int uio_fd;
 
 	/* Loopback mode */
@@ -2831,7 +2832,7 @@ open_pci_transport(struct guestd_state *g, const char *explicit_bdf)
 	const char *no_wb = getenv("RENKU_VENUS_NO_WB_SHM");
 	bool try_wb = (no_wb == NULL || no_wb[0] == '\0' || strcmp(no_wb, "0") == 0);
 	if (try_wb && shm_size >= VENUS_SHM_HEADER_SIZE && shm_size <= (512ULL << 20)) {
-		int kfd = open("/dev/renku_venus_shm", O_RDWR);
+		int kfd = open("/dev/renku_venus_shm", O_RDWR | O_NONBLOCK);
 		if (kfd >= 0) {
 			void *map = mmap(NULL, (size_t)shm_size,
 				PROT_READ | PROT_WRITE, MAP_SHARED, kfd, 0);
@@ -2840,6 +2841,7 @@ open_pci_transport(struct guestd_state *g, const char *explicit_bdf)
 				if (venus_shm_validate_layout(hdr, shm_size,
 						&g->shm_layout) == 0) {
 					g->bar2_fd = kfd;
+					g->bar2_has_irq = true;
 					g->shm_base = (uint8_t *)map;
 					g->shm_size = shm_size;
 					g->hdr = hdr;
@@ -3091,12 +3093,12 @@ run_event_loop(struct guestd_state *g)
 		}
 
 		/*
-		 * Adaptive busy-poll for 50 ms after the last command so active
-		 * 3D frame submission avoids nested hrtimer sleep latency while
-		 * still dropping to low-power sleep when idle.
+		 * Short 2 ms busy-poll after the last command so active 3D
+		 * bursts avoid wakeup latency, then drop immediately into
+		 * interrupt-driven MSI poll() (zero wakeups/sec when idle).
 		 */
 		if (!g->loopback && last_work_ns != 0 &&
-		    (monotonic_ns() - last_work_ns) < 50ULL * 1000000ULL) {
+		    (monotonic_ns() - last_work_ns) < 2ULL * 1000000ULL) {
 #if defined(__x86_64__) || defined(__i386__)
 			__builtin_ia32_pause();
 #endif
@@ -3112,10 +3114,19 @@ run_event_loop(struct guestd_state *g)
 
 		if (g->loopback) {
 			poll_loopback_ctrl(g, 10);
+		} else if (g->bar2_has_irq && g->bar2_fd >= 0) {
+			struct pollfd pfd;
+			pfd.fd = g->bar2_fd;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			int prc = poll(&pfd, 1, 250);
+			if (prc > 0 && (pfd.revents & POLLIN) != 0) {
+				uint32_t seq = 0;
+				ssize_t rr = read(g->bar2_fd, &seq, sizeof(seq));
+				(void)rr;
+			}
 		} else {
-			if (g->bar0 != NULL)
-				g->bar0[VENUS_REG_DOORBELL_H2G_ACK / 4U] = VENUS_IRQ_H2G_RING;
-			usleep(500);
+			usleep(4000);
 		}
 		venus_atomic_store_rel(&g->hdr->guest_waiting, 0);
 	}

@@ -14,14 +14,19 @@
  * shared ring and pixel arena at full hardware-coherent cached RAM speed.
  */
 
+#include <linux/atomic.h>
 #include <linux/fs.h>
+#include <linux/interrupt.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/pgtable.h>
+#include <linux/poll.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
 
 #define RENKU_VENUS_VENDOR_ID	0x1B36U
 #define RENKU_VENUS_DEVICE_ID	0x5645U
@@ -32,10 +37,86 @@ struct renku_venus_dev {
 	phys_addr_t bar2_phys;
 	resource_size_t bar2_size;
 	struct miscdevice misc;
+	wait_queue_head_t wq;
+	atomic_t irq_seq;
+	int irq;
+	bool irq_enabled;
 };
 
 static DEFINE_MUTEX(g_venus_lock);
 static struct renku_venus_dev *g_venus_dev;
+
+static irqreturn_t
+renku_venus_isr(int irq, void *opaque)
+{
+	struct renku_venus_dev *vdev = opaque;
+
+	(void)irq;
+	atomic_inc(&vdev->irq_seq);
+	wake_up_interruptible(&vdev->wq);
+	return IRQ_HANDLED;
+}
+
+static int
+renku_venus_shm_open(struct inode *inode, struct file *filp)
+{
+	u32 seq = 0;
+
+	(void)inode;
+	mutex_lock(&g_venus_lock);
+	if (g_venus_dev != NULL)
+		seq = (u32)atomic_read(&g_venus_dev->irq_seq);
+	mutex_unlock(&g_venus_lock);
+	filp->private_data = (void *)(uintptr_t)seq;
+	return 0;
+}
+
+static ssize_t
+renku_venus_shm_read(struct file *filp, char __user *buf, size_t len,
+	loff_t *ppos)
+{
+	struct renku_venus_dev *vdev;
+	u32 last_seq = (u32)(uintptr_t)filp->private_data;
+	u32 cur_seq;
+
+	(void)ppos;
+	if (len < sizeof(u32))
+		return -EINVAL;
+
+	vdev = READ_ONCE(g_venus_dev);
+	if (vdev == NULL)
+		return -ENODEV;
+
+	cur_seq = (u32)atomic_read(&vdev->irq_seq);
+	if (cur_seq == last_seq) {
+		if ((filp->f_flags & O_NONBLOCK) != 0)
+			return -EAGAIN;
+		if (wait_event_interruptible(vdev->wq,
+		    (u32)atomic_read(&vdev->irq_seq) != last_seq) != 0)
+			return -ERESTARTSYS;
+		cur_seq = (u32)atomic_read(&vdev->irq_seq);
+	}
+
+	filp->private_data = (void *)(uintptr_t)cur_seq;
+	if (copy_to_user(buf, &cur_seq, sizeof(cur_seq)) != 0)
+		return -EFAULT;
+	return sizeof(cur_seq);
+}
+
+static __poll_t
+renku_venus_shm_poll(struct file *filp, poll_table *wait)
+{
+	struct renku_venus_dev *vdev = READ_ONCE(g_venus_dev);
+	u32 last_seq = (u32)(uintptr_t)filp->private_data;
+
+	if (vdev == NULL)
+		return EPOLLERR | EPOLLHUP;
+
+	poll_wait(filp, &vdev->wq, wait);
+	if ((u32)atomic_read(&vdev->irq_seq) != last_seq)
+		return EPOLLIN | EPOLLRDNORM;
+	return 0;
+}
 
 static int
 renku_venus_shm_mmap(struct file *filp, struct vm_area_struct *vma)
@@ -91,6 +172,9 @@ renku_venus_shm_mmap(struct file *filp, struct vm_area_struct *vma)
 
 static const struct file_operations renku_venus_shm_fops = {
 	.owner = THIS_MODULE,
+	.open = renku_venus_shm_open,
+	.read = renku_venus_shm_read,
+	.poll = renku_venus_shm_poll,
 	.mmap = renku_venus_shm_mmap,
 };
 
@@ -130,14 +214,32 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	vdev->pdev = pdev;
 	vdev->bar2_phys = bar2_phys;
 	vdev->bar2_size = bar2_size;
+	vdev->irq = -1;
+	init_waitqueue_head(&vdev->wq);
+	atomic_set(&vdev->irq_seq, 0);
 	vdev->misc.minor = MISC_DYNAMIC_MINOR;
 	vdev->misc.name = "renku_venus_shm";
 	vdev->misc.fops = &renku_venus_shm_fops;
 	vdev->misc.mode = 0660;
 
+	pci_set_master(pdev);
+	if (pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI) == 1) {
+		int irq = pci_irq_vector(pdev, 0);
+		if (request_irq(irq, renku_venus_isr, 0, "renku_venus", vdev) == 0) {
+			vdev->irq = irq;
+			vdev->irq_enabled = true;
+		} else {
+			pci_free_irq_vectors(pdev);
+		}
+	}
+
 	mutex_lock(&g_venus_lock);
 	if (g_venus_dev != NULL) {
 		mutex_unlock(&g_venus_lock);
+		if (vdev->irq_enabled) {
+			free_irq(vdev->irq, vdev);
+			pci_free_irq_vectors(pdev);
+		}
 		kfree(vdev);
 		pci_disable_device(pdev);
 		return -EBUSY;
@@ -145,17 +247,21 @@ renku_venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	rc = misc_register(&vdev->misc);
 	if (rc != 0) {
 		mutex_unlock(&g_venus_lock);
+		if (vdev->irq_enabled) {
+			free_irq(vdev->irq, vdev);
+			pci_free_irq_vectors(pdev);
+		}
 		kfree(vdev);
 		pci_disable_device(pdev);
 		return rc;
 	}
-	g_venus_dev = vdev;
+	WRITE_ONCE(g_venus_dev, vdev);
 	mutex_unlock(&g_venus_lock);
 
 	pci_set_drvdata(pdev, vdev);
 	dev_info(&pdev->dev,
-		"BAR2 SHM %llu MiB at %pa exposed via /dev/renku_venus_shm (WB)\n",
-		(unsigned long long)(bar2_size >> 20), &bar2_phys);
+		"BAR2 SHM %llu MiB at %pa exposed via /dev/renku_venus_shm (WB, msi_irq=%d)\n",
+		(unsigned long long)(bar2_size >> 20), &bar2_phys, vdev->irq);
 	return 0;
 }
 
@@ -167,9 +273,13 @@ renku_venus_remove(struct pci_dev *pdev)
 	if (vdev != NULL) {
 		mutex_lock(&g_venus_lock);
 		if (g_venus_dev == vdev)
-			g_venus_dev = NULL;
+			WRITE_ONCE(g_venus_dev, NULL);
 		misc_deregister(&vdev->misc);
 		mutex_unlock(&g_venus_lock);
+		if (vdev->irq_enabled) {
+			free_irq(vdev->irq, vdev);
+			pci_free_irq_vectors(pdev);
+		}
 		kfree(vdev);
 	}
 	pci_disable_device(pdev);
