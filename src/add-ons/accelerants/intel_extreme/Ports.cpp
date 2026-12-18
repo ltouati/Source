@@ -3233,7 +3233,6 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 
 	const bool haswellEdp = _IsInternalPanel()
 		&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS)
-		&& fPipe->Index() == INTEL_PIPE_A
 		&& hsw_edp_uses_pipe_a(read32(HSW_TRANS_DDI_FUNC_CTL_EDP));
 
 	// Setup PanelFitter (Haswell eDP reprograms PIPESRC_A, Panel Fitter A,
