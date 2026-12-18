@@ -6,7 +6,11 @@
 
 #include "VenusHWInterface.h"
 
+#include "ScreenRotation.h"
+
 #include <Autolock.h>
+#include <algorithm>
+#include <new>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -201,6 +205,7 @@ VenusHWInterface::Initialize()
 status_t
 VenusHWInterface::Shutdown()
 {
+	fBackBuffer.Unset();
 	const bool dead = _IsClientDead();
 	if (!dead)
 		_FreeDesktopSurface();
@@ -255,6 +260,37 @@ VenusHWInterface::_FreeDesktopSurface()
 
 
 status_t
+VenusHWInterface::_UpdateBackBuffer()
+{
+	if (fRotation == 0 || fFrontBuffer.InitCheck() != B_OK) {
+		fBackBuffer.Unset();
+		return B_OK;
+	}
+
+	uint32 width = fFrontBuffer.Width();
+	uint32 height = fFrontBuffer.Height();
+	if (fRotation == 90 || fRotation == 270)
+		std::swap(width, height);
+
+	if (fBackBuffer.IsSet() && fBackBuffer->Width() == width
+		&& fBackBuffer->Height() == height) {
+		return B_OK;
+	}
+
+	fBackBuffer.Unset();
+	fBackBuffer.SetTo(new(std::nothrow) MallocBuffer(width, height));
+	status_t status = fBackBuffer.IsSet()
+		? fBackBuffer->InitCheck() : B_NO_MEMORY;
+	if (status < B_OK) {
+		fBackBuffer.Unset();
+		return status;
+	}
+	memset(fBackBuffer->Bits(), 255, fBackBuffer->BitsLength());
+	return B_OK;
+}
+
+
+status_t
 VenusHWInterface::SetMode(const display_mode& mode)
 {
 	AutoWriteLocker _(this);
@@ -295,6 +331,10 @@ VenusHWInterface::SetMode(const display_mode& mode)
 	if (status != B_OK)
 		return status;
 
+	status = _UpdateBackBuffer();
+	if (status != B_OK)
+		return status;
+
 	fDisplayMode = mode;
 	fDisplayMode.space = B_RGB32;
 	fDisplayMode.timing.h_display = (uint16)cmd.width;
@@ -310,11 +350,63 @@ VenusHWInterface::SetMode(const display_mode& mode)
 }
 
 
+status_t
+VenusHWInterface::SetRotation(int32 degrees)
+{
+	if (!IsValidRotation(degrees))
+		return B_BAD_VALUE;
+
+	{
+		AutoWriteLocker _(this);
+
+		if (degrees == fRotation)
+			return B_OK;
+
+		if (fFrontBuffer.InitCheck() != B_OK)
+			return B_NO_INIT;
+
+		int32 previous = fRotation;
+		fRotation = degrees;
+		status_t status = _UpdateBackBuffer();
+		if (status != B_OK) {
+			fRotation = previous;
+			_UpdateBackBuffer();
+			_NotifyFrameBufferChanged();
+			return status;
+		}
+
+		if (fRotation != 0)
+			fHardwareCursorEnabled = false;
+
+		_NotifyFrameBufferChanged();
+	}
+
+	// Hide KMS hardware cursor when rotated (software cursor is drawn into
+	// the rotated back buffer); re-enable it when returning to 0 degrees.
+	if (degrees != 0 && fClient != NULL && !_IsClientDead() && fCursorUploaded) {
+		struct venus_cmd_kms_set_cursor cmd;
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.output_id = fOutputIndex;
+		cmd.visible = 0;
+		if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
+			_MarkClientDead();
+	}
+
+	ServerCursorReference cursor = Cursor();
+	if (cursor.IsSet())
+		SetCursor(cursor.Get());
+
+	return B_OK;
+}
+
+
 void
 VenusHWInterface::GetMode(display_mode* mode)
 {
-	if (mode != NULL)
+	if (mode != NULL && LockParallelAccess()) {
 		*mode = fDisplayMode;
+		UnlockParallelAccess();
+	}
 }
 
 
@@ -539,7 +631,7 @@ void
 VenusHWInterface::SetCursor(ServerCursor* cursor)
 {
 	bool cursorUploaded = false;
-	if (fClient != NULL && !_IsClientDead() && cursor != NULL
+	if (fRotation == 0 && fClient != NULL && !_IsClientDead() && cursor != NULL
 		&& fCursorBlob.host_ptr != NULL && cursor->Bits() != NULL) {
 		uint32 w = (uint32)cursor->Width();
 		uint32 h = (uint32)cursor->Height();
@@ -573,7 +665,8 @@ VenusHWInterface::SetCursor(ServerCursor* cursor)
 	}
 
 	fCursorUploaded = cursorUploaded;
-	fHardwareCursorEnabled = cursorUploaded && (fDragBitmap.Get() == NULL);
+	fHardwareCursorEnabled = (fRotation == 0) && cursorUploaded
+		&& (fDragBitmap.Get() == NULL);
 	HWInterface::SetCursor(cursor);
 }
 
@@ -601,7 +694,8 @@ VenusHWInterface::MoveCursorTo(float x, float y)
 	// Fast path: when KMS hardware cursor is active with no drag bitmap,
 	// move the hardware cursor plane directly without triggering a 2D
 	// desktop frame present on every pointer event.
-	if (fClient != NULL && !_IsClientDead() && fHardwareCursorEnabled && fDragBitmap.Get() == NULL) {
+	if (fRotation == 0 && fClient != NULL && !_IsClientDead()
+		&& fHardwareCursorEnabled && fDragBitmap.Get() == NULL) {
 		if (!LockParallelAccess())
 			return;
 		bool moved = false;
@@ -644,7 +738,8 @@ void
 VenusHWInterface::SetDragBitmap(const ServerBitmap* bitmap,
 	const BPoint& offsetFromCursor)
 {
-	if (fClient != NULL && !_IsClientDead() && fCursorUploaded) {
+	if (fRotation == 0 && fClient != NULL && !_IsClientDead()
+		&& fCursorUploaded) {
 		bool enableHwCursor = (bitmap == NULL);
 		fHardwareCursorEnabled = enableHwCursor;
 		struct venus_cmd_kms_set_cursor cmd;
@@ -663,10 +758,21 @@ VenusHWInterface::SetDragBitmap(const ServerBitmap* bitmap,
 void
 VenusHWInterface::_DrawCursor(IntRect area) const
 {
+	if (fRotation != 0 && fBackBuffer.IsSet()) {
+		HWInterface::_DrawCursor(area);
+		IntRect clipped = area & IntRect(0, 0,
+			(int32)fBackBuffer->Width() - 1,
+			(int32)fBackBuffer->Height() - 1);
+		if (clipped.IsValid()) {
+			const_cast<VenusHWInterface*>(this)->_PresentRotatedFrame(
+				BRect(clipped.left, clipped.top, clipped.right, clipped.bottom),
+				false);
+		}
+		return;
+	}
 	// Hardware cursor is scanned out on the KMS cursor plane; software cursor
 	// and drag bitmaps are temporarily alpha-blended and restored inside
 	// _PresentWithOptionalCursor() so the BAR2 SHM back buffer stays clean.
-	(void)area;
 }
 
 
@@ -680,6 +786,8 @@ VenusHWInterface::FrontBuffer() const
 RenderingBuffer*
 VenusHWInterface::BackBuffer() const
 {
+	if (fBackBuffer.IsSet())
+		return fBackBuffer.Get();
 	if (fFrontBuffer.InitCheck() != B_OK)
 		return NULL;
 	return const_cast<VenusBuffer*>(&fFrontBuffer);
@@ -690,8 +798,9 @@ bool
 VenusHWInterface::IsDoubleBuffered() const
 {
 	// The BAR2 SHM surface acts as the CPU compositing back buffer while the
-	// Linux GPU microVM scans out from its VRAM VkImage front buffer.
-	return fFrontBuffer.InitCheck() == B_OK;
+	// Linux GPU microVM scans out from its VRAM VkImage front buffer (or the
+	// rotated MallocBuffer when fRotation != 0).
+	return fBackBuffer.IsSet() || fFrontBuffer.InitCheck() == B_OK;
 }
 
 
@@ -705,7 +814,8 @@ VenusHWInterface::SetPageFlipping(bool enable)
 bool
 VenusHWInterface::SupportsHardware3DOverlays() const
 {
-	return fClient != NULL && fKmsConfig.vram_composite_active != 0;
+	return fRotation == 0 && fClient != NULL
+		&& fKmsConfig.vram_composite_active != 0;
 }
 
 
@@ -908,6 +1018,30 @@ VenusHWInterface::_PresentWithOptionalCursor(int32 x, int32 y, uint32 w,
 
 
 status_t
+VenusHWInterface::_PresentRotatedFrame(const BRect& frame, bool vsync)
+{
+	if (!fBackBuffer.IsSet() || fFrontBuffer.InitCheck() != B_OK)
+		return B_NO_INIT;
+
+	BRect clipped = frame & fBackBuffer->Bounds();
+	if (!clipped.IsValid())
+		return B_OK;
+
+	int32 left = (int32)clipped.left;
+	int32 top = (int32)clipped.top;
+	int32 right = (int32)clipped.right;
+	int32 bottom = (int32)clipped.bottom;
+	rotate_rect(fRotation, (int32)fFrontBuffer.Width(),
+		(int32)fFrontBuffer.Height(), left, top, right, bottom);
+	if (left > right || top > bottom)
+		return B_OK;
+
+	return _PresentDirtyRect(left, top, (uint32)(right - left + 1),
+		(uint32)(bottom - top + 1), vsync);
+}
+
+
+status_t
 VenusHWInterface::PresentRegion(const BRegion& region)
 {
 	BAutolock _(fFloatingOverlaysLock);
@@ -917,6 +1051,12 @@ VenusHWInterface::PresentRegion(const BRegion& region)
 		return B_OK;
 
 	_NotifyObserversRegion(update);
+
+	if (fRotation != 0 && fBackBuffer.IsSet()) {
+		for (int32 i = 0; i < update.CountRects(); i++)
+			HWInterface::CopyBackToFront(update.RectAt(i));
+		return _PresentRotatedFrame(update.Frame(), fPageFlipping);
+	}
 
 	BRect bounds = update.Frame();
 	if (!bounds.IsValid())
@@ -936,11 +1076,17 @@ VenusHWInterface::InvalidateRegion(const BRegion& region)
 
 	_NotifyObserversRegion(region);
 
+	BAutolock _(fFloatingOverlaysLock);
+	if (fRotation != 0 && fBackBuffer.IsSet()) {
+		for (int32 i = 0; i < region.CountRects(); i++)
+			HWInterface::CopyBackToFront(region.RectAt(i));
+		return _PresentRotatedFrame(region.Frame(), false);
+	}
+
 	BRect bounds = region.Frame();
 	if (!bounds.IsValid())
 		return B_OK;
 
-	BAutolock _(fFloatingOverlaysLock);
 	return _PresentWithOptionalCursor((int32)bounds.left, (int32)bounds.top,
 		(uint32)(bounds.IntegerWidth() + 1),
 		(uint32)(bounds.IntegerHeight() + 1), false);
@@ -955,6 +1101,11 @@ VenusHWInterface::Invalidate(const BRect& frame)
 
 	_ScreenChanged(frame);
 	BAutolock _(fFloatingOverlaysLock);
+	if (fRotation != 0 && fBackBuffer.IsSet()) {
+		HWInterface::CopyBackToFront(frame);
+		return _PresentRotatedFrame(frame, false);
+	}
+
 	return _PresentWithOptionalCursor((int32)frame.left, (int32)frame.top,
 		(uint32)(frame.IntegerWidth() + 1),
 		(uint32)(frame.IntegerHeight() + 1), false);
@@ -968,6 +1119,11 @@ VenusHWInterface::CopyBackToFront(const BRect& frame)
 		return B_OK;
 
 	BAutolock _(fFloatingOverlaysLock);
+	if (fRotation != 0 && fBackBuffer.IsSet()) {
+		HWInterface::CopyBackToFront(frame);
+		return _PresentRotatedFrame(frame, false);
+	}
+
 	return _PresentWithOptionalCursor((int32)frame.left, (int32)frame.top,
 		(uint32)(frame.IntegerWidth() + 1),
 		(uint32)(frame.IntegerHeight() + 1), false);
