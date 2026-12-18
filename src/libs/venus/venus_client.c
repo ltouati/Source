@@ -976,19 +976,21 @@ venus_client_submit_cs(struct venus_client *c, uint32_t ctx_id,
 	uint32_t extra_len = 0;
 	int rc;
 
-	if (c == NULL || cs_size == 0)
+	if (c == NULL || (cs_size == 0 && out_fence_id == NULL))
 		return VENUS_ERR_INVALID;
 
-	if (cs_blob != NULL) {
-		if (cs_offset + cs_size < cs_offset ||
-		    cs_offset + cs_size > cs_blob->size)
-			return VENUS_ERR_INVALID;
-	} else {
-		if (inline_data == NULL ||
-		    cs_size + sizeof(cmd) > VENUS_MAX_MSG_PAYLOAD)
-			return VENUS_ERR_MSGSIZE;
-		extra = inline_data;
-		extra_len = cs_size;
+	if (cs_size > 0) {
+		if (cs_blob != NULL) {
+			if (cs_offset + cs_size < cs_offset ||
+			    cs_offset + cs_size > cs_blob->size)
+				return VENUS_ERR_INVALID;
+		} else {
+			if (inline_data == NULL ||
+			    cs_size + sizeof(cmd) > VENUS_MAX_MSG_PAYLOAD)
+				return VENUS_ERR_MSGSIZE;
+			extra = inline_data;
+			extra_len = cs_size;
+		}
 	}
 
 	venus_client_lock(c);
