@@ -1185,6 +1185,79 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 		}
 	}
 
+	/*
+	 * On clean SIGTERM/SIGINT shutdown with an active passthrough GPU,
+	 * ask venus_guestd to blank the panel backlight and disable DRM CRTC
+	 * scanout before we tear down VT-d/PCI (avoids scrambled framebuffer
+	 * noise right before reboot).
+	 */
+	if (g_stop_requested && vm.running && vm.pt_active_count > 0 &&
+	    vm.shm_hva != NULL) {
+		struct venus_shm_header *hdr =
+			(struct venus_shm_header *)vm.shm_hva;
+		uint32_t hst = venus_atomic_load_rlx(&hdr->host_status);
+		venus_atomic_store_rel(&hdr->host_status,
+			hst | VENUS_STATUS_HOST_SHUTDOWN);
+		venus_pci_dev_kick_guest(&vm.venus_dev);
+
+		struct timespec start_ts, now_ts;
+		clock_gettime(CLOCK_MONOTONIC, &start_ts);
+		uint64_t start_ms = (uint64_t)start_ts.tv_sec * 1000ULL
+			+ (uint64_t)start_ts.tv_nsec / 1000000ULL;
+
+		while ((venus_atomic_load_acq(&hdr->guest_status)
+		    & VENUS_STATUS_GUEST_BLANKED) == 0) {
+			clock_gettime(CLOCK_MONOTONIC, &now_ts);
+			uint64_t now_ms = (uint64_t)now_ts.tv_sec * 1000ULL
+				+ (uint64_t)now_ts.tv_nsec / 1000000ULL;
+			if (now_ms - start_ms >= 150ULL)
+				break;
+			if (nvmm_vcpu_run(&vm.mach, &vm.vcpu) == -1) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			switch (vm.vcpu.exit->reason) {
+				case NVMM_VCPU_EXIT_IO:
+					if (nvmm_assist_io(&vm.mach, &vm.vcpu) == -1)
+						goto out;
+					break;
+				case NVMM_VCPU_EXIT_MEMORY:
+					if (nvmm_assist_mem(&vm.mach, &vm.vcpu) == -1)
+						goto out;
+					break;
+				case NVMM_VCPU_EXIT_RDMSR:
+					handle_rdmsr(&vm);
+					break;
+				case NVMM_VCPU_EXIT_WRMSR:
+					handle_wrmsr(&vm);
+					break;
+				case NVMM_VCPU_EXIT_HALTED: {
+					struct timespec ts;
+					clock_gettime(CLOCK_REALTIME, &ts);
+					ts.tv_nsec += 5000000L;
+					if (ts.tv_nsec >= 1000000000L) {
+						ts.tv_sec++;
+						ts.tv_nsec -= 1000000000L;
+					}
+					pthread_mutex_lock(&vm.halt_lock);
+					if (!vm.wakeup_pending)
+						pthread_cond_timedwait(&vm.halt_cond, &vm.halt_lock, &ts);
+					vm.wakeup_pending = false;
+					pthread_mutex_unlock(&vm.halt_lock);
+					break;
+				}
+				case NVMM_VCPU_EXIT_NONE:
+				case NVMM_VCPU_EXIT_INT_READY:
+				case NVMM_VCPU_EXIT_NMI_READY:
+				case NVMM_VCPU_EXIT_TPR_CHANGED:
+					break;
+				default:
+					goto out;
+			}
+		}
+	}
+
 out:
 	g_vm = NULL;
 	unlink("/tmp/renku-venus.booting");
