@@ -19,18 +19,20 @@
  };
  
  struct haiku_egl_config {
-@@ -84,6 +88,10 @@
+@@ -84,6 +88,12 @@
     _EGLSurface base;
     struct hgl_buffer *fb;
     struct pipe_fence_handle *throttle_fence;
 +   BBitmap *zink_bitmaps[2];
++   struct pipe_resource *zink_staging;
++   enum pipe_format zink_staging_fmt;
 +   uint32_t zink_bmp_w;
 +   uint32_t zink_bmp_h;
 +   uint32_t zink_bmp_idx;
  };
  
  // #pragma mark EGLSurface
-@@ -180,6 +188,11 @@
+@@ -180,6 +190,12 @@
        if (bitmapHook != NULL)
           bitmapHook->SetBitmap(NULL);
  
@@ -38,11 +40,12 @@
 +         delete hgl_surf->zink_bitmaps[i];
 +         hgl_surf->zink_bitmaps[i] = NULL;
 +      }
++      pipe_resource_reference(&hgl_surf->zink_staging, NULL);
 +
        hgl_destroy_st_framebuffer(hgl_surf->fb);
        free(surf);
     }
-@@ -189,6 +202,8 @@
+@@ -189,6 +205,8 @@
  static void
  update_size(struct hgl_buffer *buffer)
  {
@@ -51,7 +54,7 @@
     uint32_t newWidth, newHeight;
     ((BitmapHook *)buffer->winsysContext)->GetSize(newWidth, newHeight);
     if (buffer->newWidth != newWidth || buffer->newHeight != newHeight) {
-@@ -220,19 +235,80 @@
+@@ -220,19 +238,121 @@
  
     _mesa_glthread_finish(st->ctx);
  
@@ -84,23 +87,57 @@
 +         uint32_t h = backBuffer->height0;
 +         BitmapHook *hook = (BitmapHook *)buffer->winsysContext;
 +         if (w > 0 && h > 0 && w <= 16384 && h <= 16384) {
++            BBitmap *old_bmps[2] = { NULL, NULL };
 +            if (hgl_surf->zink_bmp_w != w || hgl_surf->zink_bmp_h != h ||
 +                hgl_surf->zink_bitmaps[0] == NULL ||
 +                hgl_surf->zink_bitmaps[1] == NULL) {
-+               hook->SetBitmap(NULL);
-+               for (int i = 0; i < 2; i++) {
-+                  delete hgl_surf->zink_bitmaps[i];
-+                  hgl_surf->zink_bitmaps[i] = new (std::nothrow) BBitmap(
-+                     BRect(0, 0, (float)(w - 1), (float)(h - 1)), 0, B_RGB32);
++               BBitmap *nb0 = new (std::nothrow) BBitmap(
++                  BRect(0, 0, (float)(w - 1), (float)(h - 1)), 0, B_RGB32);
++               BBitmap *nb1 = new (std::nothrow) BBitmap(
++                  BRect(0, 0, (float)(w - 1), (float)(h - 1)), 0, B_RGB32);
++               if (nb0 != NULL && nb0->IsValid() && nb1 != NULL && nb1->IsValid()) {
++                  old_bmps[0] = hgl_surf->zink_bitmaps[0];
++                  old_bmps[1] = hgl_surf->zink_bitmaps[1];
++                  hgl_surf->zink_bitmaps[0] = nb0;
++                  hgl_surf->zink_bitmaps[1] = nb1;
++                  hgl_surf->zink_bmp_w = w;
++                  hgl_surf->zink_bmp_h = h;
++                  hgl_surf->zink_bmp_idx = 0;
++               } else {
++                  delete nb0;
++                  delete nb1;
 +               }
-+               hgl_surf->zink_bmp_w = w;
-+               hgl_surf->zink_bmp_h = h;
-+               hgl_surf->zink_bmp_idx = 0;
++            }
++            if (hgl_surf->zink_staging == NULL ||
++                hgl_surf->zink_staging->width0 != w ||
++                hgl_surf->zink_staging->height0 != h ||
++                hgl_surf->zink_staging_fmt != backBuffer->format) {
++               pipe_resource_reference(&hgl_surf->zink_staging, NULL);
++               struct pipe_resource tmpl;
++               memset(&tmpl, 0, sizeof(tmpl));
++               tmpl.target = PIPE_TEXTURE_2D;
++               tmpl.format = backBuffer->format;
++               tmpl.width0 = w;
++               tmpl.height0 = h;
++               tmpl.depth0 = 1;
++               tmpl.array_size = 1;
++               tmpl.usage = PIPE_USAGE_STAGING;
++               tmpl.bind = PIPE_BIND_LINEAR;
++               hgl_surf->zink_staging = screen->resource_create(screen, &tmpl);
++               hgl_surf->zink_staging_fmt = backBuffer->format;
 +            }
 +            BBitmap *dst_bmp = hgl_surf->zink_bitmaps[hgl_surf->zink_bmp_idx];
++            bool swapped_bmp = false;
 +            if (dst_bmp != NULL && dst_bmp->IsValid() && dst_bmp->Bits() != NULL) {
++               struct pipe_resource *read_res = backBuffer;
++               if (hgl_surf->zink_staging != NULL) {
++                  struct pipe_box box = { 0, 0, 0, (int)w, (int16_t)h, 1 };
++                  st->pipe->resource_copy_region(st->pipe, hgl_surf->zink_staging,
++                                                 0, 0, 0, 0, backBuffer, 0, &box);
++                  read_res = hgl_surf->zink_staging;
++               }
 +               struct pipe_transfer *xfer = NULL;
-+               void *src_map = pipe_texture_map(st->pipe, backBuffer, 0, 0,
++               void *src_map = pipe_texture_map(st->pipe, read_res, 0, 0,
 +                                                PIPE_MAP_READ, 0, 0, w, h, &xfer);
 +               if (src_map != NULL && xfer != NULL) {
 +                  uint8_t *dst_bits = (uint8_t *)dst_bmp->Bits();
@@ -130,8 +167,15 @@
 +                  }
 +                  pipe_texture_unmap(st->pipe, xfer);
 +                  hook->SetBitmap(dst_bmp);
++                  swapped_bmp = true;
 +                  hgl_surf->zink_bmp_idx ^= 1U;
 +               }
++            }
++            if (old_bmps[0] != NULL || old_bmps[1] != NULL) {
++               if (!swapped_bmp)
++                  hook->SetBitmap(NULL);
++               delete old_bmps[0];
++               delete old_bmps[1];
 +            }
 +         }
 +      } else {
@@ -141,7 +185,7 @@
        std::swap(frontBuffer, backBuffer);
        p_atomic_inc(&buffer->base.stamp);
     }
-@@ -343,7 +419,24 @@
+@@ -343,7 +463,24 @@
     disp->DriverData = (void *)hgl_dpy;
  
     struct sw_winsys *winsys = hgl_create_sw_winsys();

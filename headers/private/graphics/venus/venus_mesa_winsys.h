@@ -204,8 +204,11 @@ renku_vn_winsys_bo_create(struct renku_vn_winsys *ws, uint64_t blob_id,
 	memset(out_bo, 0, sizeof(*out_bo));
 	uint32_t blob_mem = (blob_id == 0)
 		? VENUS_BLOB_MEM_GUEST : VENUS_BLOB_MEM_HOST3D;
+	uint32_t create_flags = blob_flags;
+	if (blob_mem == VENUS_BLOB_MEM_HOST3D)
+		create_flags |= VENUS_BLOB_FLAG_HOST_SHADOW;
 	int rc = venus_client_blob_create(ws->client, ws->ctx_id,
-		blob_mem, blob_flags, blob_id, (uint64_t)size, &out_bo->blob);
+		blob_mem, create_flags, blob_id, (uint64_t)size, &out_bo->blob);
 	if (rc != 0)
 		return rc;
 

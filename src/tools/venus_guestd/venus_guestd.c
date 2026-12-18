@@ -2912,9 +2912,21 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					break;
 				}
 			}
+			cmd.blob_flags &= ~VENUS_BLOB_FLAG_HOST_SHADOW;
+			bool detached = (cmd.blob_mem == VENUS_BLOB_MEM_HOST3D &&
+				cmd.shm_offset == 0);
 			if (cmd.resource_id == 0 || cmd.resource_id >= 0x01000000U ||
-			    !guestd_shm_range_valid(g, cmd.shm_offset, cmd.size) ||
 			    find_blob(g, cmd.resource_id) != NULL) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+			if (detached) {
+				if (cmd.size == 0 || cmd.size > (1ULL << 30) ||
+				    (cmd.size & (VENUS_PAGE_SIZE - 1ULL)) != 0) {
+					send_generic_reply(g, req, VENUS_ERR_INVALID);
+					break;
+				}
+			} else if (!guestd_shm_range_valid(g, cmd.shm_offset, cmd.size)) {
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
 				break;
 			}
@@ -2939,8 +2951,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				slot->blob_flags = cmd.blob_flags;
 				slot->shm_offset = cmd.shm_offset;
 				slot->size = cmd.size;
-				slot->iov.iov_base = g->shm_base + cmd.shm_offset;
-				slot->iov.iov_len = (size_t)cmd.size;
+				if (!detached) {
+					slot->iov.iov_base = g->shm_base + cmd.shm_offset;
+					slot->iov.iov_len = (size_t)cmd.size;
+				}
 				slot->export_fd = -1;
 
 				if (want_virgl) {
@@ -3081,7 +3095,23 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					send_generic_reply(g, req, VENUS_ERR_INVALID);
 					break;
 				}
-				uint8_t *shm_ptr = g->shm_base + b->shm_offset + cmd.offset;
+				uint64_t sync_shm_off = 0;
+				if (req->payload_size >= sizeof(cmd) + sizeof(uint64_t)) {
+					memcpy(&sync_shm_off, payload + sizeof(cmd),
+						sizeof(sync_shm_off));
+				} else {
+					if (b->shm_offset == 0 ||
+					    cmd.offset > UINT64_MAX - b->shm_offset) {
+						send_generic_reply(g, req, VENUS_ERR_INVALID);
+						break;
+					}
+					sync_shm_off = b->shm_offset + cmd.offset;
+				}
+				if (!guestd_shm_range_valid(g, sync_shm_off, cmd.size)) {
+					send_generic_reply(g, req, VENUS_ERR_INVALID);
+					break;
+				}
+				uint8_t *shm_ptr = g->shm_base + sync_shm_off;
 				uint8_t *dev_ptr = (uint8_t *)b->virgl_map + cmd.offset;
 				if (cmd.direction == VENUS_BLOB_SYNC_TO_DEVICE)
 					memcpy(dev_ptr, shm_ptr, (size_t)cmd.size);
@@ -3239,7 +3269,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 							send_generic_reply(g, req, VENUS_ERR_PERM);
 							break;
 						}
-						if (cmd.cs_shm_offset < b->shm_offset ||
+						if (b->shm_offset == 0 ||
+						    cmd.cs_shm_offset < b->shm_offset ||
 						    cmd.cs_shm_offset > b->shm_offset + b->size ||
 						    cmd.cs_size > (b->shm_offset + b->size) - cmd.cs_shm_offset) {
 							send_generic_reply(g, req, VENUS_ERR_INVALID);
@@ -3322,7 +3353,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 					break;
 				}
-				if (cmd.dst_shm_offset < db->shm_offset ||
+				if (db->shm_offset == 0 ||
+				    cmd.dst_shm_offset < db->shm_offset ||
 				    cmd.dst_shm_offset > db->shm_offset + db->size ||
 				    needed > (db->shm_offset + db->size) - cmd.dst_shm_offset) {
 					rsp_hdr.status = VENUS_ERR_INVALID;

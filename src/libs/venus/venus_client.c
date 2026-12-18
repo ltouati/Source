@@ -58,6 +58,8 @@ struct venus_client {
 	uint32_t next_ctx_id;
 	uint32_t next_resource_id;
 	uint64_t highest_fence;
+	uint64_t bounce_offset;
+	uint64_t bounce_size;
 };
 
 
@@ -770,6 +772,60 @@ venus_client_blob_create(struct venus_client *c, uint32_t ctx_id,
 		return VENUS_ERR_OVERFLOW;
 
 	venus_client_lock(c);
+
+	/*
+	 * HOST3D blobs are backed by guest/GPU memory and synced explicitly via
+	 * VENUS_CMD_BLOB_SYNC. Keep their CPU shadow in normal host RAM
+	 * (shm_offset == 0) and stream through a reusable BAR4 bounce window so
+	 * large textures/staging buffers and window resizes never exhaust the
+	 * per-client BAR4 SHM arena.
+	 */
+	bool want_host_shadow = (blob_mem == VENUS_BLOB_MEM_HOST3D &&
+		(blob_flags & VENUS_BLOB_FLAG_HOST_SHADOW) != 0);
+	uint32_t wire_flags = blob_flags & ~VENUS_BLOB_FLAG_HOST_SHADOW;
+	if (want_host_shadow && aligned_size <= (1ULL << 30)) {
+		void *host_buf = calloc(1, (size_t)aligned_size);
+		if (host_buf != NULL) {
+			res_id = venus_alloc_resource_id(c);
+
+			memset(&hdr, 0, sizeof(hdr));
+			hdr.opcode = VENUS_CMD_BLOB_CREATE;
+			hdr.flags = VENUS_MSG_FLAG_SYNC;
+			hdr.request_id = venus_alloc_request_id(c);
+			hdr.ctx_id = ctx_id;
+
+			memset(&cmd, 0, sizeof(cmd));
+			cmd.resource_id = res_id;
+			cmd.blob_mem = blob_mem;
+			cmd.blob_flags = wire_flags;
+			cmd.blob_id = blob_id;
+			cmd.shm_offset = 0;
+			cmd.size = aligned_size;
+
+			rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd),
+				NULL, 0, VENUS_DEFAULT_TIMEOUT_MS);
+			if (rc == 0) {
+				rc = venus_wait_reply_locked(c, hdr.request_id,
+					VENUS_RSP_GENERIC, NULL, 0, NULL,
+					VENUS_DEFAULT_TIMEOUT_MS);
+			}
+			if (rc == 0) {
+				out_blob->resource_id = res_id;
+				out_blob->shm_offset = 0;
+				out_blob->size = aligned_size;
+				out_blob->host_ptr = host_buf;
+				venus_client_unlock(c);
+				return 0;
+			}
+			free(host_buf);
+			if (rc != VENUS_ERR_INVALID) {
+				venus_client_unlock(c);
+				return rc;
+			}
+			/* Legacy guest rejected shm_offset==0: fall back to BAR4 arena. */
+		}
+	}
+
 	rc = venus_arena_alloc(&c->arena, aligned_size, &shm_offset);
 	if (rc < 0) {
 		venus_client_unlock(c);
@@ -788,7 +844,7 @@ venus_client_blob_create(struct venus_client *c, uint32_t ctx_id,
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.resource_id = res_id;
 	cmd.blob_mem = blob_mem;
-	cmd.blob_flags = blob_flags;
+	cmd.blob_flags = wire_flags;
 	cmd.blob_id = blob_id;
 	cmd.shm_offset = shm_offset;
 	cmd.size = aligned_size;
@@ -845,7 +901,10 @@ venus_client_blob_destroy(struct venus_client *c, uint32_t ctx_id,
 			VENUS_DEFAULT_TIMEOUT_MS);
 	}
 
-	(void)venus_arena_free(&c->arena, blob->shm_offset, blob->size);
+	if (blob->shm_offset == 0)
+		free(blob->host_ptr);
+	else
+		(void)venus_arena_free(&c->arena, blob->shm_offset, blob->size);
 	memset(blob, 0, sizeof(*blob));
 	venus_client_unlock(c);
 	return rc;
@@ -870,6 +929,80 @@ venus_client_blob_sync(struct venus_client *c, uint32_t ctx_id,
 		return VENUS_ERR_INVALID;
 
 	venus_client_lock(c);
+	if (blob->shm_offset == 0) {
+		if (blob->host_ptr == NULL) {
+			venus_client_unlock(c);
+			return VENUS_ERR_INVALID;
+		}
+		if (c->bounce_size == 0) {
+			static const uint64_t kBounceSizes[] = {
+				4ULL * 1024ULL * 1024ULL,
+				1ULL * 1024ULL * 1024ULL,
+				256ULL * 1024ULL,
+				64ULL * 1024ULL
+			};
+			for (size_t i = 0; i < sizeof(kBounceSizes) / sizeof(kBounceSizes[0]); i++) {
+				uint64_t boff = 0;
+				if (venus_arena_alloc(&c->arena, kBounceSizes[i], &boff) == 0) {
+					c->bounce_offset = boff;
+					c->bounce_size = kBounceSizes[i];
+					break;
+				}
+			}
+			if (c->bounce_size == 0) {
+				venus_client_unlock(c);
+				return VENUS_ERR_NOMEM;
+			}
+		}
+
+		uint8_t *bounce_ptr = (uint8_t *)c->shm_base + c->bounce_offset;
+		uint64_t done = 0;
+		rc = 0;
+		while (done < size) {
+			uint64_t chunk = size - done;
+			if (chunk > c->bounce_size)
+				chunk = c->bounce_size;
+
+			if (direction == VENUS_BLOB_SYNC_TO_DEVICE) {
+				memcpy(bounce_ptr,
+					(const uint8_t *)blob->host_ptr + offset + done,
+					(size_t)chunk);
+			}
+
+			memset(&hdr, 0, sizeof(hdr));
+			hdr.opcode = VENUS_CMD_BLOB_SYNC;
+			hdr.flags = VENUS_MSG_FLAG_SYNC;
+			hdr.request_id = venus_alloc_request_id(c);
+			hdr.ctx_id = ctx_id;
+
+			memset(&cmd, 0, sizeof(cmd));
+			cmd.resource_id = blob->resource_id;
+			cmd.direction = direction;
+			cmd.offset = offset + done;
+			cmd.size = chunk;
+
+			uint64_t bounce_off = c->bounce_offset;
+			rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd),
+				&bounce_off, (uint32_t)sizeof(bounce_off),
+				VENUS_DEFAULT_TIMEOUT_MS);
+			if (rc == 0) {
+				rc = venus_wait_reply_locked(c, hdr.request_id,
+					VENUS_RSP_GENERIC, NULL, 0, NULL,
+					VENUS_DEFAULT_TIMEOUT_MS);
+			}
+			if (rc < 0)
+				break;
+
+			if (direction == VENUS_BLOB_SYNC_FROM_DEVICE) {
+				memcpy((uint8_t *)blob->host_ptr + offset + done,
+					bounce_ptr, (size_t)chunk);
+			}
+			done += chunk;
+		}
+		venus_client_unlock(c);
+		return rc;
+	}
+
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.opcode = VENUS_CMD_BLOB_SYNC;
 	hdr.flags = VENUS_MSG_FLAG_SYNC;
