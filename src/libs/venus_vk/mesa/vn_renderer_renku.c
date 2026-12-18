@@ -73,6 +73,13 @@ struct renku_renderer {
 	bool has_scratch_cs;
 };
 
+static inline uint32_t
+renku_virgl_res_id(const struct renku_renderer *renku, uint32_t local_res_id)
+{
+	uint32_t ch = venus_client_channel_id(renku->ws->client) & 0xFFU;
+	return (ch << 24) | (local_res_id & 0x00FFFFFFU);
+}
+
 static uint32_t
 renku_timeout_ns_to_ms(uint64_t timeout_ns)
 {
@@ -309,7 +316,7 @@ renku_bo_create_from_device_memory(struct vn_renderer *renderer,
 	}
 
 	bo->base.refcount = VN_REFCOUNT_INIT(1);
-	bo->base.res_id = bo->rbo.res_id;
+	bo->base.res_id = renku_virgl_res_id(renku, bo->rbo.res_id);
 	bo->base.mmap_size = (size_t)size;
 	bo->base.mmap_ptr = NULL;
 	bo->blob_flags = blob_flags;
@@ -458,6 +465,19 @@ renku_shmem_create(struct vn_renderer *renderer, size_t size)
 
 	mtx_lock(&renku->lock);
 	int rc = renku_vn_winsys_shmem_create(renku->ws, size, &shmem->rshmem);
+	if (rc == 0 && shmem->rshmem.mmap_ptr != NULL) {
+		/*
+		 * virgl_renderer_ctx_attach_resource() is asynchronous on the
+		 * proxy socket to virgl_render_server. Emit and wait on a
+		 * ring_idx=0 CPU timeline fence so the server is guaranteed to
+		 * have mapped this shmem before vkr_ring references its res_id.
+		 */
+		uint64_t barrier_fence = 0;
+		if (renku_vn_winsys_submit(renku->ws, NULL, 0, NULL, 0, 0,
+				false, &barrier_fence) == 0 && barrier_fence != 0) {
+			(void)renku_vn_winsys_wait_fence(renku->ws, barrier_fence, 5000);
+		}
+	}
 	mtx_unlock(&renku->lock);
 
 	if (rc != 0 || shmem->rshmem.mmap_ptr == NULL) {
@@ -466,7 +486,7 @@ renku_shmem_create(struct vn_renderer *renderer, size_t size)
 	}
 
 	shmem->base.refcount = VN_REFCOUNT_INIT(1);
-	shmem->base.res_id = shmem->rshmem.res_id;
+	shmem->base.res_id = renku_virgl_res_id(renku, shmem->rshmem.res_id);
 	shmem->base.mmap_size = shmem->rshmem.mmap_size;
 	shmem->base.mmap_ptr = shmem->rshmem.mmap_ptr;
 	return &shmem->base;
