@@ -26,6 +26,7 @@ struct nvmm_pt_state;
 /* Intel VT-d / unified IOMMU subsystem hooks (nvmm_vtd.cpp) */
 int nvmm_vtd_init(void);
 void nvmm_vtd_fini(void);
+void nvmm_vtd_quiesce_all(void);
 void nvmm_vtd_get_info(struct nvmm_ioc_iommu_info *info);
 
 struct nvmm_vtd_domain *nvmm_vtd_domain_create(uint16_t domain_id);
@@ -46,6 +47,7 @@ int nvmm_vtd_detach_device(struct nvmm_vtd_domain *domain,
 /* AMD-Vi (IVRS) IOMMU subsystem hooks (nvmm_amdvi.cpp) */
 int nvmm_amdvi_init(void);
 void nvmm_amdvi_fini(void);
+void nvmm_amdvi_quiesce_all(void);
 bool nvmm_amdvi_is_available(void);
 void nvmm_amdvi_get_info(struct nvmm_ioc_iommu_info *info);
 
@@ -73,6 +75,7 @@ void os_vmspace_unpin_pages(void **pages, size_t page_count);
 /* VFIO-lite PCIe passthrough hooks (nvmm_vfio.cpp) */
 void nvmm_pt_machine_init(struct nvmm_machine *mach);
 void nvmm_pt_machine_destroy(struct nvmm_machine *mach);
+void nvmm_pt_machine_quiesce(struct nvmm_machine *mach);
 bool nvmm_pt_hva_is_pinned(struct nvmm_machine *mach, uintptr_t hva, size_t size);
 bool nvmm_pt_gpa_is_pinned(struct nvmm_machine *mach, gpaddr_t gpa, size_t size);
 

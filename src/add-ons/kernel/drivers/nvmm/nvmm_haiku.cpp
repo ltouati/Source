@@ -21,6 +21,7 @@ extern "C" {
 #include <StackOrHeapArray.h>
 
 #include <arch/x86/arch_system_info.h>
+#include <kernel/elf.h>
 #include <kernel/heap.h>
 #include <kernel/smp.h>
 #include <kernel/thread.h>
@@ -200,6 +201,66 @@ haiku_vcpu_kick(int hcpu)
 }
 
 
+extern "C" bool
+haiku_signal_pending(void)
+{
+	Thread* thread = thread_get_current_thread();
+	return gKernelShutdown
+		|| (thread->flags & THREAD_FLAGS_SIGNALS_PENDING) != 0;
+}
+
+
+extern "C" void
+haiku_vcpu_wake_hlt(struct nvmm_cpu *vcpu)
+{
+	if (vcpu == NULL)
+		return;
+	sem_id sem = __atomic_load_n(&vcpu->hlt_sem, __ATOMIC_ACQUIRE);
+	if (sem < 0)
+		return;
+	if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL) != 0)
+		release_sem_etc(sem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+extern "C" int
+haiku_vcpu_wait_hlt(struct nvmm_cpu *vcpu,
+	bool (*has_work)(struct nvmm_cpu *, void *), void *arg)
+{
+	if (vcpu == NULL)
+		return 0;
+
+	sem_id sem = __atomic_load_n(&vcpu->hlt_sem, __ATOMIC_ACQUIRE);
+	if (sem < 0)
+		return 0;
+
+	for (;;) {
+		__atomic_store_n(&vcpu->hlt_waiting, 1, __ATOMIC_SEQ_CST);
+		if ((has_work != NULL && has_work(vcpu, arg))
+			|| haiku_signal_pending()) {
+			if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL)
+				== 0) {
+				acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, 0);
+			}
+			return haiku_signal_pending() ? EINTR : 0;
+		}
+
+		status_t st = acquire_sem_etc(sem, 1,
+			B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, 250000);
+		if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL) == 0
+			&& st != B_OK) {
+			acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, 0);
+		}
+		if (st == B_INTERRUPTED || haiku_signal_pending())
+			return EINTR;
+		if (st == B_BAD_SEM_ID)
+			return EINTR;
+		if (has_work != NULL && has_work(vcpu, arg))
+			return 0;
+	}
+}
+
+
 extern "C" int
 haiku_thread_pin()
 {
@@ -253,7 +314,8 @@ extern "C" bool
 os_return_needed()
 {
 	Thread* thread = thread_get_current_thread();
-	return thread->cpu->invoke_scheduler
+	return gKernelShutdown
+		|| thread->cpu->invoke_scheduler
 		|| (thread->flags & THREAD_FLAGS_SIGNALS_PENDING) != 0;
 }
 
@@ -1091,6 +1153,42 @@ find_device(const char* name)
 }
 
 
+typedef status_t (*shutdown_hook_reg_fn)(kernel_shutdown_hook, void*);
+static shutdown_hook_reg_fn sUnregisterShutdownHook = NULL;
+static bool sShutdownHookRegistered = false;
+
+
+static void
+nvmm_kernel_shutdown_cb(bool reboot, void* cookie)
+{
+	(void)reboot;
+	(void)cookie;
+	nvmm_shutdown_quiesce();
+}
+
+
+static void
+nvmm_try_register_shutdown_hook(void)
+{
+	elf_symbol_info regSym;
+	if (elf_lookup_kernel_symbol("register_kernel_shutdown_hook", &regSym)
+		!= B_OK || regSym.address == 0) {
+		return;
+	}
+	shutdown_hook_reg_fn regFn = (shutdown_hook_reg_fn)regSym.address;
+	elf_symbol_info unregSym;
+	shutdown_hook_reg_fn unregFn = NULL;
+	if (elf_lookup_kernel_symbol("unregister_kernel_shutdown_hook", &unregSym)
+		== B_OK && unregSym.address != 0) {
+		unregFn = (shutdown_hook_reg_fn)unregSym.address;
+	}
+	if (regFn(nvmm_kernel_shutdown_cb, NULL) == B_OK) {
+		sUnregisterShutdownHook = unregFn;
+		sShutdownHookRegistered = true;
+	}
+}
+
+
 status_t
 init_driver(void)
 {
@@ -1098,6 +1196,7 @@ init_driver(void)
 		return B_ERROR;
 
 	(void)nvmm_vtd_init();
+	nvmm_try_register_shutdown_hook();
 	TRACE_ALWAYS("nvmm: init_driver OK\n");
 	return B_OK;
 }
@@ -1107,6 +1206,11 @@ void
 uninit_driver(void)
 {
 	TRACE_ALWAYS("nvmm: uninit_driver\n");
+	if (sShutdownHookRegistered && sUnregisterShutdownHook != NULL) {
+		sUnregisterShutdownHook(nvmm_kernel_shutdown_cb, NULL);
+		sShutdownHookRegistered = false;
+		sUnregisterShutdownHook = NULL;
+	}
 	nvmm_vtd_fini();
 	nvmm_fini();
 }

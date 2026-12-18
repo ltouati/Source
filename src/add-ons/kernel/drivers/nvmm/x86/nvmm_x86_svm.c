@@ -1265,6 +1265,17 @@ svm_exit_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->reason = NVMM_VCPU_EXIT_NONE;
 }
 
+#ifdef __HAIKU__
+static bool
+svm_hlt_has_work(struct nvmm_cpu *vcpu, void *arg)
+{
+	struct svm_cpudata *cpudata = (struct svm_cpudata *)arg;
+	if (cpudata->virq_pending || cpudata->evt_pending)
+		return true;
+	return nvmm_vlapic_has_deliverable_irq(vcpu);
+}
+#endif
+
 static void
 svm_exit_hlt(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
     struct nvmm_vcpu_exit *exit)
@@ -1958,6 +1969,40 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			svm_exit_invalid(exit, vmcb->ctrl.exitcode);
 			break;
 		}
+
+#ifdef __HAIKU__
+		if (exit->reason == NVMM_VCPU_EXIT_HALTED &&
+		    vcpu->vlapic != NULL && vcpu->vlapic->present &&
+		    (vmcb->state.rflags & PSL_I) != 0) {
+			svm_vcpu_guest_misc_leave(vcpu);
+			svm_vcpu_guest_dbregs_leave(vcpu);
+			os_preempt_enable();
+
+			if (haiku_vcpu_wait_hlt(vcpu, svm_hlt_has_work,
+			    cpudata) == EINTR) {
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+				return EINTR;
+			}
+
+			os_preempt_disable();
+			hcpu = os_curcpu_number();
+			hgdt = os_curcpu_gdt();
+			svm_gtlb_catchup(vcpu, hcpu);
+			svm_htlb_catchup(vcpu, hcpu);
+			if (vcpu->hcpu_last != hcpu) {
+				svm_vmcb_cache_flush_all(vmcb);
+				cpudata->gtsc_want_update = true;
+				__atomic_store_n(&vcpu->hcpu_last, hcpu,
+				    __ATOMIC_SEQ_CST);
+			}
+			svm_tprtrap_arm(cpudata);
+			svm_vcpu_guest_dbregs_enter(vcpu);
+			svm_vcpu_guest_misc_enter(vcpu);
+
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			continue;
+		}
+#endif
 
 		/* If no reason to return to userland, keep rolling. */
 		if (os_return_needed()) {
