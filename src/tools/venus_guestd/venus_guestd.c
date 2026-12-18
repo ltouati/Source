@@ -2832,7 +2832,7 @@ open_pci_transport(struct guestd_state *g, const char *explicit_bdf)
 	const char *no_wb = getenv("RENKU_VENUS_NO_WB_SHM");
 	bool try_wb = (no_wb == NULL || no_wb[0] == '\0' || strcmp(no_wb, "0") == 0);
 	if (try_wb && shm_size >= VENUS_SHM_HEADER_SIZE && shm_size <= (512ULL << 20)) {
-		int kfd = open("/dev/renku_venus_shm", O_RDWR | O_NONBLOCK);
+		int kfd = open("/dev/renku_venus_shm", O_RDWR | O_NONBLOCK | O_CLOEXEC);
 		if (kfd >= 0) {
 			void *map = mmap(NULL, (size_t)shm_size,
 				PROT_READ | PROT_WRITE, MAP_SHARED, kfd, 0);

@@ -181,7 +181,9 @@ main(int argc, char **argv)
 			}
 			case OPT_IGD_HOST_ID: {
 				unsigned int vid = 0, did = 0;
-				if (sscanf(optarg, "%x:%x", &vid, &did) != 2 ||
+				char extra = '\0';
+				if (strchr(optarg, '-') != NULL ||
+				    sscanf(optarg, "%x:%x%c", &vid, &did, &extra) != 2 ||
 				    vid > 0xFFFFU || did > 0xFFFFU) {
 					fprintf(stderr, "gpu_microvm: invalid --igd-host-id '%s' (expected VID:DID)\n",
 						optarg);
@@ -194,7 +196,9 @@ main(int argc, char **argv)
 			}
 			case OPT_IGD_LPC_ID: {
 				unsigned int vid = 0, did = 0;
-				if (sscanf(optarg, "%x:%x", &vid, &did) != 2 ||
+				char extra = '\0';
+				if (strchr(optarg, '-') != NULL ||
+				    sscanf(optarg, "%x:%x%c", &vid, &did, &extra) != 2 ||
 				    vid > 0xFFFFU || did > 0xFFFFU) {
 					fprintf(stderr, "gpu_microvm: invalid --igd-lpc-id '%s' (expected VID:DID)\n",
 						optarg);

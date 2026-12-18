@@ -2697,6 +2697,7 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		 * Eliminates periodic userspace HLT polling (~0% idle CPU).
 		 */
 		if (exit->reason == NVMM_VCPU_EXIT_HALTED &&
+		    vcpu->hlt_sem >= 0 &&
 		    vcpu->vlapic != NULL && vcpu->vlapic->present &&
 		    (vmx_vmread(VMCS_GUEST_RFLAGS) & PSL_I) != 0) {
 			cpudata->vmcs_launched = launched;
