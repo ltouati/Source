@@ -499,8 +499,11 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 		slot->has_flr, slot->pcie_cap_off);
 
 	/* Bind device into VM's isolated Intel VT-d domain */
+	uint32_t attach_flags = 0;
+	if (pinfo.vendor_id == 0x8086U && pinfo.class_base == PCI_display)
+		attach_flags |= NVMM_VTD_ATTACH_IGD_RMRR_OK;
 	int vtd_err = nvmm_vtd_attach_device(pt->vtd_domain, args->segment,
-		args->bus, args->dev, args->func);
+		args->bus, args->dev, args->func, attach_flags);
 	if (vtd_err != 0) {
 		(void)pci->unreserve_device(args->bus, args->dev, args->func,
 			"nvmm_vfio", mach);

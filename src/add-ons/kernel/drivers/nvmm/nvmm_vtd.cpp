@@ -301,14 +301,17 @@ vtd_ensure_bus_context_table(struct vtd_unit *u, uint8_t bus)
 	struct vtd_context_entry *ctx = (struct vtd_context_entry *)va;
 
 	/*
-	 * Pre-populate every devfn on this bus with Pass-Through (TT=0b10) so
-	 * host-owned PCI devices sharing this DRHD keep full DMA access once
-	 * GCMD.TE is enabled.
+	 * Pre-populate every devfn on this bus with Pass-Through (TT=0b10) when
+	 * ECAP.PT is supported so host-owned PCI devices sharing this DRHD keep
+	 * full DMA access once GCMD.TE is enabled. Dedicated single-device DRHDs
+	 * without ECAP.PT (such as Intel IGD IOMMUs) leave other entries absent.
 	 */
-	struct vtd_context_entry pt_ent = vtd_encode_context_passthrough(
-		VTD_DOMAIN_ID_PASSTHROUGH, u->caps.aw_code);
-	for (uint32_t devfn = 0; devfn < 256; devfn++)
-		ctx[devfn] = pt_ent;
+	if (u->caps.passthrough) {
+		struct vtd_context_entry pt_ent = vtd_encode_context_passthrough(
+			VTD_DOMAIN_ID_PASSTHROUGH, u->caps.aw_code);
+		for (uint32_t devfn = 0; devfn < 256; devfn++)
+			ctx[devfn] = pt_ent;
+	}
 
 	if (!u->caps.coherent)
 		vtd_clflush_range(ctx, B_PAGE_SIZE);
@@ -326,12 +329,12 @@ vtd_ensure_bus_context_table(struct vtd_unit *u, uint8_t bus)
 
 
 static int
-vtd_enable_unit_translation(struct vtd_unit *u)
+vtd_enable_unit_translation(struct vtd_unit *u, bool dedicated_single_device)
 {
 	if (u->translation_enabled)
 		return 0;
 
-	if (!u->caps.passthrough) {
+	if (!u->caps.passthrough && !dedicated_single_device) {
 		dprintf("nvmm_vtd: unit pa=%#" B_PRIxPHYSADDR
 			" lacks ECAP.PT pass-through; refusing to enable TE safely\n",
 			u->reg_pa);
@@ -347,13 +350,17 @@ vtd_enable_unit_translation(struct vtd_unit *u)
 	}
 
 	/*
-	 * Ensure every bus 0..255 has a pass-through context table BEFORE enabling
-	 * GCMD.TE so host boot storage/USB/network DMA never faults.
+	 * When ECAP.PT is available, ensure every bus 0..255 has a pass-through
+	 * context table BEFORE enabling GCMD.TE so host boot storage/USB/network
+	 * DMA never faults. For dedicated single-device DRHDs without ECAP.PT,
+	 * the caller has already populated the single device's translated entry.
 	 */
-	for (uint32_t bus = 0; bus < 256; bus++) {
-		int err = vtd_ensure_bus_context_table(u, (uint8_t)bus);
-		if (err != 0)
-			return err;
+	if (u->caps.passthrough) {
+		for (uint32_t bus = 0; bus < 256; bus++) {
+			int err = vtd_ensure_bus_context_table(u, (uint8_t)bus);
+			if (err != 0)
+				return err;
+		}
 	}
 
 	/* Program Root Table Pointer & issue SRTP */
@@ -377,8 +384,9 @@ vtd_enable_unit_translation(struct vtd_unit *u)
 
 	u->translation_enabled = true;
 	dprintf("nvmm_vtd: enabled DMA remapping on DRHD pa=%#" B_PRIxPHYSADDR
-		" (levels=%u, coherent=%d)\n",
-		u->reg_pa, u->caps.levels, u->caps.coherent ? 1 : 0);
+		" (levels=%u, PT=%d, coherent=%d)\n",
+		u->reg_pa, u->caps.levels, u->caps.passthrough ? 1 : 0,
+		u->caps.coherent ? 1 : 0);
 	return 0;
 }
 
@@ -538,6 +546,20 @@ nvmm_vtd_init(void)
 		u->root_va = (struct vtd_root_entry *)rootVa;
 		u->present = true;
 		sUnitCount++;
+		dprintf("nvmm_vtd: DRHD[%u] seg=%u pa=%#" B_PRIxPHYSADDR
+			" flags=0x%02x scopes=%u levels=%u PT=%d C=%d SC=%d TE=%d\n",
+			i, u->segment, u->reg_pa, u->flags,
+			sDmarInfo.drhds[i].scope_count, u->caps.levels,
+			u->caps.passthrough ? 1 : 0, u->caps.coherent ? 1 : 0,
+			u->caps.snoop_control ? 1 : 0,
+			(vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GCMD_TE) ? 1 : 0);
+	}
+
+	for (uint32_t i = 0; i < sDmarInfo.rmrr_count; i++) {
+		dprintf("nvmm_vtd: RMRR[%u] seg=%u [%#" B_PRIx64 "..%#" B_PRIx64
+			"] scopes=%u\n",
+			i, sDmarInfo.rmrrs[i].segment, sDmarInfo.rmrrs[i].base_addr,
+			sDmarInfo.rmrrs[i].limit_addr, sDmarInfo.rmrrs[i].scope_count);
 	}
 
 	sVtdAvailable = (sUnitCount > 0);
@@ -779,7 +801,7 @@ nvmm_vtd_domain_flush(struct nvmm_vtd_domain *dom)
 
 extern "C" int
 nvmm_vtd_attach_device(struct nvmm_vtd_domain *dom, uint16_t segment,
-	uint8_t bus, uint8_t dev, uint8_t func)
+	uint8_t bus, uint8_t dev, uint8_t func, uint32_t flags)
 {
 	if (dom == NULL)
 		return EINVAL;
@@ -798,17 +820,34 @@ nvmm_vtd_attach_device(struct nvmm_vtd_domain *dom, uint16_t segment,
 		return ENODEV;
 	}
 	if (vtd_device_has_rmrr(&sDmarInfo, segment, bus, dev, func)) {
-		dprintf("nvmm_vtd: refusing passthrough for RMRR-bound device "
-			"%04x:%02x:%02x.%u\n", segment, bus, dev, func);
-		mutex_unlock(&sVtdLock);
-		return EPERM;
+		if ((flags & NVMM_VTD_ATTACH_IGD_RMRR_OK) == 0) {
+			dprintf("nvmm_vtd: refusing passthrough for RMRR-bound device "
+				"%04x:%02x:%02x.%u\n", segment, bus, dev, func);
+			mutex_unlock(&sVtdLock);
+			return EPERM;
+		}
+		dprintf("nvmm_vtd: allowing Intel IGD %04x:%02x:%02x.%u passthrough "
+			"with firmware RMRR exemption\n", segment, bus, dev, func);
 	}
 
 	struct vtd_unit *u = &sUnits[unitIdx];
-	int err = vtd_enable_unit_translation(u);
-	if (err != 0) {
+	bool dedicated = vtd_drhd_is_dedicated_device(&sDmarInfo.drhds[unitIdx],
+		segment, bus, dev, func);
+	if (!u->caps.passthrough && !dedicated) {
+		dprintf("nvmm_vtd: unit pa=%#" B_PRIxPHYSADDR
+			" lacks ECAP.PT and is not dedicated to %04x:%02x:%02x.%u\n",
+			u->reg_pa, segment, bus, dev, func);
 		mutex_unlock(&sVtdLock);
-		return err;
+		return ENOTSUP;
+	}
+
+	int err = 0;
+	if (u->caps.passthrough) {
+		err = vtd_enable_unit_translation(u, dedicated);
+		if (err != 0) {
+			mutex_unlock(&sVtdLock);
+			return err;
+		}
 	}
 
 	err = vtd_ensure_bus_context_table(u, bus);
@@ -829,28 +868,49 @@ nvmm_vtd_attach_device(struct nvmm_vtd_domain *dom, uint16_t segment,
 	}
 
 	/* Clear context entry first before changing domain, then flush */
-	u->ctx_va[bus][devfn].lo = 0;
-	u->ctx_va[bus][devfn].hi = 0;
-	if (!u->caps.coherent)
-		vtd_clflush_range(&u->ctx_va[bus][devfn], sizeof(u->ctx_va[bus][devfn]));
-	vtd_invalidate_context_cache(u,
-		VTD_CCMD_CIRG_DEVICE | VTD_CCMD_SID(sid)
-		| VTD_CCMD_DID(VTD_DOMAIN_ID_PASSTHROUGH));
-	vtd_invalidate_iotlb(u, VTD_IOTLB_IIRG_GLOBAL);
+	if (u->translation_enabled) {
+		u->ctx_va[bus][devfn].lo = 0;
+		u->ctx_va[bus][devfn].hi = 0;
+		if (!u->caps.coherent) {
+			vtd_clflush_range(&u->ctx_va[bus][devfn],
+				sizeof(u->ctx_va[bus][devfn]));
+		}
+		vtd_invalidate_context_cache(u,
+			VTD_CCMD_CIRG_DEVICE | VTD_CCMD_SID(sid)
+			| VTD_CCMD_DID(VTD_DOMAIN_ID_PASSTHROUGH));
+		vtd_invalidate_iotlb(u, VTD_IOTLB_IIRG_GLOBAL);
+	}
 
-	/* Install translated 2nd-level context entry pointing to VM's SLPT */
+	/* Install translated 2nd-level context entry matching dom->slpt.levels */
+	uint8_t slpt_aw = (dom->slpt.levels == 4)
+		? VTD_CTX_AW_48BIT : VTD_CTX_AW_39BIT;
 	struct vtd_context_entry ce = vtd_encode_context_translated(
-		dom->slpt.root_pa, dom->domain_id, u->caps.aw_code);
+		dom->slpt.root_pa, dom->domain_id, slpt_aw);
 	u->ctx_va[bus][devfn].hi = ce.hi;
 	asm volatile("" ::: "memory");
 	u->ctx_va[bus][devfn].lo = ce.lo;
 	if (!u->caps.coherent)
 		vtd_clflush_range(&u->ctx_va[bus][devfn], sizeof(u->ctx_va[bus][devfn]));
 
-	vtd_invalidate_context_cache(u,
-		VTD_CCMD_CIRG_DEVICE | VTD_CCMD_SID(sid) | VTD_CCMD_DID(dom->domain_id));
-	vtd_invalidate_iotlb(u,
-		VTD_IOTLB_IIRG_DOMAIN | VTD_IOTLB_DID(dom->domain_id));
+	if (!u->translation_enabled) {
+		err = vtd_enable_unit_translation(u, dedicated);
+		if (err != 0) {
+			u->ctx_va[bus][devfn].lo = 0;
+			u->ctx_va[bus][devfn].hi = 0;
+			if (!u->caps.coherent) {
+				vtd_clflush_range(&u->ctx_va[bus][devfn],
+					sizeof(u->ctx_va[bus][devfn]));
+			}
+			mutex_unlock(&sVtdLock);
+			return err;
+		}
+	} else {
+		vtd_invalidate_context_cache(u,
+			VTD_CCMD_CIRG_DEVICE | VTD_CCMD_SID(sid)
+			| VTD_CCMD_DID(dom->domain_id));
+		vtd_invalidate_iotlb(u,
+			VTD_IOTLB_IIRG_DOMAIN | VTD_IOTLB_DID(dom->domain_id));
+	}
 	u->attached_devices++;
 
 	mutex_unlock(&sVtdLock);
@@ -905,6 +965,14 @@ nvmm_vtd_detach_device(struct nvmm_vtd_domain *dom, uint16_t segment,
 
 	if (u->attached_devices > 0)
 		u->attached_devices--;
+	if (!u->caps.passthrough && u->attached_devices == 0 &&
+	    u->translation_enabled) {
+		uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS)
+			& VTD_GSTS_PRESERVE_MASK;
+		vtd_mmio_write32(u, VTD_REG_GCMD, gsts & ~VTD_GCMD_TE);
+		(void)vtd_wait_gsts(u, VTD_GCMD_TE, 0);
+		u->translation_enabled = false;
+	}
 	mutex_unlock(&sVtdLock);
 	return 0;
 }

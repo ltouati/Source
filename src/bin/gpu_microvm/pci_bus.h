@@ -18,8 +18,9 @@ extern "C" {
 
 #define PCI_CONFIG_ADDR_PORT	0xCF8U
 #define PCI_CONFIG_DATA_PORT	0xCFCU
-#define PCI_MAX_DEVICES		8U
+#define PCI_MAX_DEVICES		16U
 #define PCI_MSI_CAP_OFFSET	0x50U
+#define PCI_IGD_MSI_CAP_OFFSET	0x90U
 
 struct pci_device;
 typedef void (*pci_cfg_write_cb_t)(void *opaque, struct pci_device *pdev,
@@ -41,6 +42,7 @@ struct pci_device {
 	uint8_t config[256];
 	struct pci_bar bars[6];
 	bool has_msi;
+	uint8_t msi_cap_offset;
 	pci_cfg_write_cb_t cfg_write_cb;
 	void *cfg_opaque;
 	pthread_mutex_t lock;
@@ -59,10 +61,26 @@ struct pci_device *pci_bus_add_device(struct pci_bus *bus, uint8_t dev,
 	uint32_t class_code, uint8_t revision, uint16_t subsys_vid,
 	uint16_t subsys_id, uint8_t irq_line, uint8_t irq_pin);
 
+struct pci_device *pci_bus_find_device(struct pci_bus *bus, uint8_t bus_num,
+	uint8_t dev, uint8_t func);
+
+int pci_bus_set_host_bridge_ids(struct pci_bus *bus, uint16_t vendor_id,
+	uint16_t device_id, uint8_t revision, uint16_t subsys_vid,
+	uint16_t subsys_id);
+
+struct pci_device *pci_bus_set_lpc_bridge(struct pci_bus *bus,
+	uint16_t vendor_id, uint16_t device_id, uint8_t revision,
+	uint16_t subsys_vid, uint16_t subsys_id);
+
 int pci_device_set_bar(struct pci_device *pdev, uint8_t bar_idx,
 	uint64_t base, uint64_t size, bool is_64bit, bool prefetchable);
 
 void pci_device_enable_msi_cap(struct pci_device *pdev);
+void pci_device_enable_msi_cap_at(struct pci_device *pdev, uint8_t offset);
+void pci_device_set_config16(struct pci_device *pdev, uint8_t offset,
+	uint16_t val);
+void pci_device_set_config32(struct pci_device *pdev, uint8_t offset,
+	uint32_t val);
 void pci_device_set_cfg_write_cb(struct pci_device *pdev,
 	pci_cfg_write_cb_t cb, void *opaque);
 

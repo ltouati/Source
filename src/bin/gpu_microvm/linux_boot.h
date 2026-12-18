@@ -27,7 +27,10 @@ extern "C" {
 #define MICROVM_ACPI_MADT_GPA		0x000E0200ULL
 #define MICROVM_ACPI_FADT_GPA		0x000E0400ULL
 #define MICROVM_ACPI_DSDT_GPA		0x000E0600ULL
-#define MICROVM_ACPI_EXTRA_GPA		0x000E1000ULL	/* 124 KiB extra ACPI tables */
+#define MICROVM_ACPI_EXTRA_GPA		0x000E1000ULL	/* 108 KiB extra ACPI tables */
+#define MICROVM_IGD_OPREGION_GPA	0x000FC000ULL	/* 8 KiB Intel IGD OpRegion */
+#define MICROVM_IGD_OPREGION_SIZE	0x00002000U
+#define MICROVM_IGD_OPREGION_SIG	"IntelGraphicsMem"
 #define MICROVM_KERNEL_GPA		0x00100000ULL
 
 #define MICROVM_GDT_CODE64_SEL		0x0008U
@@ -75,6 +78,15 @@ int linux_boot_patch_vfct_bdf(uint8_t *vfct, size_t len,
 int linux_boot_add_acpi_table(uint8_t *guest_ram, uint64_t ram_size,
 	struct linux_boot_info *info,
 	const uint8_t *table, size_t table_size);
+
+/*
+ * Validate and install an Intel IGD ACPI OpRegion (signed "IntelGraphicsMem",
+ * up to MICROVM_IGD_OPREGION_SIZE bytes) at MICROVM_IGD_OPREGION_GPA inside
+ * the reserved E820 BIOS region so guest i915 can read VBT/panel config via
+ * PCI config offset 0xFC (ASLS).
+ */
+int linux_boot_install_igd_opregion(uint8_t *guest_ram, uint64_t ram_size,
+	const uint8_t *opregion, size_t opregion_size);
 
 uint8_t acpi_checksum(const void *data, size_t len);
 

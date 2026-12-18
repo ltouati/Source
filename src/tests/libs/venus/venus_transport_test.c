@@ -439,6 +439,38 @@ test_pci_and_venus_device(void)
 	assert((st.st_mode & 0777) == 0600);
 	venus_pci_dev_stop_ctrl_server(&vdev);
 
+	/* Verify Intel IGD host bridge, 00:1f.0 LPC bridge, MSI@0x90 & GGC/ASLS */
+	assert(pci_bus_set_host_bridge_ids(&bus, 0x8086U, 0x0D04U, 0x08U,
+		0x8086U, 0x0D04U) == 0);
+	assert(pci_cfg_read32(&bus, 0, 0x00) == 0x0D048086U);
+	struct pci_device *lpc = pci_bus_set_lpc_bridge(&bus, 0x8086U, 0x8C4BU,
+		0x05U, 0x8086U, 0x8C4BU);
+	assert(lpc != NULL);
+	assert(pci_cfg_read32(&bus, 0x1FU, 0x00) == 0x8C4B8086U);
+	assert((pci_cfg_read32(&bus, 0x1FU, 0x08) >> 8) == 0x060100U);
+
+	struct pci_device *igd = pci_bus_add_device(&bus, 2, 0, 0x8086U, 0x0D26U,
+		0x038000U, 0x08U, 0x106BU, 0x0115U, 12, 1);
+	assert(igd != NULL);
+	pci_device_enable_msi_cap_at(igd, PCI_IGD_MSI_CAP_OFFSET);
+	pci_device_set_config16(igd, 0x50U, 0x0200U); /* GGMS=2MB, GMS=0 */
+	pci_device_set_config32(igd, 0x5CU, 0U);      /* BDSM=0 */
+	pci_device_set_config32(igd, 0xFCU, (uint32_t)MICROVM_IGD_OPREGION_GPA);
+	assert((pci_cfg_read32(&bus, 2, 0x34) & 0xFFU) == PCI_IGD_MSI_CAP_OFFSET);
+	assert((pci_cfg_read32(&bus, 2, 0x50) & 0xFFFFU) == 0x0200U);
+	assert(pci_cfg_read32(&bus, 2, 0x5C) == 0U);
+	assert(pci_cfg_read32(&bus, 2, 0xFC) == (uint32_t)MICROVM_IGD_OPREGION_GPA);
+	/* Enable MSI at offset 0x90 and verify GGC at 0x50 is untouched */
+	pci_cfg_write32(&bus, 2, PCI_IGD_MSI_CAP_OFFSET + 4U, 0xFEE00000U);
+	pci_cfg_write32(&bus, 2, PCI_IGD_MSI_CAP_OFFSET + 8U, 0x00000000U);
+	pci_cfg_write32(&bus, 2, PCI_IGD_MSI_CAP_OFFSET + 12U, 0x00000051U);
+	pci_cfg_write32(&bus, 2, PCI_IGD_MSI_CAP_OFFSET, 0x00810005U);
+	uint64_t igd_msi_addr = 0;
+	uint32_t igd_msi_data = 0;
+	assert(pci_device_get_msi(igd, &igd_msi_addr, &igd_msi_data));
+	assert(igd_msi_addr == 0xFEE00000ULL && igd_msi_data == 0x0051U);
+	assert((pci_cfg_read32(&bus, 2, 0x50) & 0xFFFFU) == 0x0200U);
+
 	venus_pci_dev_destroy(&vdev);
 	pci_bus_destroy(&bus);
 	free(shm);
@@ -496,6 +528,18 @@ test_linux_boot_loader(void)
 	assert(pml4e0 == (MICROVM_PDPT_GPA | 0x3ULL));
 	assert(pdpte0 == (MICROVM_PD_GPA | 0x3ULL));
 	assert(pde0 == 0x83ULL);
+
+	/* Verify Intel IGD OpRegion signature validation & placement */
+	uint8_t opregion[MICROVM_IGD_OPREGION_SIZE];
+	memset(opregion, 0, sizeof(opregion));
+	assert(linux_boot_install_igd_opregion(ram, ram_size, opregion,
+		sizeof(opregion)) < 0);
+	memcpy(opregion, MICROVM_IGD_OPREGION_SIG, 16);
+	opregion[0x100] = 0xA5U;
+	assert(linux_boot_install_igd_opregion(ram, ram_size, opregion,
+		sizeof(opregion)) == 0);
+	assert(memcmp(ram + MICROVM_IGD_OPREGION_GPA, MICROVM_IGD_OPREGION_SIG, 16) == 0);
+	assert(ram[MICROVM_IGD_OPREGION_GPA + 0x100] == 0xA5U);
 
 	free(bz);
 	free(ram);

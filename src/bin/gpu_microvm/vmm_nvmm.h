@@ -38,6 +38,13 @@ struct microvm_config {
 	const char *acpi_tables[MICROVM_MAX_ACPI_TABLES];
 	bool has_vfct_bdf;
 	struct microvm_pt_bdf vfct_bdf;
+	bool has_igd_host_id;
+	uint16_t igd_host_vid;
+	uint16_t igd_host_did;
+	bool has_igd_lpc_id;
+	uint16_t igd_lpc_vid;
+	uint16_t igd_lpc_did;
+	const char *igd_opregion_path;
 	bool verbose;
 };
 

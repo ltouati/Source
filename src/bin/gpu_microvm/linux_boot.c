@@ -442,8 +442,8 @@ linux_boot_add_acpi_table(uint8_t *guest_ram, uint64_t ram_size,
 	if (cursor < MICROVM_ACPI_EXTRA_GPA)
 		cursor = MICROVM_ACPI_EXTRA_GPA;
 	uint64_t dst_gpa = (cursor + 15ULL) & ~15ULL;
-	if (dst_gpa < cursor || dst_gpa > MICROVM_KERNEL_GPA ||
-	    (uint64_t)tbl_len > MICROVM_KERNEL_GPA - dst_gpa)
+	if (dst_gpa < cursor || dst_gpa > MICROVM_IGD_OPREGION_GPA ||
+	    (uint64_t)tbl_len > MICROVM_IGD_OPREGION_GPA - dst_gpa)
 		return VENUS_ERR_NOMEM;
 
 	uint8_t *xsdt = guest_ram + MICROVM_ACPI_XSDT_GPA;
@@ -466,5 +466,25 @@ linux_boot_add_acpi_table(uint8_t *guest_ram, uint64_t ram_size,
 	xsdt[9] = acpi_checksum(xsdt, xsdt_len);
 
 	info->acpi_extra_cursor_gpa = dst_gpa + tbl_len;
+	return 0;
+}
+
+
+int
+linux_boot_install_igd_opregion(uint8_t *guest_ram, uint64_t ram_size,
+	const uint8_t *opregion, size_t opregion_size)
+{
+	if (guest_ram == NULL || opregion == NULL)
+		return VENUS_ERR_INVALID;
+	if (ram_size < MICROVM_IGD_OPREGION_GPA + MICROVM_IGD_OPREGION_SIZE)
+		return VENUS_ERR_NOMEM;
+	if (opregion_size < 256U || opregion_size > MICROVM_IGD_OPREGION_SIZE)
+		return VENUS_ERR_INVALID;
+	if (memcmp(opregion, MICROVM_IGD_OPREGION_SIG, 16) != 0)
+		return VENUS_ERR_INVALID;
+
+	uint8_t *dst = guest_ram + MICROVM_IGD_OPREGION_GPA;
+	memset(dst, 0, MICROVM_IGD_OPREGION_SIZE);
+	memcpy(dst, opregion, opregion_size);
 	return 0;
 }

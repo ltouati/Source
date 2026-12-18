@@ -51,12 +51,12 @@ read_le32(const uint8_t *p)
 }
 
 
-static struct pci_device *
-pci_find_device(struct pci_bus *bus, uint8_t bus_num, uint8_t dev,
+struct pci_device *
+pci_bus_find_device(struct pci_bus *bus, uint8_t bus_num, uint8_t dev,
 	uint8_t func)
 {
 	size_t i;
-	if (bus_num != 0)
+	if (bus == NULL || bus_num != 0)
 		return NULL;
 	for (i = 0; i < PCI_MAX_DEVICES; i++) {
 		if (bus->devices[i].present &&
@@ -65,6 +65,14 @@ pci_find_device(struct pci_bus *bus, uint8_t bus_num, uint8_t dev,
 			return &bus->devices[i];
 	}
 	return NULL;
+}
+
+
+static struct pci_device *
+pci_find_device(struct pci_bus *bus, uint8_t bus_num, uint8_t dev,
+	uint8_t func)
+{
+	return pci_bus_find_device(bus, bus_num, dev, func);
 }
 
 
@@ -135,6 +143,46 @@ pci_bus_add_device(struct pci_bus *bus, uint8_t dev, uint8_t func,
 }
 
 
+int
+pci_bus_set_host_bridge_ids(struct pci_bus *bus, uint16_t vendor_id,
+	uint16_t device_id, uint8_t revision, uint16_t subsys_vid,
+	uint16_t subsys_id)
+{
+	struct pci_device *hb = pci_bus_find_device(bus, 0, 0, 0);
+	if (hb == NULL)
+		return -2;
+	pthread_mutex_lock(&hb->lock);
+	write_le16(&hb->config[0x00], vendor_id);
+	write_le16(&hb->config[0x02], device_id);
+	hb->config[0x08] = revision;
+	write_le16(&hb->config[0x2C], subsys_vid);
+	write_le16(&hb->config[0x2E], subsys_id);
+	pthread_mutex_unlock(&hb->lock);
+	return 0;
+}
+
+
+struct pci_device *
+pci_bus_set_lpc_bridge(struct pci_bus *bus, uint16_t vendor_id,
+	uint16_t device_id, uint8_t revision, uint16_t subsys_vid,
+	uint16_t subsys_id)
+{
+	struct pci_device *lpc = pci_bus_find_device(bus, 0, 0x1FU, 0);
+	if (lpc != NULL) {
+		pthread_mutex_lock(&lpc->lock);
+		write_le16(&lpc->config[0x00], vendor_id);
+		write_le16(&lpc->config[0x02], device_id);
+		lpc->config[0x08] = revision;
+		write_le16(&lpc->config[0x2C], subsys_vid);
+		write_le16(&lpc->config[0x2E], subsys_id);
+		pthread_mutex_unlock(&lpc->lock);
+		return lpc;
+	}
+	return pci_bus_add_device(bus, 0x1FU, 0, vendor_id, device_id,
+		0x060100U, revision, subsys_vid, subsys_id, 0, 0);
+}
+
+
 static uint32_t
 pci_bar_flags(const struct pci_bar *bar)
 {
@@ -192,21 +240,54 @@ pci_device_set_bar(struct pci_device *pdev, uint8_t bar_idx,
 
 
 void
-pci_device_enable_msi_cap(struct pci_device *pdev)
+pci_device_enable_msi_cap_at(struct pci_device *pdev, uint8_t offset)
 {
-	if (pdev == NULL)
+	if (pdev == NULL || offset < 0x40U || (uint32_t)offset + 16U > 256U ||
+	    (offset & 3U) != 0)
 		return;
+	pthread_mutex_lock(&pdev->lock);
 	pdev->has_msi = true;
+	pdev->msi_cap_offset = offset;
 	uint16_t status = read_le16(&pdev->config[0x06]);
 	write_le16(&pdev->config[0x06], (uint16_t)(status | PCI_STATUS_CAP_LIST));
-	pdev->config[0x34] = PCI_MSI_CAP_OFFSET;
+	pdev->config[0x34] = offset;
 
-	pdev->config[PCI_MSI_CAP_OFFSET + 0] = PCI_CAP_ID_MSI;
-	pdev->config[PCI_MSI_CAP_OFFSET + 1] = 0x00U; /* Next cap = none */
-	write_le16(&pdev->config[PCI_MSI_CAP_OFFSET + 2], PCI_MSI_CTRL_64BIT);
-	write_le32(&pdev->config[PCI_MSI_CAP_OFFSET + 4], 0);
-	write_le32(&pdev->config[PCI_MSI_CAP_OFFSET + 8], 0);
-	write_le16(&pdev->config[PCI_MSI_CAP_OFFSET + 12], 0);
+	pdev->config[offset + 0] = PCI_CAP_ID_MSI;
+	pdev->config[offset + 1] = 0x00U; /* Next cap = none */
+	write_le16(&pdev->config[offset + 2], PCI_MSI_CTRL_64BIT);
+	write_le32(&pdev->config[offset + 4], 0);
+	write_le32(&pdev->config[offset + 8], 0);
+	write_le16(&pdev->config[offset + 12], 0);
+	pthread_mutex_unlock(&pdev->lock);
+}
+
+
+void
+pci_device_enable_msi_cap(struct pci_device *pdev)
+{
+	pci_device_enable_msi_cap_at(pdev, PCI_MSI_CAP_OFFSET);
+}
+
+
+void
+pci_device_set_config16(struct pci_device *pdev, uint8_t offset, uint16_t val)
+{
+	if (pdev == NULL || (uint32_t)offset + 2U > sizeof(pdev->config))
+		return;
+	pthread_mutex_lock(&pdev->lock);
+	write_le16(&pdev->config[offset], val);
+	pthread_mutex_unlock(&pdev->lock);
+}
+
+
+void
+pci_device_set_config32(struct pci_device *pdev, uint8_t offset, uint32_t val)
+{
+	if (pdev == NULL || (uint32_t)offset + 4U > sizeof(pdev->config))
+		return;
+	pthread_mutex_lock(&pdev->lock);
+	write_le32(&pdev->config[offset], val);
+	pthread_mutex_unlock(&pdev->lock);
 }
 
 
@@ -231,15 +312,16 @@ pci_device_get_msi(const struct pci_device *pdev,
 		return false;
 
 	pthread_mutex_lock((pthread_mutex_t *)&pdev->lock);
-	uint16_t ctrl = read_le16(&pdev->config[PCI_MSI_CAP_OFFSET + 2]);
+	uint8_t off = pdev->msi_cap_offset;
+	uint16_t ctrl = read_le16(&pdev->config[off + 2]);
 	if ((ctrl & PCI_MSI_CTRL_ENABLE) == 0) {
 		pthread_mutex_unlock((pthread_mutex_t *)&pdev->lock);
 		return false;
 	}
 
-	uint32_t lo = read_le32(&pdev->config[PCI_MSI_CAP_OFFSET + 4]);
-	uint32_t hi = read_le32(&pdev->config[PCI_MSI_CAP_OFFSET + 8]);
-	uint16_t data = read_le16(&pdev->config[PCI_MSI_CAP_OFFSET + 12]);
+	uint32_t lo = read_le32(&pdev->config[off + 4]);
+	uint32_t hi = read_le32(&pdev->config[off + 8]);
+	uint16_t data = read_le16(&pdev->config[off + 12]);
 	pthread_mutex_unlock((pthread_mutex_t *)&pdev->lock);
 
 	if (addr_out != NULL)
@@ -343,17 +425,18 @@ pci_write_config(struct pci_device *pdev, uint8_t reg, size_t size,
 		uint8_t pos = (uint8_t)(reg + i);
 		uint8_t byte_val = (uint8_t)((val >> (i * 8U)) & 0xFFU);
 		if (pdev->has_msi) {
+			uint8_t msi_off = pdev->msi_cap_offset;
 			/* Cap ID & Next Ptr at +0/+1 are read-only */
-			if (pos == PCI_MSI_CAP_OFFSET || pos == PCI_MSI_CAP_OFFSET + 1)
+			if (pos == msi_off || pos == (uint8_t)(msi_off + 1U))
 				continue;
 			/* Message Control lo byte (+2): only bit 0 (Enable) + 64-bit bit 7 */
-			if (pos == PCI_MSI_CAP_OFFSET + 2) {
+			if (pos == (uint8_t)(msi_off + 2U)) {
 				pdev->config[pos] = (uint8_t)(PCI_MSI_CTRL_64BIT
 					| (byte_val & PCI_MSI_CTRL_ENABLE));
 				continue;
 			}
 			/* Message Control hi byte (+3) is read-only 0 */
-			if (pos == PCI_MSI_CAP_OFFSET + 3)
+			if (pos == (uint8_t)(msi_off + 3U))
 				continue;
 		}
 		pdev->config[pos] = byte_val;

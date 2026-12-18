@@ -95,6 +95,8 @@ struct microvm_state {
 
 static struct microvm_state *g_vm = NULL;
 
+static uint8_t *read_entire_file(const char *path, size_t *out_size);
+
 
 static void
 handle_signal(int sig)
@@ -205,7 +207,8 @@ vm_pt_cfg_write_cb(void *opaque, struct pci_device *pdev,
 	}
 
 	/* Synchronize guest MSI programming with in-kernel hardware MSI forwarding */
-	if (reg >= PCI_MSI_CAP_OFFSET && reg < PCI_MSI_CAP_OFFSET + 16U) {
+	uint8_t msi_off = pdev->msi_cap_offset;
+	if (pdev->has_msi && reg >= msi_off && reg < msi_off + 16U) {
 		uint64_t msi_addr = 0;
 		uint32_t msi_data = 0;
 		if (pci_device_get_msi(pdev, &msi_addr, &msi_data)) {
@@ -234,6 +237,95 @@ align_up_pow2(uint64_t val, uint64_t align)
 	if (align <= 4096ULL)
 		align = 4096ULL;
 	return (val + align - 1ULL) & ~(align - 1ULL);
+}
+
+
+static void
+vm_setup_intel_igd(struct microvm_state *vm, struct microvm_pt_slot *slot,
+	const struct microvm_config *cfg)
+{
+	struct pci_device *pdev = slot->pci_dev;
+
+	if (cfg->has_igd_host_id) {
+		(void)pci_bus_set_host_bridge_ids(&vm->pci,
+			cfg->igd_host_vid, cfg->igd_host_did, 0x08U,
+			cfg->igd_host_vid, cfg->igd_host_did);
+		fprintf(stderr, "gpu_microvm: Intel IGD host bridge 00:00.0 -> %04x:%04x\n",
+			cfg->igd_host_vid, cfg->igd_host_did);
+	}
+	if (cfg->has_igd_lpc_id) {
+		if (pci_bus_set_lpc_bridge(&vm->pci,
+		    cfg->igd_lpc_vid, cfg->igd_lpc_did, 0x05U,
+		    cfg->igd_lpc_vid, cfg->igd_lpc_did) != NULL) {
+			fprintf(stderr, "gpu_microvm: Intel IGD LPC/ISA bridge 00:1f.0 -> %04x:%04x\n",
+				cfg->igd_lpc_vid, cfg->igd_lpc_did);
+		}
+	}
+
+	/*
+	 * Forward hardware GGC (offset 0x50) with stolen-memory GMS bits (7:3)
+	 * cleared so guest i915 does not touch host-owned stolen RAM, while
+	 * preserving GGMS (bits 9:8) so i915 sizes the hardware GGTT in BAR0.
+	 */
+	uint32_t raw_ggc = 0;
+	if (nvmm_pci_config_read(&vm->mach, slot->pt_handle, 0x50U, 2,
+	    &raw_ggc) == 0) {
+		uint16_t ggc = (uint16_t)(raw_ggc & ~0x00F8U);
+		pci_device_set_config16(pdev, 0x50U, ggc);
+		struct pci_device *hb = pci_bus_find_device(&vm->pci, 0, 0, 0);
+		if (hb != NULL)
+			pci_device_set_config16(hb, 0x50U, ggc);
+		fprintf(stderr, "gpu_microvm: Intel IGD GGC 0x%04x -> 0x%04x (GMS=0)\n",
+			(unsigned)(raw_ggc & 0xFFFFU), (unsigned)ggc);
+	}
+	/* Clear BDSM (Base of Data Stolen Memory) at 0x5C to match GMS=0. */
+	pci_device_set_config32(pdev, 0x5CU, 0U);
+
+	/* Forward Intel ACPI OpRegion (VBT/display config) via ASLS (0xFC). */
+	uint8_t *opregion_buf = NULL;
+	size_t opregion_sz = 0;
+	uint32_t host_asls = 0;
+	if (cfg->igd_opregion_path != NULL && cfg->igd_opregion_path[0] != '\0') {
+		opregion_buf = read_entire_file(cfg->igd_opregion_path, &opregion_sz);
+		if (opregion_buf == NULL) {
+			fprintf(stderr, "gpu_microvm: warning: failed to read --igd-opregion '%s': %s\n",
+				cfg->igd_opregion_path, strerror(errno));
+		}
+	} else if (nvmm_pci_config_read(&vm->mach, slot->pt_handle, 0xFCU, 4,
+	    &host_asls) == 0 && host_asls >= 0x10000U && (host_asls & 0xFFFU) == 0) {
+		int mem_fd = open("/dev/misc/mem", O_RDONLY);
+		if (mem_fd >= 0) {
+			opregion_buf = (uint8_t *)malloc(MICROVM_IGD_OPREGION_SIZE);
+			if (opregion_buf != NULL) {
+				ssize_t n = pread(mem_fd, opregion_buf,
+					MICROVM_IGD_OPREGION_SIZE, (off_t)host_asls);
+				if (n >= 256) {
+					opregion_sz = (size_t)n;
+				} else {
+					free(opregion_buf);
+					opregion_buf = NULL;
+				}
+			}
+			close(mem_fd);
+		}
+	}
+
+	if (opregion_buf != NULL) {
+		if (linux_boot_install_igd_opregion(vm->ram_hva, vm->ram_size,
+		    opregion_buf, opregion_sz) == 0) {
+			pci_device_set_config32(pdev, 0xFCU,
+				(uint32_t)MICROVM_IGD_OPREGION_GPA);
+			fprintf(stderr, "gpu_microvm: injected Intel IGD OpRegion "
+				"(host_asls=0x%08x size=%zu -> gpa=0x%llx)\n",
+				host_asls, opregion_sz,
+				(unsigned long long)MICROVM_IGD_OPREGION_GPA);
+		} else {
+			fprintf(stderr, "gpu_microvm: warning: Intel IGD OpRegion signature "
+				"invalid (host_asls=0x%08x size=%zu); skipping ASLS\n",
+				host_asls, opregion_sz);
+		}
+		free(opregion_buf);
+	}
 }
 
 
@@ -376,7 +468,14 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 				b++; /* Upper 32-bit half consumed by 64-bit BAR */
 		}
 
-		pci_device_enable_msi_cap(pdev);
+		bool is_intel_igd = (slot->info.vendor_id == 0x8086U &&
+			((slot->info.class_code >> 16) & 0xFFU) == 0x03U);
+		if (is_intel_igd) {
+			pci_device_enable_msi_cap_at(pdev, PCI_IGD_MSI_CAP_OFFSET);
+			vm_setup_intel_igd(vm, slot, cfg);
+		} else {
+			pci_device_enable_msi_cap(pdev);
+		}
 		pci_device_set_cfg_write_cb(pdev, vm_pt_cfg_write_cb, slot);
 		vm->pt_active_count++;
 	}
