@@ -428,7 +428,7 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 				return VENUS_ERR_INVALID;
 
 			uint64_t bar_gpa;
-			if (is_64) {
+			if (is_64 && is_prefetch) {
 				bar_gpa = align_up_pow2(next_bar64_gpa, bar->size);
 				if (bar_gpa + bar->size < bar_gpa)
 					return VENUS_ERR_INVALID;
@@ -438,7 +438,7 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 				if (bar_gpa + bar->size < bar_gpa ||
 				    bar_gpa + bar->size > VIOAPIC_BASE_GPA) {
 					fprintf(stderr,
-						"gpu_microvm: 32-bit BAR%u (size 0x%llx) exceeds "
+						"gpu_microvm: non-prefetchable BAR%u (size 0x%llx) exceeds "
 						"32-bit MMIO window\n",
 						b, (unsigned long long)bar->size);
 					return VENUS_ERR_NOMEM;
