@@ -14,9 +14,12 @@
  * shared ring and pixel arena at full hardware-coherent cached RAM speed.
  */
 
+#include <linux/anon_inodes.h>
 #include <linux/atomic.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/interrupt.h>
+#include <linux/ioctl.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -33,6 +36,18 @@
 #define RENKU_VENUS_VENDOR_ID	0x1B36U
 #define RENKU_VENUS_DEVICE_ID	0x5645U
 #define RENKU_VENUS_MAX_SHM	(512ULL << 20)
+
+#define RENKU_VENUS_IOC_MAGIC	'V'
+
+struct renku_venus_export_slice {
+	__u64 offset;	/* byte offset in /dev/renku_venus_shm (BAR2 or BAR2+BAR4) */
+	__u64 size;	/* page-aligned byte length (> 0) */
+	__u32 flags;	/* reserved, must be 0 */
+	__s32 fd;	/* out: anon_inode O_RDWR|O_CLOEXEC fd */
+};
+
+#define RENKU_VENUS_IOC_EXPORT_SLICE \
+	_IOWR(RENKU_VENUS_IOC_MAGIC, 1, struct renku_venus_export_slice)
 
 struct renku_venus_dev {
 	struct kref refcount;
@@ -195,6 +210,8 @@ renku_venus_shm_mmap(struct file *filp, struct vm_area_struct *vma)
 		return -ENODEV;
 	if (vma->vm_end <= vma->vm_start)
 		return -EINVAL;
+	if ((vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE)
+		return -EINVAL;
 	req_size = vma->vm_end - vma->vm_start;
 
 	if (vma->vm_pgoff > (ULONG_MAX >> PAGE_SHIFT))
@@ -245,6 +262,173 @@ renku_venus_shm_mmap(struct file *filp, struct vm_area_struct *vma)
 	return rc;
 }
 
+struct renku_venus_slice {
+	struct renku_venus_dev *vdev;
+	phys_addr_t phys_base;
+	size_t size;
+};
+
+static int
+renku_venus_slice_release(struct inode *inode, struct file *filp)
+{
+	struct renku_venus_slice *slice = filp->private_data;
+
+	(void)inode;
+	if (slice != NULL) {
+		kref_put(&slice->vdev->refcount, renku_venus_dev_release);
+		kfree(slice);
+		filp->private_data = NULL;
+	}
+	return 0;
+}
+
+static loff_t
+renku_venus_slice_llseek(struct file *filp, loff_t offset, int whence)
+{
+	struct renku_venus_slice *slice = filp->private_data;
+
+	if (slice == NULL)
+		return -ENODEV;
+	return fixed_size_llseek(filp, offset, whence, (loff_t)slice->size);
+}
+
+static int
+renku_venus_slice_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct renku_venus_slice *slice = filp->private_data;
+	struct renku_venus_dev *vdev;
+	unsigned long req_size;
+	unsigned long pgoff_bytes;
+	unsigned long pfn;
+	int rc;
+
+	if (slice == NULL || slice->vdev == NULL)
+		return -ENODEV;
+	if (vma->vm_end <= vma->vm_start)
+		return -EINVAL;
+	if ((vma->vm_flags & (VM_WRITE | VM_SHARED)) == VM_WRITE)
+		return -EINVAL;
+	req_size = vma->vm_end - vma->vm_start;
+
+	if (vma->vm_pgoff > (ULONG_MAX >> PAGE_SHIFT))
+		return -EINVAL;
+	pgoff_bytes = vma->vm_pgoff << PAGE_SHIFT;
+	if (pgoff_bytes >= slice->size || req_size > slice->size - pgoff_bytes)
+		return -EINVAL;
+
+	mutex_lock(&g_venus_lock);
+	vdev = slice->vdev;
+	if (atomic_read(&vdev->removed) != 0) {
+		mutex_unlock(&g_venus_lock);
+		return -ENODEV;
+	}
+	pfn = (slice->phys_base + pgoff_bytes) >> PAGE_SHIFT;
+	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
+#ifdef _PAGE_CACHE_MASK
+	vma->vm_page_prot = __pgprot(
+		(pgprot_val(vma->vm_page_prot) & ~_PAGE_CACHE_MASK)
+		| cachemode2protval(_PAGE_CACHE_MODE_WB));
+#endif
+	rc = remap_pfn_range(vma, vma->vm_start, pfn, req_size,
+		vma->vm_page_prot);
+	mutex_unlock(&g_venus_lock);
+	return rc;
+}
+
+static const struct file_operations renku_venus_slice_fops = {
+	.owner = THIS_MODULE,
+	.release = renku_venus_slice_release,
+	.llseek = renku_venus_slice_llseek,
+	.mmap = renku_venus_slice_mmap,
+};
+
+static long
+renku_venus_shm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct renku_venus_file *vf = filp->private_data;
+	struct renku_venus_dev *vdev;
+	struct renku_venus_export_slice req;
+	struct renku_venus_slice *slice;
+	phys_addr_t phys_base;
+	int fd;
+
+	if (cmd != RENKU_VENUS_IOC_EXPORT_SLICE)
+		return -ENOTTY;
+	if (vf == NULL || vf->vdev == NULL)
+		return -ENODEV;
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)) != 0)
+		return -EFAULT;
+	if (req.flags != 0 || req.size == 0 ||
+	    (req.offset & (PAGE_SIZE - 1)) != 0 ||
+	    (req.size & (PAGE_SIZE - 1)) != 0 ||
+	    req.size > RENKU_VENUS_MAX_SHM)
+		return -EINVAL;
+
+	mutex_lock(&g_venus_lock);
+	vdev = vf->vdev;
+	if (atomic_read(&vdev->removed) != 0 || vdev->bar2_size == 0) {
+		mutex_unlock(&g_venus_lock);
+		return -ENODEV;
+	}
+	if (req.offset < vdev->bar2_size) {
+		if (req.size > vdev->bar2_size - req.offset) {
+			mutex_unlock(&g_venus_lock);
+			return -EINVAL;
+		}
+		phys_base = vdev->bar2_phys + (phys_addr_t)req.offset;
+	} else if (vdev->bar4_size > 0) {
+		u64 bar4_off = req.offset - (u64)vdev->bar2_size;
+		if (bar4_off >= vdev->bar4_size ||
+		    req.size > vdev->bar4_size - bar4_off) {
+			mutex_unlock(&g_venus_lock);
+			return -EINVAL;
+		}
+		phys_base = vdev->bar4_phys + (phys_addr_t)bar4_off;
+	} else {
+		mutex_unlock(&g_venus_lock);
+		return -EINVAL;
+	}
+	kref_get(&vdev->refcount);
+	mutex_unlock(&g_venus_lock);
+
+	slice = kzalloc(sizeof(*slice), GFP_KERNEL);
+	if (slice == NULL) {
+		kref_put(&vdev->refcount, renku_venus_dev_release);
+		return -ENOMEM;
+	}
+	slice->vdev = vdev;
+	slice->phys_base = phys_base;
+	slice->size = (size_t)req.size;
+
+	struct file *file;
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		kref_put(&vdev->refcount, renku_venus_dev_release);
+		kfree(slice);
+		return fd;
+	}
+
+	file = anon_inode_getfile("renku_venus_slice", &renku_venus_slice_fops,
+		slice, O_RDWR | O_CLOEXEC);
+	if (IS_ERR(file)) {
+		put_unused_fd(fd);
+		kref_put(&vdev->refcount, renku_venus_dev_release);
+		kfree(slice);
+		return PTR_ERR(file);
+	}
+
+	req.fd = fd;
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)) != 0) {
+		put_unused_fd(fd);
+		fput(file);
+		return -EFAULT;
+	}
+
+	fd_install(fd, file);
+	return 0;
+}
+
 static const struct file_operations renku_venus_shm_fops = {
 	.owner = THIS_MODULE,
 	.open = renku_venus_shm_open,
@@ -252,6 +436,7 @@ static const struct file_operations renku_venus_shm_fops = {
 	.read = renku_venus_shm_read,
 	.poll = renku_venus_shm_poll,
 	.mmap = renku_venus_shm_mmap,
+	.unlocked_ioctl = renku_venus_shm_ioctl,
 };
 
 static int
