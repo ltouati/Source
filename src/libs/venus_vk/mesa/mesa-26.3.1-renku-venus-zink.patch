@@ -1,0 +1,307 @@
+--- a/src/egl/drivers/haiku/egl_haiku.cpp
++++ b/src/egl/drivers/haiku/egl_haiku.cpp
+@@ -43,7 +43,10 @@
+ #include "pipe/p_context.h"
+ #include "pipe/p_defines.h"
+ #include "state_tracker/st_context.h"
++#include <new>
+ #include "util/u_atomic.h"
++#include "util/u_inlines.h"
++#include "util/format/u_formats.h"
+ #include "mesa/glapi/glapi/glapi.h"
+ 
+ #include "hgl/hgl_sw_winsys.h"
+@@ -69,6 +72,7 @@
+ struct haiku_egl_display {
+    int ref_count;
+    struct hgl_display *disp;
++   bool is_zink;
+ };
+ 
+ struct haiku_egl_config {
+@@ -84,6 +88,10 @@
+    _EGLSurface base;
+    struct hgl_buffer *fb;
+    struct pipe_fence_handle *throttle_fence;
++   BBitmap *zink_bitmaps[2];
++   uint32_t zink_bmp_w;
++   uint32_t zink_bmp_h;
++   uint32_t zink_bmp_idx;
+ };
+ 
+ // #pragma mark EGLSurface
+@@ -180,6 +188,11 @@
+       if (bitmapHook != NULL)
+          bitmapHook->SetBitmap(NULL);
+ 
++      for (int i = 0; i < 2; i++) {
++         delete hgl_surf->zink_bitmaps[i];
++         hgl_surf->zink_bitmaps[i] = NULL;
++      }
++
+       hgl_destroy_st_framebuffer(hgl_surf->fb);
+       free(surf);
+    }
+@@ -189,6 +202,8 @@
+ static void
+ update_size(struct hgl_buffer *buffer)
+ {
++   if (buffer == NULL || buffer->winsysContext == NULL)
++      return;
+    uint32_t newWidth, newHeight;
+    ((BitmapHook *)buffer->winsysContext)->GetSize(newWidth, newHeight);
+    if (buffer->newWidth != newWidth || buffer->newHeight != newHeight) {
+@@ -231,8 +246,70 @@
+ 
+    // flush back buffer and swap buffers if double buffering is used
+    if (backBuffer != NULL) {
+-      screen->flush_frontbuffer(screen, st->pipe, backBuffer, 0, 0,
+-                                buffer->winsysContext, 1, NULL);
++      if (hgl_dpy->is_zink && buffer->winsysContext != NULL) {
++         if (hgl_surf->throttle_fence) {
++            screen->fence_finish(screen, NULL, hgl_surf->throttle_fence,
++                                 OS_TIMEOUT_INFINITE);
++            screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
++         }
++         uint32_t w = backBuffer->width0;
++         uint32_t h = backBuffer->height0;
++         BitmapHook *hook = (BitmapHook *)buffer->winsysContext;
++         if (w > 0 && h > 0 && w <= 16384 && h <= 16384) {
++            if (hgl_surf->zink_bmp_w != w || hgl_surf->zink_bmp_h != h ||
++                hgl_surf->zink_bitmaps[0] == NULL ||
++                hgl_surf->zink_bitmaps[1] == NULL) {
++               hook->SetBitmap(NULL);
++               for (int i = 0; i < 2; i++) {
++                  delete hgl_surf->zink_bitmaps[i];
++                  hgl_surf->zink_bitmaps[i] = new (std::nothrow) BBitmap(
++                     BRect(0, 0, (float)(w - 1), (float)(h - 1)), 0, B_RGB32);
++               }
++               hgl_surf->zink_bmp_w = w;
++               hgl_surf->zink_bmp_h = h;
++               hgl_surf->zink_bmp_idx = 0;
++            }
++            BBitmap *dst_bmp = hgl_surf->zink_bitmaps[hgl_surf->zink_bmp_idx];
++            if (dst_bmp != NULL && dst_bmp->IsValid() && dst_bmp->Bits() != NULL) {
++               struct pipe_transfer *xfer = NULL;
++               void *src_map = pipe_texture_map(st->pipe, backBuffer, 0, 0,
++                                                PIPE_MAP_READ, 0, 0, w, h, &xfer);
++               if (src_map != NULL && xfer != NULL) {
++                  uint8_t *dst_bits = (uint8_t *)dst_bmp->Bits();
++                  int32 dst_stride = dst_bmp->BytesPerRow();
++                  const uint8_t *src_bits = (const uint8_t *)src_map;
++                  size_t row_bytes = (size_t)w * 4;
++                  bool swap_rb = (backBuffer->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
++                                  backBuffer->format == PIPE_FORMAT_R8G8B8X8_UNORM ||
++                                  backBuffer->format == PIPE_FORMAT_R8G8B8A8_SRGB ||
++                                  backBuffer->format == PIPE_FORMAT_R8G8B8X8_SRGB);
++                  if (dst_stride >= (int32)row_bytes &&
++                      (size_t)dst_bmp->BitsLength() >= (size_t)dst_stride * h) {
++                     for (uint32_t y = 0; y < h; y++) {
++                        const uint8_t *sr = src_bits + (size_t)y * xfer->stride;
++                        uint8_t *dr = dst_bits + (size_t)y * (size_t)dst_stride;
++                        if (!swap_rb) {
++                           memcpy(dr, sr, row_bytes);
++                        } else {
++                           for (uint32_t x = 0; x < w; x++) {
++                              dr[x * 4 + 0] = sr[x * 4 + 2];
++                              dr[x * 4 + 1] = sr[x * 4 + 1];
++                              dr[x * 4 + 2] = sr[x * 4 + 0];
++                              dr[x * 4 + 3] = sr[x * 4 + 3];
++                           }
++                        }
++                     }
++                  }
++                  pipe_texture_unmap(st->pipe, xfer);
++                  hook->SetBitmap(dst_bmp);
++                  hgl_surf->zink_bmp_idx ^= 1U;
++               }
++            }
++         }
++      } else {
++         screen->flush_frontbuffer(screen, st->pipe, backBuffer, 0, 0,
++                                   buffer->winsysContext, 1, NULL);
++      }
+       std::swap(frontBuffer, backBuffer);
+       p_atomic_inc(&buffer->base.stamp);
+    }
+@@ -343,7 +420,24 @@
+    disp->DriverData = (void *)hgl_dpy;
+ 
+    struct sw_winsys *winsys = hgl_create_sw_winsys();
+-   struct pipe_screen *screen = sw_screen_create(winsys);
++   struct pipe_screen *screen = NULL;
++   const char *drv_env = getenv("GALLIUM_DRIVER");
++   const char *renku_gl = getenv("RENKU_VENUS_GL");
++   const char *sw_env = getenv("LIBGL_ALWAYS_SOFTWARE");
++   bool try_zink = (drv_env == NULL || drv_env[0] == '\0')
++      && (renku_gl == NULL || strcmp(renku_gl, "0") != 0)
++      && (sw_env == NULL || strcmp(sw_env, "1") != 0);
++   if (try_zink)
++      screen = sw_screen_create_named(winsys, "zink");
++   if (screen == NULL)
++      screen = sw_screen_create(winsys);
++   if (screen == NULL) {
++      free(hgl_dpy);
++      disp->DriverData = NULL;
++      return _eglError(EGL_NOT_INITIALIZED, "eglInitialize");
++   }
++   const char *sname = screen->get_name ? screen->get_name(screen) : "";
++   hgl_dpy->is_zink = (sname != NULL && strncmp(sname, "zink", 4) == 0);
+    hgl_dpy->disp = hgl_create_display(screen);
+ 
+    disp->ClientAPIs = 0;
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -135,6 +135,9 @@
+ 
+   link_for_egl += [libmesa, libgallium, libswhgl, libsthgl, libglapi]
+   deps_for_egl += [cpp.find_library('be'), driver_swrast]
++  if with_gallium_zink
++    deps_for_egl += [driver_zink, idep_xmlconfig]
++  endif
+ elif with_platform_windows
+   c_args_for_egl += [
+     '-DEGLAPI=', '-DPUBLIC='
+--- a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
++++ b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
+@@ -16,6 +16,10 @@
+ #include "softpipe/sp_public.h"
+ #endif
+ 
++#ifdef GALLIUM_ZINK
++#include "zink/zink_public.h"
++#endif
++
+ #ifdef GALLIUM_LLVMPIPE
+ #include "llvmpipe/lp_public.h"
+ #endif
+--- a/src/util/libsync.h
++++ b/src/util/libsync.h
+@@ -36,6 +36,9 @@
+ #include <string.h>
+ #include <sys/types.h>
+ #include <sys/ioctl.h>
++#ifndef _IOWR
++#define _IOWR(type, nr, size) (0xC0000000U | (((unsigned int)sizeof(size) & 0x3FFFU) << 16) | ((unsigned int)(type) << 8) | (unsigned int)(nr))
++#endif
+ #include <unistd.h>
+ #include <stdlib.h>
+ #include <time.h>
+--- a/src/util/log.c
++++ b/src/util/log.c
+@@ -150,9 +150,15 @@
+          char log_file[512];
+          int fd;
+ 
++#if DETECT_OS_HAIKU
++         snprintf(log_file, sizeof(log_file), "/tmp/mesa_%s_%d_XXXXXX", util_get_process_name(),
++                  getpid());
++         fd = mkstemp(log_file);
++#else
+          snprintf(log_file, sizeof(log_file), "/tmp/mesa_%s_%d_XXXXXX.log", util_get_process_name(),
+                   getpid());
+          fd = mkstemps(log_file, 4);
++#endif
+          if (fd >= 0)
+             fp = fdopen(fd, "w");
+       } else {
+--- a/src/virtio/vulkan/meson.build
++++ b/src/virtio/vulkan/meson.build
+@@ -124,7 +124,10 @@
+ 
+ vn_libs = []
+ 
+-if not with_platform_windows
++if host_machine.system() == 'haiku'
++  libvn_files += files('vn_renderer_renku.c')
++  vn_deps += cc.find_library('venus_transport')
++elif not with_platform_windows
+   libvn_files += files('vn_renderer_vtest.c')
+ endif
+ 
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -51,6 +51,11 @@
+ 
+ #if DETECT_OS_WINDOWS
+ #include <processthreadsapi.h>
++#elif DETECT_OS_HAIKU
++#include <OS.h>
++
++#include "drm-uapi/drm_fourcc.h"
++#include "util/libsync.h"
+ #else
+ #include <sys/syscall.h>
+ 
+@@ -648,6 +653,8 @@
+    return syscall(SYS_thr_self);
+ #elif DETECT_OS_WINDOWS
+    return GetCurrentThreadId();
++#elif DETECT_OS_HAIKU
++   return (pid_t)find_thread(NULL);
+ #else
+    return syscall(SYS_gettid);
+ #endif
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1294,6 +1294,14 @@
+ 
+    vn_tls_set_async_pipeline_create();
+    vn_wsi_flush(queue);
++#ifdef __HAIKU__
++   {
++      struct vn_queue *renku_q = vn_queue_from_handle(queue);
++      struct vn_device *renku_dev = vn_device_from_handle(
++         vk_device_to_handle(renku_q->base.vk.base.device));
++      vn_renderer_renku_sync_mapped_bos(renku_dev->renderer, true);
++   }
++#endif
+ 
+    for (uint32_t i = 0; i < submitCount; i++) {
+       struct vn_queue_submission submit = {
+@@ -1492,6 +1500,14 @@
+ 
+    vn_tls_set_async_pipeline_create();
+    vn_wsi_flush(queue);
++#ifdef __HAIKU__
++   {
++      struct vn_queue *renku_q = vn_queue_from_handle(queue);
++      struct vn_device *renku_dev = vn_device_from_handle(
++         vk_device_to_handle(renku_q->base.vk.base.device));
++      vn_renderer_renku_sync_mapped_bos(renku_dev->renderer, true);
++   }
++#endif
+ 
+    for (uint32_t i = 0; i < submitCount; i++) {
+       VkResult result = vn_queue_submit_2(
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -220,6 +220,17 @@
+                            struct vn_renderer **renderer);
+ #endif
+ 
++#ifdef __HAIKU__
++VkResult
++vn_renderer_create_renku(struct vn_instance *instance,
++                         const VkAllocationCallbacks *alloc,
++                         struct vn_renderer **renderer);
++
++void
++vn_renderer_renku_sync_mapped_bos(struct vn_renderer *renderer,
++                                  bool to_device);
++#endif
++
+ VkResult
+ vn_renderer_create_vtest(struct vn_instance *instance,
+                          const VkAllocationCallbacks *alloc,
+@@ -230,7 +241,9 @@
+                    const VkAllocationCallbacks *alloc,
+                    struct vn_renderer **renderer)
+ {
+-#ifdef HAVE_LIBDRM
++#ifdef __HAIKU__
++   return vn_renderer_create_renku(instance, alloc, renderer);
++#elif defined(HAVE_LIBDRM)
+    VkResult result;
+    if (VN_DEBUG(VTEST)) {
+       result = vn_renderer_create_vtest(instance, alloc, renderer);
