@@ -95,9 +95,14 @@ typedef uint64_t VkPipelineCache;
 #define VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER		45
 #define VK_STRUCTURE_TYPE_MEMORY_BARRIER		46
 #define VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO	1000072000
+#define VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO	1000072001
+#define VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO		1000072002
+#define VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR		1000074002
+#define VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO	1000127001
 #define VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT	1000178000
 #define VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT	1000178001
 #define VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT	0x00000080U
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT		0x00000200U
 
 #define VK_QUEUE_GRAPHICS_BIT			0x00000001U
 #define VK_QUEUE_TRANSFER_BIT			0x00000004U
@@ -107,6 +112,7 @@ typedef uint64_t VkPipelineCache;
 #define VK_IMAGE_TYPE_2D			1
 #define VK_IMAGE_VIEW_TYPE_2D			1
 #define VK_IMAGE_TILING_OPTIMAL			0
+#define VK_IMAGE_TILING_LINEAR			1
 #define VK_IMAGE_USAGE_TRANSFER_SRC_BIT		0x00000001U
 #define VK_IMAGE_USAGE_TRANSFER_DST_BIT		0x00000002U
 #define VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT	0x00000010U
@@ -115,6 +121,7 @@ typedef uint64_t VkPipelineCache;
 #define VK_SHARING_MODE_EXCLUSIVE		0
 #define VK_SAMPLE_COUNT_1_BIT			1
 #define VK_IMAGE_LAYOUT_UNDEFINED		0
+#define VK_IMAGE_LAYOUT_GENERAL			1
 #define VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL 2
 #define VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL	6
 #define VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL	7
@@ -128,6 +135,7 @@ typedef uint64_t VkPipelineCache;
 #define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x00000001U
 #define VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT	0x00000001U
 #define VK_PIPELINE_STAGE_TRANSFER_BIT		0x00001000U
+#define VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT	0x00002000U
 #define VK_PIPELINE_STAGE_HOST_BIT		0x00004000U
 #define VK_ACCESS_TRANSFER_READ_BIT		0x00000800U
 #define VK_ACCESS_TRANSFER_WRITE_BIT		0x00001000U
@@ -305,6 +313,46 @@ struct VkFenceCreateInfo {
 	int sType;
 	const void *pNext;
 	VkFlags flags;
+};
+
+struct VkExternalMemoryImageCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags handleTypes;
+};
+
+struct VkExportMemoryAllocateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags handleTypes;
+};
+
+struct VkMemoryDedicatedAllocateInfo {
+	int sType;
+	const void *pNext;
+	VkImage image;
+	VkBuffer buffer;
+};
+
+struct VkMemoryGetFdInfoKHR {
+	int sType;
+	const void *pNext;
+	VkDeviceMemory memory;
+	VkFlags handleType;
+};
+
+struct VkImageSubresource {
+	VkFlags aspectMask;
+	uint32_t mipLevel;
+	uint32_t arrayLayer;
+};
+
+struct VkSubresourceLayout {
+	VkDeviceSize offset;
+	VkDeviceSize size;
+	VkDeviceSize rowPitch;
+	VkDeviceSize arrayPitch;
+	VkDeviceSize depthPitch;
 };
 
 struct VkImageSubresourceRange {
@@ -813,9 +861,13 @@ struct vk_funcs {
 		uint32_t, const struct VkBufferImageCopy *);
 	void (*CmdBlitImage)(VkCommandBuffer, VkImage, int, VkImage, int,
 		uint32_t, const void *, int);
+	void (*GetImageSubresourceLayout)(VkDevice, VkImage,
+		const struct VkImageSubresource *, struct VkSubresourceLayout *);
 	void *(*GetDeviceProcAddr)(VkDevice, const char *);
 	VkResult (*GetMemoryHostPointerPropertiesEXT)(VkDevice, VkFlags,
 		const void *, struct VkMemoryHostPointerPropertiesEXT *);
+	VkResult (*GetMemoryFdKHR)(VkDevice, const struct VkMemoryGetFdInfoKHR *,
+		int *);
 };
 
 /* -------------------------------------------------------------------------- */
@@ -953,6 +1005,7 @@ struct guestd_state {
 	uint32_t vk_queue_family;
 	uint32_t vk_queue_flags;
 	bool vk_has_ext_mem_host;
+	bool vk_has_dmabuf_export;
 	bool vk_is_hw_gpu;
 	struct VkPhysicalDeviceProperties vk_props;
 	struct VkPhysicalDeviceMemoryProperties vk_mem_props;
@@ -1173,8 +1226,18 @@ guestd_init_vulkan(struct guestd_state *g)
 	LOAD_VK_OPT(CmdCopyBuffer);
 	LOAD_VK_OPT(CmdCopyBufferToImage);
 	LOAD_VK_OPT(CmdBlitImage);
+	LOAD_VK_OPT(GetImageSubresourceLayout);
 	LOAD_VK_OPT(GetDeviceProcAddr);
 #undef LOAD_VK_OPT
+
+	uint32_t api_ver = VK_API_VERSION_1_0;
+	VkResult (*fn_enum_inst_ver)(uint32_t *) = NULL;
+	*(void **)(&fn_enum_inst_ver) = dlsym(vk->lib, "vkEnumerateInstanceVersion");
+	if (fn_enum_inst_ver != NULL) {
+		uint32_t inst_ver = 0;
+		if (fn_enum_inst_ver(&inst_ver) == VK_SUCCESS && inst_ver >= ((1U << 22) | (1U << 12)))
+			api_ver = (1U << 22) | (1U << 12); /* Vulkan 1.1 */
+	}
 
 	struct VkApplicationInfo app;
 	memset(&app, 0, sizeof(app));
@@ -1183,7 +1246,7 @@ guestd_init_vulkan(struct guestd_state *g)
 	app.applicationVersion = 1;
 	app.pEngineName = "RenkuOS-ReverseVenus";
 	app.engineVersion = 1;
-	app.apiVersion = VK_API_VERSION_1_0;
+	app.apiVersion = api_ver;
 
 	struct VkInstanceCreateInfo ici;
 	memset(&ici, 0, sizeof(ici));
@@ -1262,8 +1325,14 @@ guestd_init_vulkan(struct guestd_state *g)
 	g->vk_is_hw_gpu = (g->vk_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
 		|| (g->vk_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
 
-	/* Probe VK_EXT_external_memory_host for zero-copy SHM DMA */
+	/* Probe optional zero-copy & DMA-BUF export device extensions */
 	g->vk_has_ext_mem_host = false;
+	g->vk_has_dmabuf_export = false;
+	bool has_ext_mem = false;
+	bool has_ext_mem_fd = false;
+	bool has_ext_mem_dmabuf = false;
+	bool has_get_mem_req2 = false;
+	bool has_dedicated_alloc = false;
 	if (vk->EnumerateDeviceExtensionProperties != NULL) {
 		uint32_t ext_cnt = 0;
 		if (vk->EnumerateDeviceExtensionProperties(g->vk_phys, NULL, &ext_cnt, NULL) == VK_SUCCESS &&
@@ -1273,16 +1342,26 @@ guestd_init_vulkan(struct guestd_state *g)
 			if (exts != NULL) {
 				if (vk->EnumerateDeviceExtensionProperties(g->vk_phys, NULL, &ext_cnt, exts) == VK_SUCCESS) {
 					for (uint32_t e = 0; e < ext_cnt; e++) {
-						if (strcmp(exts[e].extensionName, "VK_EXT_external_memory_host") == 0) {
+						if (strcmp(exts[e].extensionName, "VK_EXT_external_memory_host") == 0)
 							g->vk_has_ext_mem_host = true;
-							break;
-						}
+						else if (strcmp(exts[e].extensionName, "VK_KHR_external_memory") == 0)
+							has_ext_mem = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_external_memory_fd") == 0)
+							has_ext_mem_fd = true;
+						else if (strcmp(exts[e].extensionName, "VK_EXT_external_memory_dma_buf") == 0)
+							has_ext_mem_dmabuf = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_get_memory_requirements2") == 0)
+							has_get_mem_req2 = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_dedicated_allocation") == 0)
+							has_dedicated_alloc = true;
 					}
 				}
 				free(exts);
 			}
 		}
 	}
+	bool want_dmabuf = g->vk_is_hw_gpu && has_ext_mem_fd && has_ext_mem_dmabuf
+		&& vk->GetImageSubresourceLayout != NULL && vk->CmdBlitImage != NULL;
 
 	uint32_t qcount = 0;
 	vk->GetPhysicalDeviceQueueFamilyProperties(g->vk_phys, &qcount, NULL);
@@ -1313,10 +1392,20 @@ guestd_init_vulkan(struct guestd_state *g)
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 
-	const char *dev_exts[1];
+	const char *dev_exts[8];
 	uint32_t dev_ext_count = 0;
 	if (g->vk_has_ext_mem_host)
 		dev_exts[dev_ext_count++] = "VK_EXT_external_memory_host";
+	if (want_dmabuf) {
+		if (has_ext_mem)
+			dev_exts[dev_ext_count++] = "VK_KHR_external_memory";
+		dev_exts[dev_ext_count++] = "VK_KHR_external_memory_fd";
+		dev_exts[dev_ext_count++] = "VK_EXT_external_memory_dma_buf";
+		if (has_get_mem_req2)
+			dev_exts[dev_ext_count++] = "VK_KHR_get_memory_requirements2";
+		if (has_dedicated_alloc)
+			dev_exts[dev_ext_count++] = "VK_KHR_dedicated_allocation";
+	}
 
 	struct VkDeviceCreateInfo dci;
 	memset(&dci, 0, sizeof(dci));
@@ -1328,8 +1417,9 @@ guestd_init_vulkan(struct guestd_state *g)
 
 	if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS) {
 		if (dev_ext_count > 0) {
-			/* Retry without optional VK_EXT_external_memory_host */
+			/* Retry without optional external-memory extensions */
 			g->vk_has_ext_mem_host = false;
+			want_dmabuf = false;
 			dci.enabledExtensionCount = 0;
 			dci.ppEnabledExtensionNames = NULL;
 			if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS)
@@ -1347,6 +1437,13 @@ guestd_init_vulkan(struct guestd_state *g)
 			g->vk_has_ext_mem_host = false;
 	} else {
 		g->vk_has_ext_mem_host = false;
+	}
+
+	if (want_dmabuf && vk->GetDeviceProcAddr != NULL) {
+		*(void **)(&vk->GetMemoryFdKHR) =
+			vk->GetDeviceProcAddr(g->vk_device, "vkGetMemoryFdKHR");
+		if (vk->GetMemoryFdKHR != NULL)
+			g->vk_has_dmabuf_export = true;
 	}
 
 	vk->GetDeviceQueue(g->vk_device, g->vk_queue_family, 0, &g->vk_queue);
@@ -1380,11 +1477,12 @@ guestd_init_vulkan(struct guestd_state *g)
 	g->vk_active_slot = 0;
 
 	g->vk_ready = true;
-	fprintf(stderr, "venus_guestd: Vulkan ready on '%s' (API %u.%u.%u)\n",
+	fprintf(stderr, "venus_guestd: Vulkan ready on '%s' (API %u.%u.%u, dmabuf_export=%d)\n",
 		g->vk_props.deviceName,
 		g->vk_props.apiVersion >> 22,
 		(g->vk_props.apiVersion >> 12) & 0x3FFU,
-		g->vk_props.apiVersion & 0xFFFU);
+		g->vk_props.apiVersion & 0xFFFU,
+		g->vk_has_dmabuf_export ? 1 : 0);
 	return true;
 
 fail:
@@ -3126,17 +3224,35 @@ run_event_loop(struct guestd_state *g)
 		if (g->loopback) {
 			poll_loopback_ctrl(g, 10);
 		} else if (g->bar2_has_irq && g->bar2_fd >= 0) {
-			struct pollfd pfd;
-			pfd.fd = g->bar2_fd;
-			pfd.events = POLLIN;
-			pfd.revents = 0;
-			int prc = poll(&pfd, 1, 250);
-			if (prc > 0 && (pfd.revents & POLLIN) != 0) {
-				uint32_t seq = 0;
-				ssize_t rr = read(g->bar2_fd, &seq, sizeof(seq));
-				(void)rr;
+			struct pollfd pfds[2];
+			nfds_t nfds = 1;
+			pfds[0].fd = g->bar2_fd;
+			pfds[0].events = POLLIN;
+			pfds[0].revents = 0;
+			int drm_idx = -1;
+			if (g->kms != NULL && kms_drm_flip_pending(g->kms)) {
+				int dfd = kms_drm_event_fd(g->kms);
+				if (dfd >= 0) {
+					drm_idx = (int)nfds;
+					pfds[nfds].fd = dfd;
+					pfds[nfds].events = POLLIN;
+					pfds[nfds].revents = 0;
+					nfds++;
+				}
+			}
+			int prc = poll(pfds, nfds, 250);
+			if (prc > 0) {
+				if ((pfds[0].revents & POLLIN) != 0) {
+					uint32_t seq = 0;
+					ssize_t rr = read(g->bar2_fd, &seq, sizeof(seq));
+					(void)rr;
+				}
+				if (drm_idx >= 0 && (pfds[drm_idx].revents & POLLIN) != 0)
+					kms_drain_drm_events(g->kms, 0);
 			}
 		} else {
+			if (g->kms != NULL && kms_drm_flip_pending(g->kms))
+				kms_drain_drm_events(g->kms, 0);
 			usleep(4000);
 		}
 		venus_atomic_store_rel(&g->hdr->guest_waiting, 0);

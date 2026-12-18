@@ -33,6 +33,7 @@ VenusHWInterface::VenusHWInterface(uint32 outputIndex)
 	fBrightness(1.0f),
 	fFrameSeq(0),
 	fPageFlipping(false),
+	fPresentPaced(0),
 	fCursorUploaded(false),
 	fClientDead(0),
 	fRefreshIntervalUs(16667),
@@ -535,6 +536,13 @@ VenusHWInterface::_UpdateRefreshInterval(uint32 refreshMhz)
 status_t
 VenusHWInterface::WaitForRetrace(bigtime_t timeout)
 {
+	// One-shot handshake: if the previous frame completed a real hardware
+	// DRM VSync page flip in venus_guestd, don't sleep a second time here.
+	// Consuming the flag ensures callers that loop WaitForRetrace() without
+	// presenting fall through to timer pacing and never spin at 100% CPU.
+	if (fPageFlipping && atomic_test_and_set(&fPresentPaced, 0, 1) == 1)
+		return B_OK;
+
 	bigtime_t now = system_time();
 	bigtime_t interval = fRefreshIntervalUs > 0 ? fRefreshIntervalUs : 16667;
 	bigtime_t nextVblank = fLastPresentTime + interval;
@@ -932,10 +940,16 @@ VenusHWInterface::_PresentDirtyRect(int32 x, int32 y, uint32 w, uint32 h,
 	}
 
 	struct venus_rsp_kms_present_frame rsp;
+	memset(&rsp, 0, sizeof(rsp));
 	int rc = venus_client_kms_present_frame(fClient, &cmd, &rsp);
 	if (rc == VENUS_ERR_PIPE) {
 		_MarkClientDead();
 		return B_OK;
+	}
+	if (rc == 0) {
+		int32 paced = ((cmd.flags & VENUS_KMS_PRESENT_VSYNC) != 0
+			&& rsp.drm_flipped != 0 && rsp.used_vram_gpu != 0) ? 1 : 0;
+		atomic_set(&fPresentPaced, paced);
 	}
 	fLastPresentTime = system_time();
 	return (rc == 0) ? B_OK : B_ERROR;
