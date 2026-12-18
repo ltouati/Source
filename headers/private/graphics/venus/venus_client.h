@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "venus_protocol.h"
+#include "venus_kms_wire.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -85,6 +86,26 @@ int venus_client_present_blit(struct venus_client *client, uint32_t ctx_id,
 int venus_client_vk_exec(struct venus_client *client, uint32_t ctx_id,
 	const void *req_data, uint32_t req_size,
 	void *rsp_buf, uint32_t rsp_cap, uint32_t *out_rsp_size);
+
+/*
+ * Mode-B Single-GPU KMS display & zero-readback VRAM compositor API
+ * (used by app_server's VenusHWInterface and gpu_microvm power hooks).
+ */
+int venus_client_kms_get_config(struct venus_client *client,
+	struct venus_rsp_kms_get_config *out_cfg);
+
+int venus_client_kms_set_mode(struct venus_client *client,
+	const struct venus_cmd_kms_set_mode *cmd);
+
+int venus_client_kms_present_frame(struct venus_client *client,
+	const struct venus_cmd_kms_present_frame *cmd,
+	struct venus_rsp_kms_present_frame *out_rsp);
+
+int venus_client_kms_set_cursor(struct venus_client *client,
+	const struct venus_cmd_kms_set_cursor *cmd);
+
+int venus_client_power_state(struct venus_client *client, uint32_t command,
+	struct venus_rsp_power_state *out_rsp);
 
 #ifdef __cplusplus
 }

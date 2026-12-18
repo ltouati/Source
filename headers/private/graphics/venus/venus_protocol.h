@@ -124,6 +124,9 @@ venus_strerror(int status)
 #define VENUS_FEAT_HW_GPU		(1U << 6) /* Physical dGPU/iGPU active */
 #define VENUS_FEAT_EXT_MEM_HOST		(1U << 7) /* VK_EXT_external_memory_host */
 #define VENUS_FEAT_VK_CS_EXEC		(1U << 8) /* Reverse-Venus Vulkan CS */
+#define VENUS_FEAT_KMS_DISPLAY		(1U << 9) /* Mode-B KMS display control */
+#define VENUS_FEAT_VRAM_COMPOSITE	(1U << 10) /* Mode-B zero-readback VRAM composite */
+#define VENUS_FEAT_SUSPEND_RESUME	(1U << 11) /* Host S3/S0ix quiesce/resume */
 
 /* Default Ring Sizes (must be powers of two, page-aligned) */
 #define VENUS_SHM_HEADER_SIZE		4096U
@@ -149,6 +152,11 @@ enum venus_opcode {
 	VENUS_CMD_PRESENT_BLIT		= 0x000B,
 	VENUS_CMD_PING			= 0x000C,
 	VENUS_CMD_VK_EXEC		= 0x000D,
+	VENUS_CMD_KMS_GET_CONFIG	= 0x000E,
+	VENUS_CMD_KMS_SET_MODE		= 0x000F,
+	VENUS_CMD_KMS_PRESENT_FRAME	= 0x0010,
+	VENUS_CMD_KMS_SET_CURSOR	= 0x0011,
+	VENUS_CMD_POWER_STATE		= 0x0012,
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -158,6 +166,9 @@ enum venus_opcode {
 	VENUS_RSP_PRESENT_BLIT		= 0x800B,
 	VENUS_RSP_PONG			= 0x800C,
 	VENUS_RSP_VK_EXEC		= 0x800D,
+	VENUS_RSP_KMS_GET_CONFIG	= 0x800E,
+	VENUS_RSP_KMS_PRESENT_FRAME	= 0x8010,
+	VENUS_RSP_POWER_STATE		= 0x8012,
 
 	VENUS_EVT_FENCE_SIGNAL		= 0x9001,
 	VENUS_EVT_GUEST_SHUTDOWN	= 0x9002,

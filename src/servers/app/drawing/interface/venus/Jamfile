@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 RenkuOS Contributors
+
+SubDir HAIKU_TOP src servers app drawing interface venus ;
+
+if $(TARGET_ARCH) = x86_64 {
+	UseLibraryHeaders agg ;
+	UsePrivateHeaders app graphics interface shared system ;
+	UsePrivateSystemHeaders ;
+
+	UseHeaders [ FDirName $(HAIKU_TOP) src servers app ] ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src servers app font ] ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing Painter ] ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing Painter drawing_modes ] ;
+	UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing Painter font_support ] ;
+
+	StaticLibrary libasvenus.a :
+		VenusBuffer.cpp
+		VenusHWInterface.cpp
+	;
+}

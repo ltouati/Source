@@ -146,7 +146,10 @@ Window::Window(const BRect& frame, const char *name,
 	fUpdatingLock("window updating"),
 	fUpdatingSince(0),
 	fDeferredUpdate(kNoUpdateDeferred),
-	fUpdateFrame(0)
+	fUpdateFrame(0),
+	fHardwareOverlay3DImageId(0),
+	fHardwareOverlay3DWidth(0),
+	fHardwareOverlay3DHeight(0)
 {
 	_InitWindowStack();
 
@@ -2757,6 +2760,37 @@ WindowStack::MoveToTopLayer(Window* window)
 	return fWindowLayerOrder.MoveItem(index,
 		fWindowLayerOrder.CountItems() - 1);
 }
+
+
+void
+Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight)
+{
+	fHardwareOverlay3DImageId = imageId;
+	fHardwareOverlay3DWidth = srcWidth;
+	fHardwareOverlay3DHeight = srcHeight;
+	if (fDesktop != NULL) {
+		if (Compositor* compositor = fDesktop->GetCompositor())
+			compositor->Composite(fCompositeContentRegion);
+	}
+}
+
+
+void
+Window::ClearHardwareOverlay3D()
+{
+	if (fHardwareOverlay3DImageId == 0)
+		return;
+	fHardwareOverlay3DImageId = 0;
+	fHardwareOverlay3DWidth = 0;
+	fHardwareOverlay3DHeight = 0;
+	if (fDesktop != NULL) {
+		if (Compositor* compositor = fDesktop->GetCompositor())
+			compositor->Composite(fCompositeContentRegion);
+	}
+}
+
+
+// #pragma mark - WindowStack
 
 
 bool

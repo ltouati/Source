@@ -27,6 +27,9 @@ using std::nothrow;
 
 #ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
 #	include "AccelerantHWInterface.h"
+#	ifdef RENKU_VENUS_HWINTERFACE
+#		include "VenusHWInterface.h"
+#	endif
 #else
 #	include "ViewHWInterface.h"
 #	include "DWindowHWInterface.h"
@@ -202,6 +205,17 @@ ScreenManager::_ScanDrivers()
 	//	power and data here, and should do the scanning on our own
 
 #ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+#ifdef RENKU_VENUS_HWINTERFACE
+	// Mode-B Single-GPU KMS: try Reverse Venus microVM display first when
+	// not disabled by Safe Mode / disable_gpu_microvm, falling back cleanly
+	// to AccelerantHWInterface (UEFI GOP / VESA / native accelerant).
+	if (!VenusHWInterface::IsDisabledBySafeMode()) {
+		interface = new(nothrow) VenusHWInterface(0);
+		if (interface != NULL && _AddHWInterface(interface) != NULL)
+			return;
+	}
+#endif
+
 	bool initDrivers = true;
 	while (initDrivers) {
 		interface = new AccelerantHWInterface();

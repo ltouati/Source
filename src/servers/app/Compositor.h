@@ -133,6 +133,9 @@ private:
 									const BRegion& moved,
 									BRegion* present = NULL);
 			void				_Present(const BRegion& region);
+			void				_SyncHardware3DOverlays(
+									class HWInterface* interface,
+									RenderingBuffer* target);
 
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();

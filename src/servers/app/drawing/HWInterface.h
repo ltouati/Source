@@ -196,6 +196,26 @@ public:
 			void				CancelPendingFrame();
 	virtual	void				SetPageFlipping(bool enable) {}
 
+	// RenkuOS: direct GPU VRAM 3D overlay planes (used by Compositor on
+	// Mode-B backends such as VenusHWInterface so unobstructed 3D swapchains
+	// composite in GPU VRAM with zero host readback).
+			struct HardwareOverlay3D {
+				uint32			imageId;
+				int32			dstX;
+				int32			dstY;
+				uint32			dstW;
+				uint32			dstH;
+				uint32			srcW;
+				uint32			srcH;
+				uint32			zOrder;
+				uint32			flags;
+			};
+	virtual	bool				SupportsHardware3DOverlays() const
+									{ return false; }
+	virtual	void				SyncHardware3DOverlays(
+									const HardwareOverlay3D* overlays,
+									uint32 count) {}
+
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
 	// Adds where the cursor was and is now, while a frame was pending, to
@@ -264,6 +284,8 @@ protected:
 
 			void				_NotifyFrameBufferChanged();
 			void				_NotifyScreenChanged();
+			void				_ScreenChanged(const BRect& frame);
+			void				_WholeScreenChanged();
 
 	static	bool				_IsValidMode(const display_mode& mode);
 
@@ -324,9 +346,6 @@ protected:
 			int32				fRotation;
 
 private:
-			void				_ScreenChanged(const BRect& frame);
-			void				_WholeScreenChanged();
-
 			BList				fListeners;
 			BLocker				fListenerLock;
 				// ServerWindows add and remove listeners from their own

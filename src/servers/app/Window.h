@@ -142,6 +142,17 @@ public:
 			// GetContentRegion(), which may rebuild its cached region.
 			const BRegion&		CompositeContentRegion() const
 									{ return fCompositeContentRegion; }
+
+			// Optional GPU VRAM 3D swapchain overlay (Mode-B Reverse Venus)
+			void				SetHardwareOverlay3D(uint32 imageId,
+									uint32 srcWidth, uint32 srcHeight);
+			void				ClearHardwareOverlay3D();
+			uint32				HardwareOverlay3DImageId() const
+									{ return fHardwareOverlay3DImageId; }
+			uint32				HardwareOverlay3DWidth() const
+									{ return fHardwareOverlay3DWidth; }
+			uint32				HardwareOverlay3DHeight() const
+									{ return fHardwareOverlay3DHeight; }
 			const WindowShape&	Shape() const { return fShape; }
 			// What the client is drawing again in an update right now. Until
 			// it is done, the compositor keeps what the screen showed there,
@@ -554,6 +565,11 @@ private:
 			uint32				fUpdateFrame;
 			// See CompositeContentRegion().
 			BRegion				fCompositeContentRegion;
+
+			// Optional GPU VRAM 3D overlay metadata (kept last for ABI).
+			uint32				fHardwareOverlay3DImageId;
+			uint32				fHardwareOverlay3DWidth;
+			uint32				fHardwareOverlay3DHeight;
 };
 
 

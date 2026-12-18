@@ -24,6 +24,11 @@
 	(p)->store((v), std::memory_order_release)
 #define venus_atomic_store_seq(p, v) \
 	(p)->store((v), std::memory_order_seq_cst)
+#define venus_atomic_fetch_add_rlx(p, v) \
+	(p)->fetch_add((v), std::memory_order_relaxed)
+#define venus_atomic_cas_acq(p, exp_ptr, des) \
+	(p)->compare_exchange_weak(*(exp_ptr), (des), \
+		std::memory_order_acquire, std::memory_order_relaxed)
 #define venus_atomic_fence_seq() \
 	std::atomic_thread_fence(std::memory_order_seq_cst)
 #else
@@ -37,6 +42,11 @@
 	atomic_store_explicit((p), (v), memory_order_release)
 #define venus_atomic_store_seq(p, v) \
 	atomic_store_explicit((p), (v), memory_order_seq_cst)
+#define venus_atomic_fetch_add_rlx(p, v) \
+	atomic_fetch_add_explicit((p), (v), memory_order_relaxed)
+#define venus_atomic_cas_acq(p, exp_ptr, des) \
+	atomic_compare_exchange_weak_explicit((p), (exp_ptr), (des), \
+		memory_order_acquire, memory_order_relaxed)
 #define venus_atomic_fence_seq() \
 	atomic_thread_fence(memory_order_seq_cst)
 #endif
@@ -97,7 +107,15 @@ struct venus_shm_header {
 	VENUS_ATOMIC(uint64_t) g2h_messages;
 	uint8_t _pad5[VENUS_CACHELINE_SIZE - 40];
 
-	uint8_t _reserved[VENUS_SHM_HEADER_SIZE - (6 * VENUS_CACHELINE_SIZE)];
+	/* Cacheline 6: multi-client host coordination (Mode-B + 3D apps) */
+	VENUS_ATOMIC(uint32_t) host_ring_lock;
+	VENUS_ATOMIC(uint32_t) client_slot_mask;
+	VENUS_ATOMIC(uint32_t) next_ctx_id;
+	VENUS_ATOMIC(uint32_t) next_resource_id;
+	VENUS_ATOMIC(uint64_t) next_request_id;
+	uint8_t _pad6[VENUS_CACHELINE_SIZE - 24];
+
+	uint8_t _reserved[VENUS_SHM_HEADER_SIZE - (7 * VENUS_CACHELINE_SIZE)];
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_shm_header) == VENUS_SHM_HEADER_SIZE,
 	"venus_shm_header must be exactly 4096 bytes");

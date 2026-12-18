@@ -239,7 +239,8 @@ Compositor::ScreenTaken()
 		BAutolock _(fLock);
 	}
 
-	// The application draws to the first page.
+	// The application draws to the first page; clear any Mode-B 3D overlays.
+	fDesktop->HWInterface()->SyncHardware3DOverlays(NULL, 0);
 	fDesktop->HWInterface()->SetPageFlipping(false);
 }
 
@@ -665,6 +666,9 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	if (keep.CountRects() > 0)
 		_RestorePixels(target, keep, fSavedPixels);
 
+	if (interface->SupportsHardware3DOverlays())
+		_SyncHardware3DOverlays(interface, target);
+
 	if (present != NULL) {
 		present->Include(&changed);
 		if (changed.CountRects() > 0)
@@ -679,6 +683,90 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	// It is looked at again in the next frame. The window's own damage brings
 	// it back when it is done, and so does running out of time.
 	Composite(held);
+}
+
+
+/*!	Walks visible windows front-to-back and promotes completely unobstructed,
+	opaque, non-wobbling 3D VRAM windows into direct GPU overlay planes on
+	Mode-B backends (such as VenusHWInterface). Any window that is occluded,
+	minimizing, wobbling, translucent, or glass-blurred is omitted so the
+	composited 2D WindowBuffer handles it cleanly without bleed-through.
+*/
+void
+Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
+	RenderingBuffer* target)
+{
+	static const uint32 kMaxHardwareOverlays = 8;
+	::HWInterface::HardwareOverlay3D frontToBack[kMaxHardwareOverlays];
+	uint32 count = 0;
+
+	const BRect screenBounds((BRect)target->Bounds());
+	BRegion occluded;
+
+	// Minimizing genie-lamp snapshots float above every normal window.
+	for (size_t i = 0; i < fWobbles.size(); i++) {
+		Wobble* wobble = fWobbles[i];
+		if (wobble->isLamp && wobble->ready && !wobble->snapshot.empty())
+			occluded.Include(&wobble->area);
+	}
+
+	WindowList& windows = fDesktop->CurrentWindows();
+	int32 workspace = fDesktop->CurrentWorkspace();
+	for (Window* window = windows.LastWindow(); window != NULL;
+			window = window->PreviousWindow(workspace)) {
+		if (window->IsHidden() || !window->IsBufferReady())
+			continue;
+		if (window->TopLayerStackWindow() != window)
+			continue;
+
+		Wobble* wobble = _WobbleFor(window);
+		bool isWobbling = (wobble != NULL && wobble->ready && !wobble->flat);
+		if (wobble != NULL && wobble->isLamp && !wobble->ready)
+			continue;
+
+		uint32 imageId = window->HardwareOverlay3DImageId();
+		if (imageId != 0 && count < kMaxHardwareOverlays
+			&& !isWobbling
+			&& window->CompositeAlpha() == 255
+			&& !window->IsTransparent()
+			&& fGlass < 2) {
+			const BRegion& content = window->CompositeContentRegion();
+			if (content.CountRects() == 1) {
+				BRect dst = content.Frame();
+				if (dst.IsValid() && screenBounds.Contains(dst)
+					&& !occluded.Intersects(dst)) {
+					::HWInterface::HardwareOverlay3D& ov = frontToBack[count++];
+					ov.imageId = imageId;
+					ov.dstX = (int32)dst.left;
+					ov.dstY = (int32)dst.top;
+					ov.dstW = (uint32)(dst.IntegerWidth() + 1);
+					ov.dstH = (uint32)(dst.IntegerHeight() + 1);
+					ov.srcW = window->HardwareOverlay3DWidth();
+					ov.srcH = window->HardwareOverlay3DHeight();
+					ov.zOrder = 0;
+					ov.flags = 0;
+				}
+			}
+		}
+
+		// Record this window (and its shadow) as occluding anything behind it.
+		if (isWobbling) {
+			occluded.Include(&wobble->area);
+		} else {
+			occluded.Include(&window->CompositeRegion());
+			const WindowShape& shape = window->Shape();
+			if (shape.HasShadow())
+				occluded.Include(shape.ShadowFrame());
+		}
+	}
+
+	// Present overlays in back-to-front painter's order.
+	::HWInterface::HardwareOverlay3D ordered[kMaxHardwareOverlays];
+	for (uint32 i = 0; i < count; i++) {
+		ordered[i] = frontToBack[count - 1 - i];
+		ordered[i].zOrder = i;
+	}
+	interface->SyncHardware3DOverlays(ordered, count);
 }
 
 
