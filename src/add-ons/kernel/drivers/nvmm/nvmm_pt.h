@@ -36,8 +36,10 @@ int nvmm_vtd_domain_map_page(struct nvmm_vtd_domain *domain,
 int nvmm_vtd_domain_unmap_page(struct nvmm_vtd_domain *domain, gpaddr_t gpa);
 void nvmm_vtd_domain_flush(struct nvmm_vtd_domain *domain);
 
+#define NVMM_VTD_ATTACH_IGD_RMRR_OK	(1U << 0)
+
 int nvmm_vtd_attach_device(struct nvmm_vtd_domain *domain,
-	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
+	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func, uint32_t flags);
 int nvmm_vtd_detach_device(struct nvmm_vtd_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
 

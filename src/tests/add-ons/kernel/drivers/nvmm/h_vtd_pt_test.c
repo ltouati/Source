@@ -270,6 +270,11 @@ test_vtd_dmar_parser(void)
 	assert(vtd_find_drhd_for_device(&info, 0, 1, 0, 1) == 1);
 	assert(vtd_find_drhd_for_device(&info, 1, 0, 0, 0) == -1);
 
+	/* Dedicated single-endpoint DRHD detection for Intel IGD without ECAP.PT */
+	assert(vtd_drhd_is_dedicated_device(&info.drhds[0], 0, 0, 2, 0));
+	assert(!vtd_drhd_is_dedicated_device(&info.drhds[0], 0, 0, 3, 0));
+	assert(!vtd_drhd_is_dedicated_device(&info.drhds[1], 0, 1, 0, 0));
+
 	/* H2: RMRR detection identifies iGPU 00:02.0 but not dGPU 01:00.0 */
 	assert(vtd_device_has_rmrr(&info, 0, 0, 2, 0));
 	assert(!vtd_device_has_rmrr(&info, 0, 1, 0, 0));

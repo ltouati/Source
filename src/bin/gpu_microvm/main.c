@@ -23,8 +23,8 @@ static bool
 is_disabled_by_safemode(void)
 {
 	const char *env = getenv("RENKU_DISABLE_GPU_MICROVM");
-	if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0)
-		return true;
+	if (env != NULL && env[0] != '\0')
+		return strcmp(env, "0") != 0;
 
 #ifdef __HAIKU__
 	char buf[16];
@@ -57,6 +57,9 @@ print_usage(const char *prog)
 		"  -p, --passthrough BDF   Pass through real PCIe device (bus:dev.func, repeatable)\n"
 		"  -a, --acpi-table <path> Forward extra ACPI SDT table (e.g. AMD VFCT, repeatable)\n"
 		"      --vfct-bdf <BDF>    Guest PCI BDF to patch into forwarded VFCT table\n"
+		"      --igd-host-id V:D   Override 00:00.0 host bridge PCI ID for Intel IGD\n"
+		"      --igd-lpc-id V:D    Add 00:1f.0 ISA/LPC bridge PCI ID for Intel IGD PCH\n"
+		"      --igd-opregion <p>  Load Intel IGD ACPI OpRegion from file (default: /dev/misc/mem)\n"
 		"  -v, --verbose           Verbose exit logging\n"
 		"  -h, --help              Show this message\n"
 		"Signals:\n"
@@ -78,6 +81,9 @@ main(int argc, char **argv)
 
 	enum {
 		OPT_VFCT_BDF = 256,
+		OPT_IGD_HOST_ID,
+		OPT_IGD_LPC_ID,
+		OPT_IGD_OPREGION,
 	};
 
 	static const struct option long_opts[] = {
@@ -90,6 +96,9 @@ main(int argc, char **argv)
 		{ "passthrough", required_argument, NULL, 'p' },
 		{ "acpi-table", required_argument, NULL, 'a' },
 		{ "vfct-bdf", required_argument, NULL, OPT_VFCT_BDF },
+		{ "igd-host-id", required_argument, NULL, OPT_IGD_HOST_ID },
+		{ "igd-lpc-id", required_argument, NULL, OPT_IGD_LPC_ID },
+		{ "igd-opregion", required_argument, NULL, OPT_IGD_OPREGION },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
@@ -170,6 +179,35 @@ main(int argc, char **argv)
 				cfg.vfct_bdf.func = (uint8_t)func;
 				break;
 			}
+			case OPT_IGD_HOST_ID: {
+				unsigned int vid = 0, did = 0;
+				if (sscanf(optarg, "%x:%x", &vid, &did) != 2 ||
+				    vid > 0xFFFFU || did > 0xFFFFU) {
+					fprintf(stderr, "gpu_microvm: invalid --igd-host-id '%s' (expected VID:DID)\n",
+						optarg);
+					return 1;
+				}
+				cfg.has_igd_host_id = true;
+				cfg.igd_host_vid = (uint16_t)vid;
+				cfg.igd_host_did = (uint16_t)did;
+				break;
+			}
+			case OPT_IGD_LPC_ID: {
+				unsigned int vid = 0, did = 0;
+				if (sscanf(optarg, "%x:%x", &vid, &did) != 2 ||
+				    vid > 0xFFFFU || did > 0xFFFFU) {
+					fprintf(stderr, "gpu_microvm: invalid --igd-lpc-id '%s' (expected VID:DID)\n",
+						optarg);
+					return 1;
+				}
+				cfg.has_igd_lpc_id = true;
+				cfg.igd_lpc_vid = (uint16_t)vid;
+				cfg.igd_lpc_did = (uint16_t)did;
+				break;
+			}
+			case OPT_IGD_OPREGION:
+				cfg.igd_opregion_path = optarg;
+				break;
 			case 'v':
 				cfg.verbose = true;
 				break;
