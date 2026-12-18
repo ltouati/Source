@@ -15,6 +15,7 @@
 #define _VENUS_GUESTD_KMS_H_
 
 #include <graphics/venus/venus_kms_wire.h>
+#include <sys/ioctl.h>
 
 #ifndef VK_BUFFER_USAGE_TRANSFER_SRC_BIT
 #define VK_BUFFER_USAGE_TRANSFER_SRC_BIT 0x00000001U
@@ -94,12 +95,78 @@ struct kms_drm_connector {
 	uint32_t *encoders;
 };
 
+struct kms_drm_encoder {
+	uint32_t encoder_id;
+	uint32_t encoder_type;
+	uint32_t crtc_id;
+	uint32_t possible_crtcs;
+	uint32_t possible_clones;
+};
+
+struct kms_drm_clip_rect {
+	uint16_t x1, y1, x2, y2;
+};
+
+/* Linux DRM dumb-buffer ioctls (ABI-stable since Linux 3.0) */
+struct kms_drm_create_dumb {
+	uint32_t height;
+	uint32_t width;
+	uint32_t bpp;
+	uint32_t flags;
+	uint32_t handle;
+	uint32_t pitch;
+	uint64_t size;
+};
+
+struct kms_drm_map_dumb {
+	uint32_t handle;
+	uint32_t pad;
+	uint64_t offset;
+};
+
+struct kms_drm_destroy_dumb {
+	uint32_t handle;
+};
+
+#define KMS_DRM_IOCTL_MODE_CREATE_DUMB	_IOWR('d', 0xB2, struct kms_drm_create_dumb)
+#define KMS_DRM_IOCTL_MODE_MAP_DUMB	_IOWR('d', 0xB3, struct kms_drm_map_dumb)
+#define KMS_DRM_IOCTL_MODE_DESTROY_DUMB	_IOWR('d', 0xB4, struct kms_drm_destroy_dumb)
+
 struct kms_state {
 	bool initialized;
 	bool suspended;
 	bool drm_active;
 	int drm_fd;
 	void *drm_lib;
+
+	/* Live DRM/KMS scanout & hardware cursor state (output 0) */
+	uint32_t drm_connector_id;
+	uint32_t drm_crtc_id;
+	uint32_t drm_mode_count;
+	struct kms_drm_mode_info drm_modes[VENUS_KMS_MAX_MODES];
+	struct kms_drm_mode_info drm_cur_mode;
+	int (*fn_add_fb)(int, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t,
+		uint32_t, uint32_t *);
+	int (*fn_rm_fb)(int, uint32_t);
+	int (*fn_set_crtc)(int, uint32_t, uint32_t, uint32_t, uint32_t,
+		uint32_t *, int, struct kms_drm_mode_info *);
+	int (*fn_dirty_fb)(int, uint32_t, struct kms_drm_clip_rect *, uint32_t);
+	int (*fn_set_cursor)(int, uint32_t, uint32_t, uint32_t, uint32_t);
+	int (*fn_move_cursor)(int, uint32_t, int, int);
+
+	uint32_t drm_fb_handle;
+	uint32_t drm_fb_id;
+	uint32_t drm_fb_pitch;
+	uint64_t drm_fb_size;
+	uint8_t *drm_fb_ptr;
+	uint32_t drm_fb_w;
+	uint32_t drm_fb_h;
+	bool drm_crtc_set;
+
+	uint32_t drm_cur_handle;
+	uint32_t drm_cur_pitch;
+	uint64_t drm_cur_size;
+	uint8_t *drm_cur_ptr;
 
 	struct venus_rsp_kms_get_config cfg;
 
@@ -119,6 +186,7 @@ struct kms_state {
 	uint32_t scanout_w;
 	uint32_t scanout_h;
 	bool scanout_initialized;
+	bool vk_scanout_dirty;
 
 	/* Persistent HOST_CACHED staging buffer for dirty-rect 2D upload / test readback */
 	VkBuffer stg_buf;
@@ -211,6 +279,8 @@ guestd_kms_init(struct guestd_state *g)
 		void (*fn_free_res)(struct kms_drm_res *) = NULL;
 		struct kms_drm_connector *(*fn_get_conn)(int, uint32_t) = NULL;
 		void (*fn_free_conn)(struct kms_drm_connector *) = NULL;
+		struct kms_drm_encoder *(*fn_get_enc)(int, uint32_t) = NULL;
+		void (*fn_free_enc)(struct kms_drm_encoder *) = NULL;
 
 		*(void **)&fn_get_ver = dlsym(lib, "drmGetVersion");
 		*(void **)&fn_free_ver = dlsym(lib, "drmFreeVersion");
@@ -218,6 +288,14 @@ guestd_kms_init(struct guestd_state *g)
 		*(void **)&fn_free_res = dlsym(lib, "drmModeFreeResources");
 		*(void **)&fn_get_conn = dlsym(lib, "drmModeGetConnector");
 		*(void **)&fn_free_conn = dlsym(lib, "drmModeFreeConnector");
+		*(void **)&fn_get_enc = dlsym(lib, "drmModeGetEncoder");
+		*(void **)&fn_free_enc = dlsym(lib, "drmModeFreeEncoder");
+		*(void **)&k->fn_add_fb = dlsym(lib, "drmModeAddFB");
+		*(void **)&k->fn_rm_fb = dlsym(lib, "drmModeRmFB");
+		*(void **)&k->fn_set_crtc = dlsym(lib, "drmModeSetCrtc");
+		*(void **)&k->fn_dirty_fb = dlsym(lib, "drmModeDirtyFB");
+		*(void **)&k->fn_set_cursor = dlsym(lib, "drmModeSetCursor");
+		*(void **)&k->fn_move_cursor = dlsym(lib, "drmModeMoveCursor");
 
 		if (fn_get_res != NULL && fn_free_res != NULL &&
 		    fn_get_conn != NULL && fn_free_conn != NULL) {
@@ -271,6 +349,32 @@ guestd_kms_init(struct guestd_state *g)
 							o->modes[m].flags = (cn->modes[m].type & 0x08U) ? 1U : 0U;
 						}
 						o->current_mode = o->modes[0];
+						if (found == 0) {
+							k->drm_connector_id = cn->connector_id;
+							k->drm_mode_count = mc;
+							memcpy(k->drm_modes, cn->modes,
+								mc * sizeof(struct kms_drm_mode_info));
+							k->drm_cur_mode = k->drm_modes[0];
+							if (cn->encoder_id != 0 && fn_get_enc != NULL &&
+							    fn_free_enc != NULL) {
+								struct kms_drm_encoder *enc = fn_get_enc(fd, cn->encoder_id);
+								if (enc != NULL) {
+									if (enc->crtc_id != 0)
+										k->drm_crtc_id = enc->crtc_id;
+									else if (enc->possible_crtcs != 0 && res->count_crtcs > 0) {
+										for (int ci = 0; ci < res->count_crtcs; ci++) {
+											if ((enc->possible_crtcs & (1U << ci)) != 0) {
+												k->drm_crtc_id = res->crtcs[ci];
+												break;
+											}
+										}
+									}
+									fn_free_enc(enc);
+								}
+							}
+							if (k->drm_crtc_id == 0 && res->count_crtcs > 0)
+								k->drm_crtc_id = res->crtcs[0];
+						}
 						found++;
 					}
 					fn_free_conn(cn);
@@ -291,6 +395,11 @@ guestd_kms_init(struct guestd_state *g)
 							fn_free_ver(ver);
 						}
 					}
+					fprintf(stderr, "venus_guestd: KMS ready on '%s' output[0]='%s' %ux%u (crtc=%u conn=%u)\n",
+						k->cfg.driver_name, k->cfg.outputs[0].name,
+						k->cfg.outputs[0].current_mode.width,
+						k->cfg.outputs[0].current_mode.height,
+						k->drm_crtc_id, k->drm_connector_id);
 					break;
 				}
 				close(fd);
@@ -338,12 +447,193 @@ kms_destroy_vk_resources(struct guestd_state *g, struct kms_state *k)
 }
 
 static void
+kms_destroy_drm_scanout(struct kms_state *k)
+{
+	if (k == NULL)
+		return;
+	if (k->drm_cur_ptr != NULL && k->drm_cur_size > 0) {
+		munmap(k->drm_cur_ptr, (size_t)k->drm_cur_size);
+		k->drm_cur_ptr = NULL;
+	}
+	if (k->drm_cur_handle != 0 && k->drm_fd >= 0) {
+		if (k->fn_set_cursor != NULL && k->drm_crtc_id != 0)
+			(void)k->fn_set_cursor(k->drm_fd, k->drm_crtc_id, 0, 0, 0);
+		struct kms_drm_destroy_dumb dd;
+		dd.handle = k->drm_cur_handle;
+		(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+		k->drm_cur_handle = 0;
+	}
+	if (k->drm_fb_ptr != NULL && k->drm_fb_size > 0) {
+		munmap(k->drm_fb_ptr, (size_t)k->drm_fb_size);
+		k->drm_fb_ptr = NULL;
+	}
+	if (k->drm_fb_id != 0 && k->drm_fd >= 0 && k->fn_rm_fb != NULL) {
+		(void)k->fn_rm_fb(k->drm_fd, k->drm_fb_id);
+		k->drm_fb_id = 0;
+	}
+	if (k->drm_fb_handle != 0 && k->drm_fd >= 0) {
+		struct kms_drm_destroy_dumb dd;
+		dd.handle = k->drm_fb_handle;
+		(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+		k->drm_fb_handle = 0;
+	}
+	k->drm_fb_pitch = 0;
+	k->drm_fb_size = 0;
+	k->drm_fb_w = 0;
+	k->drm_fb_h = 0;
+	k->drm_crtc_set = false;
+}
+
+static bool
+kms_ensure_drm_scanout(struct kms_state *k)
+{
+	if (k == NULL || !k->drm_active || k->drm_fd < 0 ||
+	    k->drm_crtc_id == 0 || k->drm_connector_id == 0 ||
+	    k->fn_add_fb == NULL || k->fn_set_crtc == NULL)
+		return false;
+
+	uint32_t w = k->drm_cur_mode.hdisplay;
+	uint32_t h = k->drm_cur_mode.vdisplay;
+	if (w == 0 || h == 0)
+		return false;
+
+	if (k->drm_fb_ptr != NULL && k->drm_fb_w == w && k->drm_fb_h == h)
+		return true;
+
+	kms_destroy_drm_scanout(k);
+
+	struct kms_drm_create_dumb creq;
+	memset(&creq, 0, sizeof(creq));
+	creq.width = w;
+	creq.height = h;
+	creq.bpp = 32;
+	if (ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0)
+		return false;
+
+	uint32_t fb_id = 0;
+	if (k->fn_add_fb(k->drm_fd, w, h, 24, 32, creq.pitch,
+	    creq.handle, &fb_id) != 0) {
+		struct kms_drm_destroy_dumb dd = { creq.handle };
+		(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+		return false;
+	}
+
+	struct kms_drm_map_dumb mreq;
+	memset(&mreq, 0, sizeof(mreq));
+	mreq.handle = creq.handle;
+	if (ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+		if (k->fn_rm_fb != NULL)
+			(void)k->fn_rm_fb(k->drm_fd, fb_id);
+		struct kms_drm_destroy_dumb dd = { creq.handle };
+		(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+		return false;
+	}
+
+	void *ptr = mmap(NULL, (size_t)creq.size, PROT_READ | PROT_WRITE,
+		MAP_SHARED, k->drm_fd, (off_t)mreq.offset);
+	if (ptr == MAP_FAILED) {
+		if (k->fn_rm_fb != NULL)
+			(void)k->fn_rm_fb(k->drm_fd, fb_id);
+		struct kms_drm_destroy_dumb dd = { creq.handle };
+		(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+		return false;
+	}
+	memset(ptr, 0, (size_t)creq.size);
+
+	uint32_t conn_id = k->drm_connector_id;
+	if (k->fn_set_crtc(k->drm_fd, k->drm_crtc_id, fb_id, 0, 0,
+	    &conn_id, 1, &k->drm_cur_mode) != 0) {
+		fprintf(stderr, "venus_guestd: drmModeSetCrtc(%u, %ux%u) failed: %s\n",
+			k->drm_crtc_id, w, h, strerror(errno));
+		munmap(ptr, (size_t)creq.size);
+		if (k->fn_rm_fb != NULL)
+			(void)k->fn_rm_fb(k->drm_fd, fb_id);
+		struct kms_drm_destroy_dumb dd = { creq.handle };
+		(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+		return false;
+	}
+
+	k->drm_fb_handle = creq.handle;
+	k->drm_fb_id = fb_id;
+	k->drm_fb_pitch = creq.pitch;
+	k->drm_fb_size = creq.size;
+	k->drm_fb_ptr = (uint8_t *)ptr;
+	k->drm_fb_w = w;
+	k->drm_fb_h = h;
+	k->drm_crtc_set = true;
+	fprintf(stderr, "venus_guestd: DRM scanout active %ux%u pitch=%u fb_id=%u crtc=%u\n",
+		w, h, creq.pitch, fb_id, k->drm_crtc_id);
+	return true;
+}
+
+static void
+kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
+{
+	if (k == NULL || !k->drm_active || k->drm_fd < 0 ||
+	    k->drm_crtc_id == 0 || k->fn_set_cursor == NULL ||
+	    k->fn_move_cursor == NULL)
+		return;
+
+	if (!k->cursor_visible) {
+		(void)k->fn_set_cursor(k->drm_fd, k->drm_crtc_id, 0, 0, 0);
+		return;
+	}
+
+	if (k->drm_cur_ptr == NULL) {
+		struct kms_drm_create_dumb creq;
+		memset(&creq, 0, sizeof(creq));
+		creq.width = VENUS_KMS_MAX_CURSOR_DIM;
+		creq.height = VENUS_KMS_MAX_CURSOR_DIM;
+		creq.bpp = 32;
+		if (ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0)
+			return;
+		struct kms_drm_map_dumb mreq;
+		memset(&mreq, 0, sizeof(mreq));
+		mreq.handle = creq.handle;
+		if (ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+			struct kms_drm_destroy_dumb dd = { creq.handle };
+			(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+			return;
+		}
+		void *ptr = mmap(NULL, (size_t)creq.size, PROT_READ | PROT_WRITE,
+			MAP_SHARED, k->drm_fd, (off_t)mreq.offset);
+		if (ptr == MAP_FAILED) {
+			struct kms_drm_destroy_dumb dd = { creq.handle };
+			(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+			return;
+		}
+		k->drm_cur_handle = creq.handle;
+		k->drm_cur_pitch = creq.pitch;
+		k->drm_cur_size = creq.size;
+		k->drm_cur_ptr = (uint8_t *)ptr;
+		pixels_changed = true;
+	}
+
+	if (pixels_changed && k->cursor_w > 0 && k->cursor_h > 0) {
+		memset(k->drm_cur_ptr, 0, (size_t)k->drm_cur_size);
+		uint32_t cw = k->cursor_w <= VENUS_KMS_MAX_CURSOR_DIM ? k->cursor_w : VENUS_KMS_MAX_CURSOR_DIM;
+		uint32_t ch = k->cursor_h <= VENUS_KMS_MAX_CURSOR_DIM ? k->cursor_h : VENUS_KMS_MAX_CURSOR_DIM;
+		for (uint32_t y = 0; y < ch; y++) {
+			memcpy(k->drm_cur_ptr + (size_t)y * k->drm_cur_pitch,
+				k->cursor_pixels + (size_t)y * k->cursor_w * 4U,
+				(size_t)cw * 4U);
+		}
+		(void)k->fn_set_cursor(k->drm_fd, k->drm_crtc_id,
+			k->drm_cur_handle, VENUS_KMS_MAX_CURSOR_DIM,
+			VENUS_KMS_MAX_CURSOR_DIM);
+	}
+	(void)k->fn_move_cursor(k->drm_fd, k->drm_crtc_id,
+		k->cursor_x - k->cursor_hot_x, k->cursor_y - k->cursor_hot_y);
+}
+
+static void
 guestd_kms_destroy(struct guestd_state *g)
 {
 	struct kms_state *k = g->kms;
 	if (k == NULL)
 		return;
 	kms_destroy_vk_resources(g, k);
+	kms_destroy_drm_scanout(k);
 	if (k->drm_fd >= 0)
 		close(k->drm_fd);
 	if (k->drm_lib != NULL)
@@ -511,6 +801,8 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 			if (o->modes[i].width == cmd.width && o->modes[i].height == cmd.height &&
 			    (cmd.refresh_mhz == 0 || o->modes[i].refresh_mhz == cmd.refresh_mhz)) {
 				o->current_mode = o->modes[i];
+				if (cmd.output_id == 0 && i < g->kms->drm_mode_count)
+					g->kms->drm_cur_mode = g->kms->drm_modes[i];
 				matched = true;
 				break;
 			}
@@ -553,6 +845,7 @@ guestd_handle_kms_set_cursor(struct guestd_state *g, const struct venus_msg_head
 	k->cursor_y = cmd.y;
 	k->cursor_hot_x = cmd.hot_x;
 	k->cursor_hot_y = cmd.hot_y;
+	bool pixels_changed = false;
 	if (cmd.cursor_resource_id != 0 && cmd.width > 0 && cmd.height > 0 &&
 	    cmd.width <= VENUS_KMS_MAX_CURSOR_DIM && cmd.height <= VENUS_KMS_MAX_CURSOR_DIM) {
 		uint64_t cbytes = (uint64_t)cmd.width * (uint64_t)cmd.height * 4ULL;
@@ -563,7 +856,10 @@ guestd_handle_kms_set_cursor(struct guestd_state *g, const struct venus_msg_head
 		memcpy(k->cursor_pixels, g->shm_base + cmd.cursor_shm_offset, (size_t)cbytes);
 		k->cursor_w = cmd.width;
 		k->cursor_h = cmd.height;
+		pixels_changed = true;
 	}
+	if (k->drm_active && cmd.output_id == 0)
+		kms_update_drm_cursor(k, pixels_changed);
 	send_generic_reply(g, req, VENUS_OK);
 }
 
@@ -614,11 +910,53 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 	uint32_t overlays_done = 0;
 	uint32_t used_gpu = 0;
 	uint32_t crc = 0;
+	bool drm_flipped = false;
 
-	if (kms_ensure_vk_targets(g, k, cmd.desktop_width, cmd.desktop_height)) {
-		struct vk_funcs *vk = &g->vk;
-		/* If scanout image was just allocated, upload the full 2D desktop once */
+	bool drm_ready = (k->drm_active && cmd.output_id == 0)
+		? kms_ensure_drm_scanout(k) : false;
+	bool want_readback_to_drm = (drm_ready && cmd.overlay_count > 0);
+
+	/*
+	 * Fast direct 2D scanout path when real DRM/KMS is active and no 3D
+	 * VRAM overlays need compositing: blit the dirty rect straight from
+	 * WB BAR2 SHM into the active DRM scanout framebuffer (zero GPU wait).
+	 */
+	if (drm_ready && cmd.overlay_count == 0 &&
+	    (cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) == 0) {
 		if (!k->scanout_initialized) {
+			dx = 0; dy = 0;
+			dw = cmd.desktop_width;
+			dh = cmd.desktop_height;
+		}
+		uint32_t copy_w = dw;
+		uint32_t copy_h = dh;
+		if (dx < k->drm_fb_w && dy < k->drm_fb_h) {
+			if (copy_w > k->drm_fb_w - dx)
+				copy_w = k->drm_fb_w - dx;
+			if (copy_h > k->drm_fb_h - dy)
+				copy_h = k->drm_fb_h - dy;
+			const uint8_t *shm_src = g->shm_base + cmd.desktop_shm_offset;
+			for (uint32_t y = 0; y < copy_h; y++) {
+				memcpy(k->drm_fb_ptr + (size_t)(dy + y) * k->drm_fb_pitch + (size_t)dx * 4U,
+					shm_src + (size_t)(dy + y) * cmd.desktop_stride + (size_t)dx * 4U,
+					(size_t)copy_w * 4U);
+			}
+			if (k->fn_dirty_fb != NULL) {
+				struct kms_drm_clip_rect clip;
+				clip.x1 = (uint16_t)dx;
+				clip.y1 = (uint16_t)dy;
+				clip.x2 = (uint16_t)(dx + copy_w);
+				clip.y2 = (uint16_t)(dy + copy_h);
+				(void)k->fn_dirty_fb(k->drm_fd, k->drm_fb_id, &clip, 1);
+			}
+			drm_flipped = true;
+		}
+		k->scanout_initialized = true;
+		k->vk_scanout_dirty = true;
+	} else if (kms_ensure_vk_targets(g, k, cmd.desktop_width, cmd.desktop_height)) {
+		struct vk_funcs *vk = &g->vk;
+		/* If scanout image was just allocated or skipped by 2D fast path, upload full 2D desktop */
+		if (!k->scanout_initialized || k->vk_scanout_dirty) {
 			dx = 0; dy = 0;
 			dw = cmd.desktop_width;
 			dh = cmd.desktop_height;
@@ -746,8 +1084,9 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 
-			/* Optional verification readback (never performed in normal Mode-B scanout) */
-			if ((cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) != 0) {
+			/* Optional verification readback or DRM dumb-buffer scanout transfer */
+			if ((cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) != 0 ||
+			    want_readback_to_drm) {
 				struct VkBufferImageCopy rb;
 				memset(&rb, 0, sizeof(rb));
 				rb.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -766,7 +1105,23 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 
 		if (vr == VK_SUCCESS) {
 			k->scanout_initialized = true;
+			k->vk_scanout_dirty = false;
 			used_gpu = 1U;
+			if (want_readback_to_drm && k->stg_ptr != NULL && k->drm_fb_ptr != NULL) {
+				uint32_t copy_w = cmd.desktop_width < k->drm_fb_w ? cmd.desktop_width : k->drm_fb_w;
+				uint32_t copy_h = cmd.desktop_height < k->drm_fb_h ? cmd.desktop_height : k->drm_fb_h;
+				const uint8_t *src = (const uint8_t *)k->stg_ptr;
+				for (uint32_t y = 0; y < copy_h; y++) {
+					memcpy(k->drm_fb_ptr + (size_t)y * k->drm_fb_pitch,
+						src + (size_t)y * cmd.desktop_width * 4U,
+						(size_t)copy_w * 4U);
+				}
+				if (k->fn_dirty_fb != NULL) {
+					struct kms_drm_clip_rect clip = { 0, 0, (uint16_t)copy_w, (uint16_t)copy_h };
+					(void)k->fn_dirty_fb(k->drm_fd, k->drm_fb_id, &clip, 1);
+				}
+				drm_flipped = true;
+			}
 			if ((cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) != 0) {
 				VkDeviceSize fb_bytes = (VkDeviceSize)cmd.desktop_width
 					* (VkDeviceSize)cmd.desktop_height * 4ULL;
@@ -796,7 +1151,7 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 	rsp.composited_crc32 = crc;
 	rsp.overlays_composited = overlays_done;
 	rsp.used_vram_gpu = used_gpu;
-	rsp.drm_flipped = k->drm_active ? 1U : 0U;
+	rsp.drm_flipped = (drm_flipped || k->drm_active) ? 1U : 0U;
 
 	guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 }

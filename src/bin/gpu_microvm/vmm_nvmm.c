@@ -292,21 +292,30 @@ vm_setup_intel_igd(struct microvm_state *vm, struct microvm_pt_slot *slot,
 				cfg->igd_opregion_path, strerror(errno));
 		}
 	} else if (nvmm_pci_config_read(&vm->mach, slot->pt_handle, 0xFCU, 4,
-	    &host_asls) == 0 && host_asls >= 0x10000U && (host_asls & 0xFFFU) == 0) {
-		int mem_fd = open("/dev/misc/mem", O_RDONLY);
-		if (mem_fd >= 0) {
-			opregion_buf = (uint8_t *)malloc(MICROVM_IGD_OPREGION_SIZE);
-			if (opregion_buf != NULL) {
-				ssize_t n = pread(mem_fd, opregion_buf,
-					MICROVM_IGD_OPREGION_SIZE, (off_t)host_asls);
-				if (n >= 256) {
-					opregion_sz = (size_t)n;
-				} else {
-					free(opregion_buf);
-					opregion_buf = NULL;
+	    &host_asls) == 0) {
+		fprintf(stderr, "gpu_microvm: Intel IGD host ASLS=0x%08x\n", host_asls);
+		if (host_asls >= 0x10000U && host_asls != 0xFFFFFFFFU) {
+			int mem_fd = open("/dev/misc/mem", O_RDONLY);
+			if (mem_fd >= 0) {
+				opregion_buf = (uint8_t *)malloc(MICROVM_IGD_OPREGION_SIZE);
+				if (opregion_buf != NULL) {
+					ssize_t n = pread(mem_fd, opregion_buf,
+						MICROVM_IGD_OPREGION_SIZE, (off_t)host_asls);
+					if (n >= 256) {
+						opregion_sz = (size_t)n;
+					} else {
+						fprintf(stderr,
+							"gpu_microvm: warning: pread(/dev/misc/mem, 0x%08x) -> %zd (%s)\n",
+							host_asls, n, strerror(errno));
+						free(opregion_buf);
+						opregion_buf = NULL;
+					}
 				}
+				close(mem_fd);
+			} else {
+				fprintf(stderr, "gpu_microvm: warning: open(/dev/misc/mem) failed: %s\n",
+					strerror(errno));
 			}
-			close(mem_fd);
 		}
 	}
 
