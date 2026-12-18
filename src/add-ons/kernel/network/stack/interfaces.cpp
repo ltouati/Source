@@ -20,6 +20,7 @@
 
 #include <net_device.h>
 #include <NetUtilities.h>
+#include <team.h>
 
 #include "device_interfaces.h"
 #include "domains.h"
@@ -749,7 +750,7 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 	switch (option) {
 		case SIOCSIFFLAGS:
 		{
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (length != sizeof(ifreq))
 				return B_BAD_VALUE;
@@ -785,7 +786,7 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 
 		case B_SOCKET_SET_ALIAS:
 		{
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (length != sizeof(ifaliasreq))
 				return B_BAD_VALUE;
@@ -870,7 +871,7 @@ Interface::Control(net_domain* domain, int32 option, ifreq& request,
 		case SIOCSIFDSTADDR:
 		case SIOCDIFADDR:
 		{
-			if (geteuid() != 0)
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 			if (length != sizeof(ifreq))
 				return B_BAD_VALUE;
@@ -1123,8 +1124,11 @@ Interface::_SetUp()
 		}
 	}
 
-	// Add default routes for the existing addresses
+	// Add default routes for the existing addresses. Hold the interface
+	// lock while setting IFF_UP so a concurrent runtime-added address
+	// cannot slip between the address walk and the flag update.
 
+	RecursiveLocker interfaceLocker(fLock);
 	AddressList::Iterator addressIterator = fAddresses.GetIterator();
 	while (InterfaceAddress* address = addressIterator.Next()) {
 		address->AddDefaultRoutes(SIOCSIFADDR);
@@ -1341,9 +1345,17 @@ add_interface_address(Interface* interface, net_domain_private* domain,
 		if (status != B_OK)
 			interface->RemoveAddress(address);
 	}
-	if (status == B_OK)
+	if (status == B_OK) {
+		// The change address chain does not handle SIOCAIFADDR, so the
+		// default routes for a runtime-added address would never be created
+		// once the interface is already up. While it is down,
+		// Interface::_SetUp() creates them instead; adding them here as well
+		// would leave routes to
+		// a down interface, and removing that interface would not clean them up.
+		if ((interface->flags & IFF_UP) != 0)
+			address->AddDefaultRoutes(SIOCSIFADDR);
 		notify_interface_changed(interface);
-	else
+	} else
 		delete address;
 
 	return status;

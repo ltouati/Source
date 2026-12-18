@@ -175,9 +175,18 @@ test_register_addresses_and_bitfields()
 	CHECK((func & PIPE_DDI_PHSYNC) != 0 && (func & PIPE_DDI_PVSYNC) != 0);
 	CHECK(hsw_ddi_buf_ctl(DDI_BUF_PORT_REVERSAL | 0xdead, true)
 		== ((uint32)DDI_BUF_CTL_ENABLE | DDI_BUF_TRANS_SELECT(9) | DDI_BUF_PORT_REVERSAL));
-	CHECK(hsw_select_wrpll(0, 0) == 0
-		&& hsw_select_wrpll(HSW_WRPLL_ENABLE, 0) == 1
-		&& hsw_select_wrpll(HSW_WRPLL_ENABLE, HSW_WRPLL_ENABLE) == 0);
+
+	mock_mmio wrpllMmio;
+	hsw_mmio_ops wrpllOps;
+	init_mock_mmio(wrpllMmio, wrpllOps);
+	uint32 pll = 99;
+	CHECK(hsw_select_wrpll(&wrpllOps, 3, &pll) == B_OK && pll == 0);
+	reg_slot(wrpllMmio, HSW_WRPLL_CTL1_REG) = HSW_WRPLL_ENABLE;
+	CHECK(hsw_select_wrpll(&wrpllOps, 3, &pll) == B_OK && pll == 1);
+	reg_slot(wrpllMmio, HSW_WRPLL_CTL2_REG) = HSW_WRPLL_ENABLE;
+	CHECK(hsw_select_wrpll(&wrpllOps, 3, &pll) == B_BUSY);
+	reg_slot(wrpllMmio, hsw_port_clk_sel_reg(3)) = HSW_PORT_CLK_SEL_WRPLL2;
+	CHECK(hsw_select_wrpll(&wrpllOps, 3, &pll) == B_OK && pll == 1);
 }
 
 static void

@@ -499,6 +499,18 @@ TCPEndpoint::~TCPEndpoint()
 	gStackModule->cancel_timer(&fTimeWaitTimer);
 	T(TimerSet(this, "time-wait", -1));
 
+	// Only a connection that was never accepted can still be open here: its
+	// listening socket was closed, or had its backlog reduced. Reset it, or
+	// the peer would wait on it forever. In SYNCHRONIZE_RECEIVED, the peer may
+	// already be connected, too.
+	if (fState == SYNCHRONIZE_RECEIVED || fState == ESTABLISHED
+		|| fState == FINISH_RECEIVED) {
+		fState = CLOSED;
+		T(State(this));
+		fSendNext = fSendMax;
+		_SendReset(true);
+	}
+
 	if (fManager != NULL) {
 		fManager->Unbind(this);
 		put_endpoint_manager(fManager);
@@ -626,10 +638,11 @@ TCPEndpoint::Free()
 	if (fState <= SYNCHRONIZE_SENT)
 		return;
 
-	fFlags |= FLAG_CLOSED;
 	if ((fFlags & FLAG_DELETE_ON_CLOSE) == 0) {
-		// we'll be freed later when the 2MSL timer expires
+		// we'll be freed later when the 2MSL timer expires; FLAG_CLOSED stands
+		// for this reference, whoever releases it has to clear the flag
 		gSocketModule->acquire_socket(socket);
+		fFlags |= FLAG_CLOSED;
 
 		// we are only interested in the timer, not in changing state
 		_EnterTimeWait();
@@ -856,8 +869,12 @@ TCPEndpoint::Shutdown(int direction)
 	TRACE("Shutdown(%i)", direction);
 	T(APICall(this, "shutdown"));
 
-	if (direction == SHUT_RD || direction == SHUT_RDWR)
+	if (direction == SHUT_RD || direction == SHUT_RDWR) {
 		fFlags |= FLAG_NO_RECEIVE;
+		// Wake anyone waiting to read: recv() now returns the end of the
+		// stream, and select() and poll() report the socket readable.
+		_NotifyReader();
+	}
 
 	if (direction == SHUT_WR || direction == SHUT_RDWR) {
 		// TODO: That's not correct. After read/write shutting down the socket
@@ -1164,7 +1181,7 @@ TCPEndpoint::SetReceiveBufferSize(size_t length)
 status_t
 TCPEndpoint::GetOption(int option, void* _value, int* _length)
 {
-	if (*_length != sizeof(int))
+	if (*_length < (int)sizeof(int))
 		return B_BAD_VALUE;
 
 	int* value = (int*)_value;
@@ -1175,10 +1192,12 @@ TCPEndpoint::GetOption(int option, void* _value, int* _length)
 				*value = 1;
 			else
 				*value = 0;
+			*_length = sizeof(int);
 			return B_OK;
 
 		case TCP_MAXSEG:
 			*value = fReceiveMaxSegmentSize;
+			*_length = sizeof(int);
 			return B_OK;
 
 		default:
@@ -1600,6 +1619,10 @@ TCPEndpoint::_AvailableData() const
 
 	ssize_t availableData = fReceiveQueue.Available();
 
+	// Reading was shut down: once the queue is empty, that is the end of
+	// the stream, also on an accepted socket (which has no FLAG_CAN_NOTIFY).
+	if (availableData == 0 && (fFlags & FLAG_NO_RECEIVE) != 0)
+		return ESHUTDOWN;
 	if (availableData == 0 && !_ShouldReceive() && (fFlags & FLAG_CAN_NOTIFY) != 0)
 		return ENOTCONN;
 	if (availableData == 0 && (fState == FINISH_RECEIVED || fState == WAIT_FOR_FINISH_ACKNOWLEDGE))
@@ -2333,6 +2356,9 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 
 	if ((fFlags & (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE))
 			== (FLAG_CLOSED | FLAG_DELETE_ON_CLOSE)) {
+		// release the reference Free() acquired, but only once: more segments
+		// can arrive before the endpoint is gone
+		fFlags &= ~FLAG_CLOSED;
 
 		locker.Unlock();
 		if (gSocketModule->release_socket(socket))
@@ -3236,6 +3262,7 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 		return;
 	}
 
+	endpoint->fFlags &= ~FLAG_CLOSED;
 	locker.Unlock();
 
 	gSocketModule->release_socket(endpoint->socket);

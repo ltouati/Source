@@ -5,7 +5,7 @@
  */
 
 
-//!	Read-only SquashFS 4.0 file system (gzip, xz and zstd compression).
+//!	Read-only SquashFS 4.0 file system, with extended attributes.
 
 
 #include <dirent.h>
@@ -19,8 +19,13 @@
 #include <KernelExport.h>
 
 #include <AutoDeleter.h>
+#include <KDiskDevice.h>
+#include <KDiskDeviceManager.h>
+#include <KDiskDeviceUtils.h>
+#include <KFileDiskDevice.h>
 #include <file_systems/fs_ops_support.h>
 
+#include "Attribute.h"
 #include "DirectoryIterator.h"
 #include "Inode.h"
 #include "Volume.h"
@@ -38,6 +43,41 @@ extern fs_vnode_ops gSquashfsVnodeOps;
 
 
 //	#pragma mark - Scanning
+
+
+/*!	SquashFS has no volume label. An image file registered as a disk device
+	(by diskimage, mountvolume or mount) is named after the file, without
+	its extension; anything else is called "SquashFS".
+*/
+static void
+get_volume_name(partition_id id, char* name, size_t size)
+{
+	strlcpy(name, "SquashFS", size);
+
+	KDiskDeviceManager* manager = KDiskDeviceManager::Default();
+	ManagerLocker locker(manager);
+	KPartition* partition = manager->FindPartition(id);
+	if (partition == NULL || !partition->IsDevice())
+		return;
+
+	KFileDiskDevice* device = dynamic_cast<KFileDiskDevice*>(partition->Device());
+	if (device == NULL)
+		return;
+
+	const char* path = device->FilePath();
+	if (path == NULL)
+		return;
+	const char* fileName = strrchr(path, '/');
+	fileName = fileName != NULL ? fileName + 1 : path;
+
+	char buffer[B_FILE_NAME_LENGTH];
+	strlcpy(buffer, fileName, sizeof(buffer));
+	char* extension = strrchr(buffer, '.');
+	if (extension != NULL && extension != buffer)
+		*extension = '\0';
+	if (buffer[0] != '\0')
+		strlcpy(name, buffer, size);
+}
 
 
 static float
@@ -66,7 +106,9 @@ squashfs_scan_partition(int fd, partition_data* partition, void* _cookie)
 	partition->flags |= B_PARTITION_FILE_SYSTEM | B_PARTITION_READ_ONLY;
 	partition->content_size = superBlock->bytes_used;
 	partition->block_size = superBlock->block_size;
-	partition->content_name = strdup("SquashFS");
+	char name[B_FILE_NAME_LENGTH];
+	get_volume_name(partition->id, name, sizeof(name));
+	partition->content_name = strdup(name);
 
 	return partition->content_name != NULL ? B_OK : B_NO_MEMORY;
 }
@@ -98,6 +140,7 @@ squashfs_mount(fs_volume* _volume, const char* device, uint32 flags,
 
 	_volume->private_volume = volume;
 	_volume->ops = &gSquashfsVolumeOps;
+	get_volume_name(_volume->partition, volume->Name(), B_FILE_NAME_LENGTH);
 
 	// The VFS expects the file system to hold a reference to its root node
 	// until unmount() (fs_mount() panics otherwise).
@@ -137,7 +180,7 @@ squashfs_read_fs_info(fs_volume* _volume, struct fs_info* info)
 	info->free_blocks = 0;
 	info->total_nodes = volume->SuperBlock().inode_count;
 	info->free_nodes = 0;
-	strlcpy(info->volume_name, "SquashFS", sizeof(info->volume_name));
+	strlcpy(info->volume_name, volume->Name(), sizeof(info->volume_name));
 	strlcpy(info->fsh_name, "squashfs", sizeof(info->fsh_name));
 
 	return B_OK;
@@ -399,6 +442,145 @@ squashfs_rewind_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 }
 
 
+//	#pragma mark - Attributes
+
+
+static status_t
+squashfs_open_attr_dir(fs_volume* _volume, fs_vnode* _node, void** _cookie)
+{
+	Inode* inode = (Inode*)_node->private_node;
+	status_t status = inode->CheckPermissions(R_OK);
+	if (status != B_OK)
+		return status;
+
+	AttributeIterator* iterator
+		= new(std::nothrow) AttributeIterator(inode);
+	if (iterator == NULL)
+		return B_NO_MEMORY;
+
+	*_cookie = iterator;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_close_attr_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+squashfs_free_attr_dir_cookie(fs_volume* _volume, fs_vnode* _node,
+	void* _cookie)
+{
+	delete (AttributeIterator*)_cookie;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_read_attr_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+	struct dirent* dirent, size_t bufferSize, uint32* _num)
+{
+	AttributeIterator* iterator = (AttributeIterator*)_cookie;
+
+	AttributeIterator previous = *iterator;
+	Attribute attribute;
+	status_t status = iterator->GetNext(attribute);
+	if (status == B_ENTRY_NOT_FOUND) {
+		*_num = 0;
+		return B_OK;
+	}
+	if (status != B_OK)
+		return status;
+
+	size_t length = strlen(attribute.name);
+	if (bufferSize < offsetof(struct dirent, d_name) + length + 1) {
+		// keep the entry for the next call
+		*iterator = previous;
+		return B_BUFFER_OVERFLOW;
+	}
+
+	strcpy(dirent->d_name, attribute.name);
+	dirent->d_dev = ((Volume*)_volume->private_volume)->ID();
+	dirent->d_ino = ((Inode*)_node->private_node)->ID();
+	next_dirent(dirent, length, bufferSize);
+	*_num = 1;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_rewind_attr_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie)
+{
+	return ((AttributeIterator*)_cookie)->Rewind();
+}
+
+
+static status_t
+squashfs_open_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
+	int openMode, void** _cookie)
+{
+	Inode* inode = (Inode*)_node->private_node;
+
+	if ((openMode & O_RWMASK) != O_RDONLY || (openMode & O_TRUNC) != 0)
+		return B_READ_ONLY_DEVICE;
+
+	status_t status = inode->CheckPermissions(R_OK);
+	if (status != B_OK)
+		return status;
+
+	Attribute* attribute = new(std::nothrow) Attribute;
+	if (attribute == NULL)
+		return B_NO_MEMORY;
+
+	status = AttributeIterator(inode).Find(name, *attribute);
+	if (status != B_OK) {
+		delete attribute;
+		return status;
+	}
+
+	*_cookie = attribute;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_close_attr(fs_volume* _volume, fs_vnode* _node, void* _cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+squashfs_free_attr_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
+{
+	delete (Attribute*)_cookie;
+	return B_OK;
+}
+
+
+static status_t
+squashfs_read_attr(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+	off_t pos, void* buffer, size_t* _length)
+{
+	return ((Attribute*)_cookie)->Read((Volume*)_volume->private_volume, pos,
+		buffer, _length);
+}
+
+
+static status_t
+squashfs_read_attr_stat(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+	struct stat* stat)
+{
+	Attribute* attribute = (Attribute*)_cookie;
+	stat->st_type = attribute->type;
+	stat->st_size = attribute->size;
+	return B_OK;
+}
+
+
 //	#pragma mark -
 
 
@@ -462,6 +644,22 @@ fs_vnode_ops gSquashfsVnodeOps = {
 	&squashfs_free_dir_cookie,
 	&squashfs_read_dir,
 	&squashfs_rewind_dir,
+
+	// attribute directory operations
+	&squashfs_open_attr_dir,
+	&squashfs_close_attr_dir,
+	&squashfs_free_attr_dir_cookie,
+	&squashfs_read_attr_dir,
+	&squashfs_rewind_attr_dir,
+
+	// attribute operations
+	NULL,	// create_attr()
+	&squashfs_open_attr,
+	&squashfs_close_attr,
+	&squashfs_free_attr_cookie,
+	&squashfs_read_attr,
+	NULL,	// write_attr()
+	&squashfs_read_attr_stat,
 };
 
 

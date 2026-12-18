@@ -15,6 +15,7 @@
 
 
 struct xz_dec;
+struct xz_dec_microlzma;
 struct ZSTD_DCtx_s;
 
 
@@ -49,6 +50,7 @@ public:
 			status_t			Mount(const char* device);
 
 			fs_volume*			FSVolume() const { return fFSVolume; }
+			char*				Name() { return fName; }
 			dev_t				ID() const { return fFSVolume->id; }
 			ino_t				RootID() const { return fRootID; }
 			uint32				BlockSize() const { return fBlockSize; }
@@ -69,6 +71,11 @@ public:
 			status_t			GetFragment(uint32 index, uint64* _position,
 									uint32* _sizeField);
 			status_t			GetID(uint16 index, uint32* _id);
+			status_t			GetAttributes(uint32 index,
+									MetadataPosition* _start,
+									uint32* _count);
+			status_t			AttributeValuePosition(uint64 reference,
+									MetadataPosition* _position) const;
 
 			void				RememberDirectory(uint32 number, ino_t id);
 			status_t			GetDirectoryID(uint32 number, ino_t* _id);
@@ -98,7 +105,7 @@ private:
 									uint64 position, uint32 diskSize,
 									bool compressed, size_t capacity,
 									CachedBlock** _block);
-			status_t			_Decompress(const uint8* input,
+			status_t			_Decompress(uint8* input,
 									size_t inputLength, uint8* output,
 									size_t capacity, size_t* _outputLength);
 
@@ -106,6 +113,7 @@ private:
 	static	const uint32		kDataCacheSize = 4;
 
 			fs_volume*			fFSVolume;
+			char				fName[B_FILE_NAME_LENGTH];
 			int					fDevice;
 			squashfs_super_block fSuperBlock;
 			uint32				fBlockSize;
@@ -114,6 +122,9 @@ private:
 			uint64*				fIDBlocks;
 			uint64*				fFragmentBlocks;
 			uint64*				fExportBlocks;
+			uint64*				fAttributeBlocks;
+			uint64				fAttributeStart;
+			uint32				fAttributeCount;
 
 			mutex				fLock;
 				// protects the caches, the read buffer and the
@@ -124,6 +135,7 @@ private:
 			uint8*				fReadBuffer;
 			size_t				fReadBufferSize;
 			struct xz_dec*		fXZ;
+			struct xz_dec_microlzma* fLZMA;
 			struct ZSTD_DCtx_s*	fZstd;
 
 			mutex				fDirectoryLock;

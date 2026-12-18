@@ -64,8 +64,6 @@ X86VMTranslationMapRVI::Flush()
 
 	if (fFlushCallback != NULL && *fFlushCallback != NULL)
 		(*fFlushCallback)(fFlushCallbackArg);
-
-	fInvalidPagesCount = 0;
 }
 
 
@@ -85,7 +83,9 @@ status_t
 X86VMTranslationMapRVI::Protect(addr_t start, addr_t end, uint32 attributes,
 	uint32 memoryType)
 {
-	// Match Map(): always allow execution so NX is not set on guest pages.
+	// vm_soft_fault() calls this when another vCPU has just mapped the same
+	// page. As in Map(), always specify B_EXECUTE_AREA, so that the NX flag
+	// isn't set.
 	attributes |= B_EXECUTE_AREA;
 
 	return X86VMTranslationMap64Bit::Protect(start, end, attributes,

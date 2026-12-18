@@ -26,6 +26,8 @@
 #include <strings.h>
 #include <syslog.h>
 
+#include <vector>
+
 #include <Debug.h>
 #include <debugger.h>
 #include <DirectWindow.h>
@@ -701,11 +703,21 @@ Desktop::SendMessageToAllClients(BMessage* message)
 void
 Desktop::BroadcastToAllWindows(int32 code)
 {
-	AutoReadLocker _(fWindowLock);
+	// Post without holding the lock: a window thread waiting for it cannot
+	// drain its port, and a full port would block us forever.
+	std::vector<port_id> ports;
+	{
+		AutoReadLocker _(fWindowLock);
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			ports.push_back(window->ServerWindow()->MessagePort());
+		}
+	}
 
-	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
-			window = window->NextWindow(kAllWindowList)) {
-		window->ServerWindow()->PostMessage(code);
+	for (size_t i = 0; i < ports.size(); i++) {
+		BPrivate::LinkSender link(ports[i]);
+		link.StartMessage(code);
+		link.Flush();
 	}
 }
 
@@ -1170,6 +1182,33 @@ Desktop::UnlockDirectScreen(team_id team)
 	}
 
 	return B_PERMISSION_DENIED;
+}
+
+
+bool
+Desktop::HasDirectFrontBufferAccess()
+{
+	if (IsDirectScreenLocked())
+		return true;
+
+	if (!LockSingleWindow())
+		return true;
+
+	bool direct = false;
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		// Composited direct windows draw into their own WindowBuffer, which
+		// the compositor composites into DrawingBuffer(). Only non-composited
+		// direct windows write straight to HWInterface::FrontBuffer().
+		if (window->ServerWindow()->IsDirectlyAccessing()
+			&& window->BufferInterface() == NULL) {
+			direct = true;
+			break;
+		}
+	}
+
+	UnlockSingleWindow();
+	return direct;
 }
 
 
@@ -2543,6 +2582,27 @@ Desktop::WindowShapesChanged()
 	// can't see that anything has changed.
 	BRegion dirty(fVirtualScreen.Frame());
 	fCompositor->Composite(dirty);
+}
+
+
+/*!	Rounded corners have been switched on or off. A rounded panel
+	(B_ROUNDED_WINDOW) has no frame while they are on, so the decorators lay
+	out their windows again before the shapes are updated.
+*/
+void
+Desktop::RoundedCornersChanged()
+{
+	AutoWriteLocker _(fWindowLock);
+
+	if (fCompositor.IsSet()) {
+		// FontsChanged() is what lays a decorator out again.
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			window->FontsChanged(NULL);
+		}
+	}
+
+	WindowShapesChanged();
 }
 
 

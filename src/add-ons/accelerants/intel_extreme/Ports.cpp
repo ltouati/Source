@@ -1879,6 +1879,16 @@ DisplayPort::IsConnected()
 }
 
 
+bool
+DisplayPort::IsInternalPanel()
+{
+	// As IsConnected() assumes, a laptop's panel is on port A; while the eDP probe is
+	// disabled it is one of these plain DisplayPort objects.
+	return PortIndex() == INTEL_PORT_A
+		&& (gInfo->shared_info->device_type.IsMobile() || _IsEDPPort());
+}
+
+
 addr_t
 DisplayPort::_DDCRegister()
 {
@@ -2531,7 +2541,6 @@ DigitalDisplayInterface::DigitalDisplayInterface(port_index index,
 	fLinkRate(0),
 	fLaneCount(0),
 	fUsedDdcI2c(false),
-	fHaswellWrpll(0xff),
 	fHaswellConnected(false),
 	fHaswellStateValid(false)
 {
@@ -2779,7 +2788,6 @@ DigitalDisplayInterface::RefreshConnection()
 		}
 		fEDIDState = B_NO_INIT;
 		fUsedDdcI2c = false;
-		fHaswellWrpll = 0xff;
 		fHaswellConnected = false;
 		fHaswellStateValid = true;
 		TRACE("%s: Haswell %s disconnected (HPD low)\n", __func__, PortName());
@@ -3163,14 +3171,17 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		if (_IsPortLit(transcoder))
 			hsw_disable_hdmi(&ops, ddi, transcoder);
 
-		if (fHaswellWrpll > 1) {
-			fHaswellWrpll = (uint8)hsw_select_wrpll(read32(HSW_WRPLL_CTL1_REG),
-				read32(HSW_WRPLL_CTL2_REG));
+		uint32 wrpllIndex = 0;
+		status_t status = hsw_select_wrpll(&ops, ddi, &wrpllIndex);
+		if (status != B_OK) {
+			ERROR("%s: no free WRPLL available for Haswell %s: %s\n", __func__,
+				PortName(), strerror(status));
+			return status;
 		}
 
-		status_t status = hsw_pre_enable_hdmi(&ops, ddi, transcoder,
+		status = hsw_pre_enable_hdmi(&ops, ddi, transcoder,
 			hardwareTarget.h_total, hardwareTarget.pixel_clock,
-			hardwareTarget.flags, fHaswellWrpll);
+			hardwareTarget.flags, wrpllIndex);
 		if (status != B_OK) {
 			ERROR("%s: Haswell HDMI pre-enable failed on %s: %s\n", __func__,
 				PortName(), strerror(status));
@@ -3188,15 +3199,16 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		if (status != B_OK) {
 			ERROR("%s: Haswell HDMI enable failed on %s: %s\n", __func__,
 				PortName(), strerror(status));
+			hsw_disable_hdmi(&ops, ddi, transcoder);
 			return status;
 		}
 
 		TRACE("%s: Haswell %s lit on transcoder %c (WRPLL%u): "
 			"DDI_BUF_CTL 0x%" B_PRIx32 ", TRANS_DDI_FUNC_CTL 0x%" B_PRIx32
 			", PIPE_CONF 0x%" B_PRIx32 "\n", __func__, PortName(),
-			(char)('A' + transcoder), (unsigned)(fHaswellWrpll + 1),
+			(char)('A' + transcoder), (unsigned)(wrpllIndex + 1),
 			read32(_PortRegister()), read32(ddi_func_ctl_register(transcoder)),
-			read32(HSW_PIPE_CONF_A_REG + 0x1000 * transcoder));
+			read32(INTEL_DISPLAY_A_PIPE_CONTROL + 0x1000 * transcoder));
 
 		memcpy(&fCurrentMode, target, sizeof(display_mode));
 		return B_OK;
@@ -3364,17 +3376,18 @@ DigitalDisplayInterface::MaxPixelClock()
 		return dp_max_link_rate(fDpcd) * lanes / 3;
 	}
 
-	// TMDS: the dual mode adaptor's limit and, on a combo PHY / Haswell HDMI port, the monitor's own
+	// TMDS: the dual mode adaptor's limit and, on a combo PHY or Haswell
+	// HDMI port, the monitor's own.
+	const bool isHaswellHdmi = _IsHaswellHdmiPort() && fUsedDdcI2c
+		&& !_IsInternalPanel();
 	uint32 limit = fMaxTmdsClock;
-	if ((_IsComboPhyPort() || _IsHaswellHdmiPort()) && fEDIDState == B_OK) {
+	if ((_IsComboPhyPort() || isHaswellHdmi) && fEDIDState == B_OK) {
 		uint32 monitorLimit = edid_max_pixel_clock(fEDIDInfo);
 		if (monitorLimit != 0 && (limit == 0 || monitorLimit < limit))
 			limit = monitorLimit;
 	}
-	if (_IsHaswellHdmiPort()
-		&& (limit == 0 || limit > HSW_HDMI_MAX_PIXEL_CLOCK)) {
+	if (isHaswellHdmi && (limit == 0 || limit > HSW_HDMI_MAX_PIXEL_CLOCK))
 		limit = HSW_HDMI_MAX_PIXEL_CLOCK;
-	}
 	return limit;
 }
 
@@ -3430,7 +3443,8 @@ DigitalDisplayInterface::_IsHaswellHdmiPort()
 }
 
 
-//! Whether this port can be lit by us: a BIOS-initialized combo PHY or Haswell HDMI, and a sink we can drive.
+//! Whether this port can be lit by us: a BIOS-initialized combo PHY or
+//! Haswell HDMI port, and a sink we can drive.
 bool
 DigitalDisplayInterface::_CanLightPort()
 {

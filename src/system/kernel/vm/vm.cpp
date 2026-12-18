@@ -2634,7 +2634,7 @@ _vm_map_file(team_id team, const char* name, void** _address,
 	// The FD must open for reading at any rate. For shared mapping with write
 	// access, additionally the FD must be open for writing.
 	if ((openMode & O_ACCMODE) == O_WRONLY
-		|| (mapping == REGION_NO_PRIVATE_MAP
+		|| ((protection & B_SHARED_AREA) != 0
 			&& (protection & (B_WRITE_AREA | B_KERNEL_WRITE_AREA)) != 0
 			&& (openMode & O_ACCMODE) == O_RDONLY)) {
 		return EACCES;
@@ -4850,7 +4850,24 @@ vm_try_reserve_internal(int64& pool, uint32 resource,
 			pool -= amount;
 			return B_OK;
 		}
-	} while (--retries > 0 && absoluteTimeout > system_time());
+
+		// Users wait their whole timeout: the OOM killer's victim takes
+		// longer to die than a few passes of the low resource handlers.
+		const bigtime_t now = system_time();
+		if (priority == VM_PRIORITY_USER && now < absoluteTimeout) {
+			writeLocker.Unlock();
+			snooze_until(std::min(now + 100000, absoluteTimeout),
+				B_SYSTEM_TIMEBASE);
+			writeLocker.Lock();
+
+			// what was freed while we slept, also during the last 100 ms
+			if (pool >= amountPlusReserve) {
+				pool -= amount;
+				return B_OK;
+			}
+		}
+	} while ((priority == VM_PRIORITY_USER || --retries > 0)
+		&& absoluteTimeout > system_time());
 
 	return B_NO_MEMORY;
 }
@@ -5574,6 +5591,14 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 
 			if (error != B_OK)
 				break;
+
+			if (writable) {
+				// The device writes to the page behind the page tables' back,
+				// so their modified flag won't tell. Without this, a clean
+				// page whose data is also in swap could be dropped after the
+				// I/O, and the old data read back from swap.
+				page->modified = true;
+			}
 		}
 
 		map->Unlock();
@@ -5981,6 +6006,14 @@ transfer_area(area_id id, void** _address, uint32 addressSpec, team_id target,
 	}
 
 	if (!kernel) {
+		// A jailed team may only transfer areas to teams in the same jail.
+		Team* targetTeam = Team::Get(target);
+		if (targetTeam == NULL)
+			return B_BAD_TEAM_ID;
+		BReference<Team> targetTeamReference(targetTeam, true);
+		if (!team_is_visible(targetTeam))
+			return B_BAD_TEAM_ID;
+
 		// We need to mark the area cloneable so the following operations work.
 		status = vm_set_area_protection(id,
 			info.protection | B_CLONEABLE_AREA, kernel);

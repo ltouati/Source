@@ -457,6 +457,10 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	int				num_threads;	// number of threads in this team
 	int				state;			// current team state, see above
 	int32			flags;
+	int64			scheduler_child_burst;
+		// average CPU burst of the threads and teams this team started that
+		// have exited; the scheduler starts new ones from it
+		// (scheduler_on_thread_exit())
 	struct io_context *io_context;
 	struct user_mutex_context *user_mutex_context;
 	struct realtime_sem_context	*realtime_sem_context;
@@ -659,6 +663,10 @@ public:
 	// only ever shrinks. Last, so that adding it moves no other member for
 	// modules built against the previous layout.
 	int32			syscall_groups;
+
+	// -1, or the ID of the jail this team belongs to. Set exactly once by
+	// enter_team_jail() and inherited by new teams. Accessed atomically.
+	int32			jail;
 };
 
 

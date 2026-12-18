@@ -143,12 +143,57 @@ hsw_ddi_buf_ctl(uint32 preservedBits, bool enable)
 	return value;
 }
 
-uint32
-hsw_select_wrpll(uint32 wrpll1Ctl, uint32 wrpll2Ctl)
+static bool
+hsw_wrpll_used_by_other_port(const hsw_mmio_ops* ops, uint32 ddi,
+	uint32 wrpllSel)
 {
-	if ((wrpll1Ctl & HSW_WRPLL_ENABLE) == 0)
-		return 0;
-	return (wrpll2Ctl & HSW_WRPLL_ENABLE) == 0 ? 1 : 0;
+	for (uint32 other = 1; other <= 4; other++) {
+		if (other == ddi)
+			continue;
+		uint32 sel = ops->read32(ops->ctx, hsw_port_clk_sel_reg(other))
+			& HSW_PORT_CLK_SEL_MASK;
+		if (sel == wrpllSel)
+			return true;
+	}
+	return false;
+}
+
+status_t
+hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi, uint32* _wrpllIndex)
+{
+	if (ops == NULL || ops->read32 == NULL || ddi < 1 || ddi > 3
+		|| _wrpllIndex == NULL) {
+		return B_BAD_VALUE;
+	}
+
+	bool usedByOther[2];
+	usedByOther[0] = hsw_wrpll_used_by_other_port(ops, ddi,
+		HSW_PORT_CLK_SEL_WRPLL1);
+	usedByOther[1] = hsw_wrpll_used_by_other_port(ops, ddi,
+		HSW_PORT_CLK_SEL_WRPLL2);
+
+	uint32 ownSel = ops->read32(ops->ctx, hsw_port_clk_sel_reg(ddi))
+		& HSW_PORT_CLK_SEL_MASK;
+	if (ownSel == HSW_PORT_CLK_SEL_WRPLL1 && !usedByOther[0]) {
+		*_wrpllIndex = 0;
+		return B_OK;
+	}
+	if (ownSel == HSW_PORT_CLK_SEL_WRPLL2 && !usedByOther[1]) {
+		*_wrpllIndex = 1;
+		return B_OK;
+	}
+
+	for (uint32 i = 0; i < 2; i++) {
+		if (usedByOther[i])
+			continue;
+		addr_t reg = i == 0 ? HSW_WRPLL_CTL1_REG : HSW_WRPLL_CTL2_REG;
+		if ((ops->read32(ops->ctx, reg) & HSW_WRPLL_ENABLE) == 0) {
+			*_wrpllIndex = i;
+			return B_OK;
+		}
+	}
+
+	return B_BUSY;
 }
 
 bool

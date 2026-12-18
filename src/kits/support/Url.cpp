@@ -25,6 +25,18 @@
 #if defined(HAIKU_TARGET_PLATFORM_HAIKU) || defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST)
 	#include <unicode/idna.h>
 	#include <unicode/stringpiece.h>
+
+// Host names are converted as browsers do, following "domain to ASCII" in the
+// WHATWG URL standard: UTS #46 non-transitional processing, with CheckBidi
+// and CheckJoiners. CheckHyphens and VerifyDnsLength are off there, so those
+// errors are ignored: hosts like "r3---sn-x.example.com" and a trailing dot
+// are valid.
+static const uint32_t kIDNAOptions = UIDNA_CHECK_BIDI | UIDNA_CHECK_CONTEXTJ
+	| UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE;
+static const uint32_t kIgnoredIDNAErrors = UIDNA_ERROR_EMPTY_LABEL
+	| UIDNA_ERROR_LABEL_TOO_LONG | UIDNA_ERROR_DOMAIN_NAME_TOO_LONG
+	| UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN
+	| UIDNA_ERROR_HYPHEN_3_4;
 #endif
 
 
@@ -464,6 +476,9 @@ BUrl::IsValid() const
 	if (!fHasProtocol)
 		return false;
 
+	if (fHasPort && (fPort < 0 || fPort > 65535))
+		return false;
+
 	if (!_IsProtocolValid())
 		return false;
 
@@ -561,7 +576,10 @@ status_t
 BUrl::IDNAToAscii()
 {
 	UErrorCode err = U_ZERO_ERROR;
-	icu::IDNA* converter = icu::IDNA::createUTS46Instance(0, err);
+	icu::IDNA* converter = icu::IDNA::createUTS46Instance(kIDNAOptions, err);
+	if (U_FAILURE(err))
+		return B_ERROR;
+
 	icu::IDNAInfo info;
 
 	BString result;
@@ -571,7 +589,7 @@ BUrl::IDNAToAscii()
 
 	delete converter;
 
-	if (U_FAILURE(err))
+	if (U_FAILURE(err) || (info.getErrors() & ~kIgnoredIDNAErrors) != 0)
 		return B_ERROR;
 
 	fHost = result;
@@ -586,7 +604,10 @@ status_t
 BUrl::IDNAToUnicode()
 {
 	UErrorCode err = U_ZERO_ERROR;
-	icu::IDNA* converter = icu::IDNA::createUTS46Instance(0, err);
+	icu::IDNA* converter = icu::IDNA::createUTS46Instance(kIDNAOptions, err);
+	if (U_FAILURE(err))
+		return B_ERROR;
+
 	icu::IDNAInfo info;
 
 	BString result;
@@ -596,7 +617,7 @@ BUrl::IDNAToUnicode()
 
 	delete converter;
 
-	if (U_FAILURE(err))
+	if (U_FAILURE(err) || (info.getErrors() & ~kIgnoredIDNAErrors) != 0)
 		return B_ERROR;
 
 	fHost = result;
@@ -1233,7 +1254,13 @@ BUrl::SetAuthority(const BString& _authority)
 					offset++;
 					int32 end_port = char_offset_until_fn_false(
 						authority_c, length, offset, _IsPortChar);
-					SetPort(atoi(&authority_c[offset]));
+					// Not atoi(): it overflows. A port above 65535 is kept
+					// (as 65536), so that IsValid() fails instead of the
+					// port being cut to 16 bits later.
+					int port = 0;
+					for (int32 i = offset; i < end_port && port <= 65535; i++)
+						port = port * 10 + (authority_c[i] - '0');
+					SetPort(port > 65535 ? 65536 : port);
 					offset = end_port;
 				}
 
@@ -1362,7 +1389,7 @@ BUrl::_IsHostValid() const
 bool
 BUrl::_IsProtocolValid() const
 {
-	for (int8 index = 0; index < fProtocol.Length(); index++) {
+	for (int32 index = 0; index < fProtocol.Length(); index++) {
 		char c = fProtocol[index];
 
 		if (index == 0 && !isalpha(c))

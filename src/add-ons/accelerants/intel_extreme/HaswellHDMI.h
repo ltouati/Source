@@ -72,6 +72,7 @@ enum {
 #define HSW_WRPLL_FEEDBACK(n2)		(((uint32)(n2) & 0xffu) << 16)
 #define HSW_WRPLL_POST(p)			(((uint32)(p) & 0xffu) << 8)
 #define HSW_WRPLL_REFERENCE(r2)		((uint32)(r2) & 0xffu)
+#define HSW_PORT_CLK_SEL_MASK		(7u << 29)
 #define HSW_PORT_CLK_SEL_WRPLL1		(4u << 29)
 #define HSW_PORT_CLK_SEL_WRPLL2		(5u << 29)
 #define HSW_PORT_CLK_SEL_NONE		(7u << 29)
@@ -109,7 +110,8 @@ addr_t		hsw_wm_linetime_reg(uint32 transcoder);
 uint32		hsw_wm_linetime_value(uint32 hTotal, uint32 pixelClockKHz);
 uint32		hsw_trans_ddi_func_ctl(uint32 ddi, uint32 timingFlags, bool enable);
 uint32		hsw_ddi_buf_ctl(uint32 preservedBits, bool enable);
-uint32		hsw_select_wrpll(uint32 wrpll1Ctl, uint32 wrpll2Ctl);
+status_t	hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi,
+				uint32* _wrpllIndex);
 bool		hsw_edp_uses_pipe_a(uint32 currentFuncCtl);
 uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
 void		hsw_panel_fitter_window(uint32 srcWidth, uint32 srcHeight,
