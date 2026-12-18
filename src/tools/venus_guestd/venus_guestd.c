@@ -936,11 +936,14 @@ struct virgl_funcs {
 /* Guest Daemon State                                                         */
 /* -------------------------------------------------------------------------- */
 
-#define GUESTD_MAX_CONTEXTS	32U
-#define GUESTD_MAX_BLOBS	256U
+#define GUESTD_MAX_CONTEXTS		128U
+#define GUESTD_MAX_BLOBS		512U
+#define GUESTD_MAX_LOOPBACK_CONNS	32U
+#define GUESTD_CLIENT_BURST_LIMIT	4U
 
 struct guest_blob_entry {
 	bool in_use;
+	uint32_t owner_ch;
 	uint32_t resource_id;
 	uint32_t ctx_id;
 	uint64_t shm_offset;
@@ -950,6 +953,7 @@ struct guest_blob_entry {
 
 struct guest_ctx_entry {
 	bool in_use;
+	uint32_t owner_ch;
 	uint32_t ctx_id;
 	uint32_t capset_id;
 	char name[64];
@@ -959,17 +963,45 @@ struct guest_ctx_entry {
 
 struct guestd_state;
 struct rvk_exec_state;
+struct rvk_img_entry;
 struct kms_state;
 static bool guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset, uint64_t len);
 static void guestd_push_g2h(struct guestd_state *g, const struct venus_msg_header *hdr,
 	const void *payload, uint32_t payload_len);
 static void guestd_signal_fence(struct guestd_state *g, uint32_t ctx_id,
 	uint32_t ring_idx, uint64_t fence_id);
+static struct rvk_img_entry *guestd_find_overlay_img(struct guestd_state *g,
+	uint32_t owner_ch, uint32_t vk_image_id);
 static uint64_t monotonic_ns(void);
 static uint32_t vk_find_memory_type(const struct VkPhysicalDeviceMemoryProperties *props,
 	uint32_t type_filter, VkFlags required);
 
-#define GUESTD_MAX_LOOPBACK_CLIENTS	16U
+struct guestd_channel {
+	bool active;
+	uint32_t channel_id;
+	uint32_t generation;
+	uint32_t flags;			/* VENUS_CHAN_FLAG_* */
+	uint8_t *shm_base;
+	uint64_t shm_size;
+	struct venus_shm_layout shm_layout;
+	struct venus_shm_header *hdr;
+	struct venus_ring_view h2g;
+	struct venus_ring_view g2h;
+	struct rvk_exec_state *rvk;
+	uint64_t highest_completed_fence;
+	int shm_fd;			/* Loopback private SHM fd, or -1 */
+	int client_fd;			/* Loopback attached socket fd, or -1 */
+};
+
+struct guestd_lb_conn {
+	int fd;
+	bool attached;
+	uint32_t channel_id;
+	uint32_t peer_pid;
+	uint32_t peer_uid;
+	uint8_t rx_buf[sizeof(struct venus_ctrl_msg)];
+	size_t rx_len;
+};
 
 struct guestd_state {
 	bool loopback;
@@ -977,7 +1009,9 @@ struct guestd_state {
 	const char *gpu_selector;
 	bool verbose;
 
-	/* Shared memory & rings */
+	/* Currently bound active channel view (points into channels[active_ch]) */
+	uint32_t active_ch;
+	uint32_t rr_next_ch;
 	uint8_t *shm_base;
 	uint64_t shm_size;
 	struct venus_shm_layout shm_layout;
@@ -985,17 +1019,25 @@ struct guestd_state {
 	struct venus_ring_view h2g;
 	struct venus_ring_view g2h;
 
+	/* Permanent Channel 0 (BAR2) anchor for shutdown + Channel Directory */
+	uint8_t *ch0_base;
+	uint64_t ch0_size;
+	struct venus_shm_header *ch0_hdr;
+	struct guestd_channel channels[VENUS_MAX_CHANNELS];
+
 	/* PCI mode */
 	volatile uint32_t *bar0;
 	int bar0_fd;
 	int bar2_fd;
+	int bar4_fd;
+	uint64_t bar4_size;
 	bool bar2_has_irq;
 	int uio_fd;
 
 	/* Loopback mode */
 	int shm_fd;
 	int listen_fd;
-	int client_fds[GUESTD_MAX_LOOPBACK_CLIENTS];
+	struct guestd_lb_conn lb_conns[GUESTD_MAX_LOOPBACK_CONNS];
 	char socket_path[108];
 
 	/* Renderer backends */
@@ -1022,7 +1064,7 @@ struct guestd_state {
 	struct rvk_exec_state *rvk;
 	struct kms_state *kms;
 
-	/* Active contexts & blobs */
+	/* Active contexts & blobs (tagged with owner_ch) */
 	struct guest_ctx_entry contexts[GUESTD_MAX_CONTEXTS];
 	struct guest_blob_entry blobs[GUESTD_MAX_BLOBS];
 	uint64_t highest_completed_fence;
@@ -1049,13 +1091,47 @@ monotonic_ns(void)
 
 
 static void
+guestd_select_channel(struct guestd_state *g, uint32_t ch)
+{
+	struct guestd_channel *c = &g->channels[ch];
+	g->active_ch = ch;
+	g->shm_base = c->shm_base;
+	g->shm_size = c->shm_size;
+	g->shm_layout = c->shm_layout;
+	g->hdr = c->hdr;
+	g->h2g = c->h2g;
+	g->g2h = c->g2h;
+	g->rvk = c->rvk;
+	g->highest_completed_fence = c->highest_completed_fence;
+}
+
+
+static void
+guestd_save_channel(struct guestd_state *g)
+{
+	struct guestd_channel *c = &g->channels[g->active_ch];
+	c->rvk = g->rvk;
+	c->highest_completed_fence = g->highest_completed_fence;
+}
+
+
+static void
 guestd_kick_host(struct guestd_state *g)
 {
+	uint32_t ch = g->active_ch;
+	uint32_t ch_bit = (ch < VENUS_MAX_CHANNELS) ? (1U << ch) : 1U;
+
 	if (!g->loopback && g->bar0 != NULL) {
 		/* Suppress costly nested BAR0 MMIO VM-exits while host is spinning. */
 		venus_atomic_fence_seq();
-		if (venus_atomic_load_acq(&g->hdr->host_waiting) != 0) {
-			g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
+		if (g->hdr != NULL &&
+		    venus_atomic_load_acq(&g->hdr->host_waiting) != 0) {
+			if (g->ch0_hdr != NULL &&
+			    g->ch0_hdr->channel_dir.magic == VENUS_CHAN_DIR_MAGIC) {
+				venus_atomic_fetch_or_acq_rel(
+					&g->ch0_hdr->channel_dir.g2h_notify_mask, ch_bit);
+			}
+			g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = ch_bit;
 			venus_atomic_store_rel(&g->hdr->g2h_doorbells,
 				venus_atomic_load_rlx(&g->hdr->g2h_doorbells) + 1);
 		}
@@ -1065,15 +1141,17 @@ guestd_kick_host(struct guestd_state *g)
 		memset(&ev, 0, sizeof(ev));
 		ev.magic = VENUS_CTRL_MAGIC;
 		ev.type = VENUS_CTRL_GUEST_EVENT;
-		for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++) {
-			if (g->client_fds[i] >= 0) {
-				(void)send(g->client_fds[i], &ev, sizeof(ev),
-					MSG_DONTWAIT | MSG_NOSIGNAL);
-			}
+		ev.channel_id = ch;
+		int cfd = (ch < VENUS_MAX_CHANNELS) ? g->channels[ch].client_fd : -1;
+		if (cfd >= 0) {
+			(void)send(cfd, &ev, sizeof(ev),
+				MSG_DONTWAIT | MSG_NOSIGNAL);
 		}
 	}
-	venus_atomic_store_rel(&g->hdr->g2h_doorbells,
-		venus_atomic_load_rlx(&g->hdr->g2h_doorbells) + 1);
+	if (g->hdr != NULL) {
+		venus_atomic_store_rel(&g->hdr->g2h_doorbells,
+			venus_atomic_load_rlx(&g->hdr->g2h_doorbells) + 1);
+	}
 }
 
 
@@ -2370,15 +2448,40 @@ guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset,
 }
 
 
+static struct guest_ctx_entry *
+find_ctx(struct guestd_state *g, uint32_t ctx_id)
+{
+	if (ctx_id == 0)
+		return NULL;
+	for (size_t i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
+		if (g->contexts[i].in_use &&
+		    g->contexts[i].owner_ch == g->active_ch &&
+		    g->contexts[i].ctx_id == ctx_id)
+			return &g->contexts[i];
+	}
+	return NULL;
+}
+
+
 static struct guest_blob_entry *
 find_blob(struct guestd_state *g, uint32_t res_id)
 {
-	size_t i;
-	for (i = 0; i < GUESTD_MAX_BLOBS; i++) {
-		if (g->blobs[i].in_use && g->blobs[i].resource_id == res_id)
+	if (res_id == 0)
+		return NULL;
+	for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
+		if (g->blobs[i].in_use &&
+		    g->blobs[i].owner_ch == g->active_ch &&
+		    g->blobs[i].resource_id == res_id)
 			return &g->blobs[i];
 	}
 	return NULL;
+}
+
+
+static uint32_t
+guestd_virgl_id(uint32_t ch, uint32_t local_id)
+{
+	return ((ch & 0xFFU) << 24) | (local_id & 0x00FFFFFFU);
 }
 
 
@@ -2403,6 +2506,104 @@ send_generic_reply(struct guestd_state *g, const struct venus_msg_header *req,
 #include "venus_guestd_kms.h"
 
 
+static struct rvk_img_entry *
+guestd_find_overlay_img(struct guestd_state *g, uint32_t owner_ch,
+	uint32_t vk_image_id)
+{
+	if (vk_image_id == 0)
+		return NULL;
+	if (owner_ch > 0 && owner_ch < VENUS_MAX_CHANNELS) {
+		struct guestd_channel *c = &g->channels[owner_ch];
+		if (!c->active || c->rvk == NULL)
+			return NULL;
+		struct rvk_img_entry *im = rvk_find_img(c->rvk, vk_image_id);
+		return (im != NULL && im->shareable) ? im : NULL;
+	}
+	if (g->channels[0].rvk != NULL) {
+		struct rvk_img_entry *im = rvk_find_img(g->channels[0].rvk, vk_image_id);
+		if (im != NULL)
+			return im;
+	}
+	for (uint32_t ch = 1; ch < VENUS_MAX_CHANNELS; ch++) {
+		struct guestd_channel *c = &g->channels[ch];
+		if (!c->active || c->rvk == NULL)
+			continue;
+		struct rvk_img_entry *im = rvk_find_img(c->rvk, vk_image_id);
+		if (im != NULL && im->shareable)
+			return im;
+	}
+	return NULL;
+}
+
+
+static void
+guestd_cleanup_channel_resources(struct guestd_state *g, uint32_t ch)
+{
+	if (ch >= VENUS_MAX_CHANNELS)
+		return;
+
+	for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
+		if (g->blobs[i].in_use && g->blobs[i].owner_ch == ch) {
+			if (g->virgl.active) {
+				uint32_t vres = guestd_virgl_id(ch, g->blobs[i].resource_id);
+				if (g->blobs[i].ctx_id != 0) {
+					g->virgl.ctx_detach_resource(
+						(int)guestd_virgl_id(ch, g->blobs[i].ctx_id),
+						(int)vres);
+				}
+				g->virgl.resource_unref(vres);
+			}
+			g->blobs[i].in_use = false;
+		}
+	}
+	for (size_t i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
+		if (g->contexts[i].in_use && g->contexts[i].owner_ch == ch) {
+			if (g->virgl.active)
+				g->virgl.context_destroy(
+					guestd_virgl_id(ch, g->contexts[i].ctx_id));
+			g->contexts[i].in_use = false;
+		}
+	}
+	if (g->channels[ch].rvk != NULL) {
+		guestd_vk_exec_destroy_state(g, &g->channels[ch].rvk);
+		if (g->active_ch == ch)
+			g->rvk = NULL;
+	}
+}
+
+
+static void
+guestd_teardown_channel(struct guestd_state *g, uint32_t ch)
+{
+	if (ch >= VENUS_MAX_CHANNELS)
+		return;
+	struct guestd_channel *c = &g->channels[ch];
+	guestd_cleanup_channel_resources(g, ch);
+
+	if (ch > 0) {
+		if (c->shm_base != NULL && c->shm_size > 0) {
+			munmap(c->shm_base, (size_t)c->shm_size);
+			c->shm_base = NULL;
+		}
+		c->shm_size = 0;
+		c->hdr = NULL;
+		if (c->shm_fd >= 0) {
+			close(c->shm_fd);
+			c->shm_fd = -1;
+		}
+		if (c->client_fd >= 0) {
+			close(c->client_fd);
+			c->client_fd = -1;
+		}
+		c->active = false;
+		c->flags = 0;
+		c->highest_completed_fence = 0;
+	}
+	if (g->active_ch == ch && ch > 0)
+		guestd_select_channel(g, 0);
+}
+
+
 static void
 handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 	const uint8_t *payload)
@@ -2420,7 +2621,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			rsp.max_contexts = GUESTD_MAX_CONTEXTS;
 			rsp.server_features = VENUS_FEAT_BLOB_ZERO_COPY
 				| VENUS_FEAT_TIMELINE_FENCE | VENUS_FEAT_PRESENT_BLIT
-				| VENUS_FEAT_KMS_DISPLAY | VENUS_FEAT_SUSPEND_RESUME;
+				| VENUS_FEAT_KMS_DISPLAY | VENUS_FEAT_SUSPEND_RESUME
+				| VENUS_FEAT_MULTI_CLIENT;
 
 			if (g->virgl.active)
 				rsp.server_features |= VENUS_FEAT_VIRGL_VENUS;
@@ -2533,6 +2735,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			struct guest_ctx_entry *slot = NULL;
 			for (i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
 				if (g->contexts[i].in_use &&
+				    g->contexts[i].owner_ch == g->active_ch &&
 				    g->contexts[i].ctx_id == cmd.ctx_id) {
 					status = VENUS_ERR_INVALID;
 					break;
@@ -2545,13 +2748,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			} else if (status == VENUS_OK) {
 				if (g->virgl.active) {
 					int rc = g->virgl.context_create_with_flags(
-						cmd.ctx_id, cmd.capset_id,
-						safe_name_len, cmd.name);
+						guestd_virgl_id(g->active_ch, cmd.ctx_id),
+						cmd.capset_id, safe_name_len, cmd.name);
 					if (rc != 0)
 						status = (rc < 0) ? rc : VENUS_ERR_IO;
 				}
 				if (status == VENUS_OK) {
 					slot->in_use = true;
+					slot->owner_ch = g->active_ch;
 					slot->ctx_id = cmd.ctx_id;
 					slot->capset_id = cmd.capset_id;
 					snprintf(slot->name, sizeof(slot->name), "%s", cmd.name);
@@ -2569,19 +2773,31 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			memcpy(&cmd, payload, sizeof(cmd));
 
+			bool found = false;
 			size_t i, active_ctxs = 0;
 			for (i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
 				if (g->contexts[i].in_use &&
-				    g->contexts[i].ctx_id == cmd.ctx_id) {
-					if (g->virgl.active)
-						g->virgl.context_destroy(cmd.ctx_id);
-					g->contexts[i].in_use = false;
+				    g->contexts[i].owner_ch == g->active_ch) {
+					if (g->contexts[i].ctx_id == cmd.ctx_id) {
+						if (g->virgl.active) {
+							g->virgl.context_destroy(
+								guestd_virgl_id(g->active_ch, cmd.ctx_id));
+						}
+						g->contexts[i].in_use = false;
+						found = true;
+					} else {
+						active_ctxs++;
+					}
 				}
-				if (g->contexts[i].in_use)
-					active_ctxs++;
 			}
-			if (active_ctxs == 0 && g->rvk != NULL)
+			if (!found) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
+			if (active_ctxs == 0 && g->rvk != NULL) {
 				guestd_vk_exec_destroy(g);
+				g->channels[g->active_ch].rvk = NULL;
+			}
 			send_generic_reply(g, req, VENUS_OK);
 			break;
 		}
@@ -2595,6 +2811,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			memcpy(&cmd, payload, sizeof(cmd));
 
+			if (req->ctx_id != 0 && find_ctx(g, req->ctx_id) == NULL) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
 			if (cmd.resource_id == 0 ||
 			    !guestd_shm_range_valid(g, cmd.shm_offset, cmd.size) ||
 			    find_blob(g, cmd.resource_id) != NULL) {
@@ -2613,6 +2833,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			if (slot == NULL) {
 				status = VENUS_ERR_NOSPC;
 			} else {
+				slot->owner_ch = g->active_ch;
 				slot->resource_id = cmd.resource_id;
 				slot->ctx_id = req->ctx_id;
 				slot->shm_offset = cmd.shm_offset;
@@ -2623,8 +2844,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				if (g->virgl.active) {
 					struct virgl_renderer_resource_create_blob_args args;
 					memset(&args, 0, sizeof(args));
-					args.res_handle = cmd.resource_id;
-					args.ctx_id = req->ctx_id;
+					uint32_t vres = guestd_virgl_id(g->active_ch, cmd.resource_id);
+					uint32_t vctx = (req->ctx_id != 0)
+						? guestd_virgl_id(g->active_ch, req->ctx_id) : 0U;
+					args.res_handle = vres;
+					args.ctx_id = vctx;
 					args.blob_mem = cmd.blob_mem;
 					args.blob_flags = cmd.blob_flags;
 					args.blob_id = cmd.blob_id;
@@ -2634,9 +2858,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					int rc = g->virgl.resource_create_blob(&args);
 					if (rc != 0)
 						status = (rc < 0) ? rc : VENUS_ERR_IO;
-					else if (req->ctx_id != 0)
-						g->virgl.ctx_attach_resource((int)req->ctx_id,
-							(int)cmd.resource_id);
+					else if (vctx != 0)
+						g->virgl.ctx_attach_resource((int)vctx, (int)vres);
 				}
 				if (status == VENUS_OK)
 					slot->in_use = true;
@@ -2654,15 +2877,19 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			memcpy(&cmd, payload, sizeof(cmd));
 
 			struct guest_blob_entry *b = find_blob(g, cmd.resource_id);
-			if (b != NULL) {
-				if (g->virgl.active) {
-					if (b->ctx_id != 0)
-						g->virgl.ctx_detach_resource((int)b->ctx_id,
-							(int)b->resource_id);
-					g->virgl.resource_unref(b->resource_id);
-				}
-				b->in_use = false;
+			if (b == NULL) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
 			}
+			if (g->virgl.active) {
+				uint32_t vres = guestd_virgl_id(g->active_ch, b->resource_id);
+				if (b->ctx_id != 0)
+					g->virgl.ctx_detach_resource(
+						(int)guestd_virgl_id(g->active_ch, b->ctx_id),
+						(int)vres);
+				g->virgl.resource_unref(vres);
+			}
+			b->in_use = false;
 			send_generic_reply(g, req, VENUS_OK);
 			break;
 		}
@@ -2678,6 +2905,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			memcpy(&cmd, payload, sizeof(cmd));
 
+			if (req->ctx_id != 0 && find_ctx(g, req->ctx_id) == NULL) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
 			if (cmd.cs_size == 0) {
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
 				break;
@@ -2691,6 +2922,19 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				}
 				cs_ptr = payload + sizeof(cmd);
 			} else {
+				if (cmd.cs_resource_id != 0) {
+					struct guest_blob_entry *b = find_blob(g, cmd.cs_resource_id);
+					if (b == NULL) {
+						send_generic_reply(g, req, VENUS_ERR_PERM);
+						break;
+					}
+					if (cmd.cs_shm_offset < b->shm_offset ||
+					    cmd.cs_shm_offset > b->shm_offset + b->size ||
+					    cmd.cs_size > (b->shm_offset + b->size) - cmd.cs_shm_offset) {
+						send_generic_reply(g, req, VENUS_ERR_INVALID);
+						break;
+					}
+				}
 				if (!guestd_shm_range_valid(g, cmd.cs_shm_offset, cmd.cs_size)) {
 					send_generic_reply(g, req, VENUS_ERR_INVALID);
 					break;
@@ -2703,13 +2947,15 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					send_generic_reply(g, req, VENUS_ERR_INVALID);
 					break;
 				}
+				uint32_t vctx = (req->ctx_id != 0)
+					? guestd_virgl_id(g->active_ch, req->ctx_id) : 0U;
 				int rc = g->virgl.submit_cmd((void *)cs_ptr,
-					(int)req->ctx_id, (int)(cmd.cs_size / 4U));
+					(int)vctx, (int)(cmd.cs_size / 4U));
 				if (rc != 0)
 					status = (rc < 0) ? rc : VENUS_ERR_IO;
 				if (status == VENUS_OK && cmd.fence_id != 0) {
 					(void)g->virgl.context_create_fence(
-						req->ctx_id, 0, cmd.ring_idx, cmd.fence_id);
+						vctx, 0, cmd.ring_idx, cmd.fence_id);
 					g->virgl.poll();
 				}
 			} else if (cmd.fence_id != 0) {
@@ -2739,8 +2985,34 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			memcpy(&cmd, payload, sizeof(cmd));
 
+			if (req->ctx_id != 0 && find_ctx(g, req->ctx_id) == NULL) {
+				rsp_hdr.status = VENUS_ERR_PERM;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+			if (cmd.src_resource_id != 0 &&
+			    find_blob(g, cmd.src_resource_id) == NULL) {
+				rsp_hdr.status = VENUS_ERR_PERM;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
 			uint64_t row_bytes = (uint64_t)cmd.width * 4ULL;
 			uint64_t needed = (uint64_t)cmd.stride * (uint64_t)cmd.height;
+			if (cmd.dst_resource_id != 0) {
+				struct guest_blob_entry *db = find_blob(g, cmd.dst_resource_id);
+				if (db == NULL) {
+					rsp_hdr.status = VENUS_ERR_PERM;
+					guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+					break;
+				}
+				if (cmd.dst_shm_offset < db->shm_offset ||
+				    cmd.dst_shm_offset > db->shm_offset + db->size ||
+				    needed > (db->shm_offset + db->size) - cmd.dst_shm_offset) {
+					rsp_hdr.status = VENUS_ERR_INVALID;
+					guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+					break;
+				}
+			}
 			if (cmd.width == 0 || cmd.height == 0 ||
 			    cmd.width > 8192U || cmd.height > 8192U ||
 			    (uint64_t)cmd.stride < row_bytes ||
@@ -2784,6 +3056,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 		}
 
 		case VENUS_CMD_VK_EXEC:
+			if (req->ctx_id != 0 && find_ctx(g, req->ctx_id) == NULL) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
 			guestd_handle_vk_exec(g, req, payload);
 			break;
 
@@ -2792,18 +3068,35 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			break;
 
 		case VENUS_CMD_KMS_SET_MODE:
+			if ((g->channels[g->active_ch].flags & VENUS_CHAN_FLAG_KMS) == 0) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
 			guestd_handle_kms_set_mode(g, req, payload);
 			break;
 
 		case VENUS_CMD_KMS_PRESENT_FRAME:
+			if ((g->channels[g->active_ch].flags & VENUS_CHAN_FLAG_KMS) == 0) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
 			guestd_handle_kms_present_frame(g, req, payload);
 			break;
 
 		case VENUS_CMD_KMS_SET_CURSOR:
+			if ((g->channels[g->active_ch].flags & VENUS_CHAN_FLAG_KMS) == 0) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
 			guestd_handle_kms_set_cursor(g, req, payload);
 			break;
 
 		case VENUS_CMD_POWER_STATE:
+			if ((g->channels[g->active_ch].flags
+			    & (VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED)) == 0) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
 			guestd_handle_power_state(g, req, payload);
 			break;
 
@@ -2999,14 +3292,131 @@ open_pci_transport(struct guestd_state *g, const char *explicit_bdf)
 			return rc;
 	}
 
-	venus_ring_bind_h2g_layout(g->hdr, &g->shm_layout, false, &g->h2g);
-	venus_ring_bind_g2h_layout(g->hdr, &g->shm_layout, false, &g->g2h);
-	g->bar0[VENUS_REG_STATUS / 4U] = VENUS_STATUS_GUEST_READY;
-	venus_atomic_store_rel(&g->hdr->guest_status, VENUS_STATUS_GUEST_READY);
+	g->ch0_base = g->shm_base;
+	g->ch0_size = g->shm_size;
+	g->ch0_hdr = g->hdr;
 
-	fprintf(stderr, "venus_guestd: attached PCI %s (BAR2 SHM %llu MiB %s)\n",
-		bdf, (unsigned long long)(shm_size >> 20), map_mode);
+	struct guestd_channel *c0 = &g->channels[0];
+	c0->active = true;
+	c0->channel_id = 0;
+	c0->generation = 1U;
+	c0->flags = VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED;
+	c0->shm_base = g->ch0_base;
+	c0->shm_size = g->ch0_size;
+	c0->shm_layout = g->shm_layout;
+	c0->hdr = g->ch0_hdr;
+	venus_ring_bind_h2g_layout(c0->hdr, &c0->shm_layout, false, &c0->h2g);
+	venus_ring_bind_g2h_layout(c0->hdr, &c0->shm_layout, false, &c0->g2h);
+	guestd_select_channel(g, 0);
+
+	uint64_t bar4_size = ((uint64_t)g->bar0[VENUS_REG_BAR4_SIZE_HI / 4U] << 32)
+		| (uint64_t)g->bar0[VENUS_REG_BAR4_SIZE_LO / 4U];
+	if (bar4_size >= VENUS_SHM_HEADER_SIZE && bar4_size <= (512ULL << 20)) {
+		g->bar4_size = bar4_size;
+		if (!g->bar2_has_irq) {
+			snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource4_wc", bdf);
+			g->bar4_fd = open(path, O_RDWR | O_CLOEXEC);
+			if (g->bar4_fd < 0) {
+				snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource4", bdf);
+				g->bar4_fd = open(path, O_RDWR | O_CLOEXEC);
+			}
+		}
+	}
+
+	g->bar0[VENUS_REG_STATUS / 4U] = VENUS_STATUS_GUEST_READY;
+	venus_atomic_store_rel(&g->ch0_hdr->guest_status, VENUS_STATUS_GUEST_READY);
+
+	fprintf(stderr, "venus_guestd: attached PCI %s (BAR2 %llu MiB %s, BAR4 %llu MiB)\n",
+		bdf, (unsigned long long)(shm_size >> 20), map_mode,
+		(unsigned long long)(g->bar4_size >> 20));
 	return 0;
+}
+
+
+static bool
+guestd_sync_pci_channels(struct guestd_state *g)
+{
+	if (g->loopback || g->ch0_hdr == NULL)
+		return false;
+	struct venus_channel_dir *dir = &g->ch0_hdr->channel_dir;
+	if (dir->magic != VENUS_CHAN_DIR_MAGIC)
+		return false;
+
+	bool changed = false;
+	for (uint32_t ch = 1; ch < VENUS_MAX_CHANNELS; ch++) {
+		struct venus_channel_slot *ds = &dir->slots[ch];
+		struct guestd_channel *c = &g->channels[ch];
+		uint32_t hstate = venus_atomic_load_acq(&ds->host_state);
+		uint32_t hgen = venus_atomic_load_acq(&ds->generation);
+
+		if (hstate == VENUS_CHAN_STATE_CLOSING) {
+			if (c->active) {
+				guestd_teardown_channel(g, ch);
+				changed = true;
+			}
+			uint32_t cur_gs = venus_atomic_load_acq(&ds->guest_state);
+			uint32_t cur_gg = venus_atomic_load_acq(&ds->guest_gen);
+			if (cur_gs != VENUS_CHAN_GUEST_DETACHED || cur_gg != hgen) {
+				venus_atomic_store_rel(&ds->guest_gen, hgen);
+				venus_atomic_store_rel(&ds->guest_state,
+					VENUS_CHAN_GUEST_DETACHED);
+				if (g->bar0 != NULL)
+					g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = (1U << ch);
+				changed = true;
+			}
+		} else if (hstate == VENUS_CHAN_STATE_ACTIVE &&
+		           (!c->active || c->generation != hgen)) {
+			if (c->active)
+				guestd_teardown_channel(g, ch);
+
+			uint64_t bar4_off = ds->bar4_offset;
+			uint64_t slot_sz = ds->shm_size;
+			uint32_t sflags = ds->flags & (VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED);
+			if (g->bar4_size == 0 ||
+			    slot_sz < VENUS_SHM_HEADER_SIZE ||
+			    (bar4_off & (VENUS_PAGE_SIZE - 1ULL)) != 0 ||
+			    (slot_sz & (VENUS_PAGE_SIZE - 1ULL)) != 0 ||
+			    bar4_off > g->bar4_size ||
+			    slot_sz > g->bar4_size - bar4_off) {
+				continue;
+			}
+
+			int map_fd = g->bar2_has_irq ? g->bar2_fd : g->bar4_fd;
+			off_t map_off = g->bar2_has_irq
+				? (off_t)(g->ch0_size + bar4_off) : (off_t)bar4_off;
+			if (map_fd < 0)
+				continue;
+
+			void *map = mmap(NULL, (size_t)slot_sz, PROT_READ | PROT_WRITE,
+				MAP_SHARED, map_fd, map_off);
+			if (map == MAP_FAILED)
+				continue;
+
+			struct venus_shm_header *shdr = (struct venus_shm_header *)map;
+			struct venus_shm_layout slayout;
+			if (venus_shm_validate_layout(shdr, slot_sz, &slayout) != 0) {
+				munmap(map, (size_t)slot_sz);
+				continue;
+			}
+
+			c->active = true;
+			c->channel_id = ch;
+			c->generation = hgen;
+			c->flags = sflags;
+			c->shm_base = (uint8_t *)map;
+			c->shm_size = slot_sz;
+			c->shm_layout = slayout;
+			c->hdr = shdr;
+			c->highest_completed_fence = 0;
+			venus_ring_bind_h2g_layout(c->hdr, &c->shm_layout, false, &c->h2g);
+			venus_ring_bind_g2h_layout(c->hdr, &c->shm_layout, false, &c->g2h);
+			venus_atomic_store_rel(&c->hdr->guest_status, VENUS_STATUS_GUEST_READY);
+			venus_atomic_store_rel(&ds->guest_gen, hgen);
+			venus_atomic_store_rel(&ds->guest_state, VENUS_CHAN_GUEST_ATTACHED);
+			changed = true;
+		}
+	}
+	return changed;
 }
 
 
@@ -3025,22 +3435,27 @@ send_attach_fd(int sock_fd, const struct venus_ctrl_msg *rsp, int shm_fd)
 	} cmsg_buf;
 
 	memset(&msgh, 0, sizeof(msgh));
-	memset(&cmsg_buf, 0, sizeof(cmsg_buf));
 	iov.iov_base = (void *)rsp;
 	iov.iov_len = sizeof(*rsp);
 	msgh.msg_iov = &iov;
 	msgh.msg_iovlen = 1;
-	msgh.msg_control = cmsg_buf.buf;
-	msgh.msg_controllen = sizeof(cmsg_buf.buf);
 
-	struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msgh);
-	cmsg->cmsg_level = SOL_SOCKET;
-	cmsg->cmsg_type = SCM_RIGHTS;
-	cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-	memcpy(CMSG_DATA(cmsg), &shm_fd, sizeof(int));
+	if (shm_fd >= 0 && rsp->status == VENUS_OK) {
+		memset(&cmsg_buf, 0, sizeof(cmsg_buf));
+		msgh.msg_control = cmsg_buf.buf;
+		msgh.msg_controllen = sizeof(cmsg_buf.buf);
+		struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msgh);
+		cmsg->cmsg_level = SOL_SOCKET;
+		cmsg->cmsg_type = SCM_RIGHTS;
+		cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(cmsg), &shm_fd, sizeof(int));
+	}
 
-	return (sendmsg(sock_fd, &msgh, MSG_NOSIGNAL) == (ssize_t)sizeof(*rsp))
-		? 0 : -errno;
+	ssize_t n;
+	do {
+		n = sendmsg(sock_fd, &msgh, MSG_NOSIGNAL);
+	} while (n < 0 && errno == EINTR);
+	return (n == (ssize_t)sizeof(*rsp)) ? 0 : -errno;
 }
 
 
@@ -3057,26 +3472,37 @@ open_loopback_transport(struct guestd_state *g, const char *socket_path,
 	if (ftruncate(g->shm_fd, (off_t)shm_size) < 0)
 		return -errno;
 
-	g->shm_base = (uint8_t *)mmap(NULL, (size_t)shm_size,
+	g->ch0_base = (uint8_t *)mmap(NULL, (size_t)shm_size,
 		PROT_READ | PROT_WRITE, MAP_SHARED, g->shm_fd, 0);
-	if (g->shm_base == MAP_FAILED) {
-		g->shm_base = NULL;
+	if (g->ch0_base == MAP_FAILED) {
+		g->ch0_base = NULL;
 		return -errno;
 	}
-	g->shm_size = shm_size;
+	g->ch0_size = shm_size;
 
-	int rc = venus_shm_init(g->shm_base, shm_size, VENUS_DEFAULT_RING_SIZE);
+	int rc = venus_shm_init(g->ch0_base, shm_size, VENUS_DEFAULT_RING_SIZE);
 	if (rc < 0)
 		return rc;
 
-	g->hdr = (struct venus_shm_header *)g->shm_base;
-	rc = venus_shm_validate_layout(g->hdr, g->shm_size, &g->shm_layout);
+	g->ch0_hdr = (struct venus_shm_header *)g->ch0_base;
+	struct guestd_channel *c0 = &g->channels[0];
+	rc = venus_shm_validate_layout(g->ch0_hdr, g->ch0_size, &c0->shm_layout);
 	if (rc < 0)
 		return rc;
 
-	venus_ring_bind_h2g_layout(g->hdr, &g->shm_layout, false, &g->h2g);
-	venus_ring_bind_g2h_layout(g->hdr, &g->shm_layout, false, &g->g2h);
-	venus_atomic_store_rel(&g->hdr->guest_status, VENUS_STATUS_GUEST_READY);
+	c0->active = true;
+	c0->channel_id = 0;
+	c0->generation = 1U;
+	c0->flags = VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED;
+	c0->shm_base = g->ch0_base;
+	c0->shm_size = g->ch0_size;
+	c0->hdr = g->ch0_hdr;
+	c0->shm_fd = -1; /* Owned by g->shm_fd */
+	c0->client_fd = -1;
+	venus_ring_bind_h2g_layout(c0->hdr, &c0->shm_layout, false, &c0->h2g);
+	venus_ring_bind_g2h_layout(c0->hdr, &c0->shm_layout, false, &c0->g2h);
+	venus_atomic_store_rel(&c0->hdr->guest_status, VENUS_STATUS_GUEST_READY);
+	guestd_select_channel(g, 0);
 
 	unlink(socket_path);
 	g->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -3097,21 +3523,180 @@ open_loopback_transport(struct guestd_state *g, const char *socket_path,
 	if (bind_rc < 0)
 		return venus_from_errno(bind_err);
 	(void)chmod(socket_path, 0600);
-	if (listen(g->listen_fd, 4) < 0)
+	if (listen(g->listen_fd, 16) < 0)
 		return venus_from_errno(errno);
 
 	snprintf(g->socket_path, sizeof(g->socket_path), "%s", socket_path);
-	fprintf(stderr, "venus_guestd: loopback listening on %s (SHM %llu MiB)\n",
+	fprintf(stderr, "venus_guestd: loopback listening on %s (SHM %llu MiB, multi-client)\n",
 		socket_path, (unsigned long long)(shm_size >> 20));
 	return 0;
 }
 
 
 static void
+loopback_disconnect_conn(struct guestd_state *g, uint32_t idx)
+{
+	struct guestd_lb_conn *conn = &g->lb_conns[idx];
+	int fd = conn->fd;
+	bool was_attached = conn->attached;
+	uint32_t ch = conn->channel_id;
+
+	conn->fd = -1;
+	conn->attached = false;
+	conn->channel_id = 0;
+
+	if (was_attached && ch < VENUS_MAX_CHANNELS) {
+		if (ch == 0) {
+			if (g->channels[0].client_fd == fd)
+				g->channels[0].client_fd = -1;
+			guestd_cleanup_channel_resources(g, 0);
+		} else {
+			if (g->channels[ch].client_fd == fd)
+				g->channels[ch].client_fd = -1;
+			guestd_teardown_channel(g, ch);
+		}
+	}
+	if (fd >= 0)
+		close(fd);
+}
+
+
+static void
+loopback_handle_attach(struct guestd_state *g, uint32_t idx,
+	const struct venus_ctrl_msg *req)
+{
+	struct guestd_lb_conn *conn = &g->lb_conns[idx];
+	struct venus_ctrl_msg rsp;
+	memset(&rsp, 0, sizeof(rsp));
+	rsp.magic = VENUS_CTRL_MAGIC;
+	rsp.type = VENUS_CTRL_ATTACH_RSP;
+	rsp.area_id = -1;
+
+	if (conn->attached ||
+	    (req->channel_class != VENUS_CHAN_CLASS_CLIENT_NORMAL &&
+	     req->channel_class != VENUS_CHAN_CLASS_KMS_REALTIME)) {
+		rsp.status = VENUS_ERR_INVALID;
+		(void)send_attach_fd(conn->fd, &rsp, -1);
+		return;
+	}
+
+	uint32_t granted_flags = 0;
+	bool want_ch0 = false;
+	if (req->channel_class == VENUS_CHAN_CLASS_KMS_REALTIME) {
+		uint32_t my_uid = (uint32_t)geteuid();
+		if (conn->peer_uid != 0U && conn->peer_uid != my_uid) {
+			rsp.status = VENUS_ERR_PERM;
+			(void)send_attach_fd(conn->fd, &rsp, -1);
+			return;
+		}
+		if (g->channels[0].client_fd < 0) {
+			want_ch0 = true;
+			granted_flags = VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED;
+		} else if (conn->peer_pid == (uint32_t)getpid()) {
+			want_ch0 = false;
+			granted_flags = VENUS_CHAN_FLAG_PRIVILEGED;
+		} else {
+			rsp.status = VENUS_ERR_PERM;
+			(void)send_attach_fd(conn->fd, &rsp, -1);
+			return;
+		}
+	}
+
+	if (want_ch0) {
+		g->channels[0].client_fd = conn->fd;
+		conn->attached = true;
+		conn->channel_id = 0;
+		rsp.status = VENUS_OK;
+		rsp.shm_size = g->ch0_size;
+		rsp.shm_gpa = 0;
+		rsp.channel_id = 0;
+		rsp.channel_class = granted_flags;
+		(void)send_attach_fd(conn->fd, &rsp, g->shm_fd);
+		return;
+	}
+
+	uint32_t ch = 0;
+	for (uint32_t i = 1; i < VENUS_MAX_CHANNELS; i++) {
+		if (!g->channels[i].active) {
+			ch = i;
+			break;
+		}
+	}
+	if (ch == 0) {
+		rsp.status = VENUS_ERR_NOSPC;
+		(void)send_attach_fd(conn->fd, &rsp, -1);
+		return;
+	}
+
+	uint64_t slot_sz = 4ULL * 1024ULL * 1024ULL;
+	char tmpl[] = "/tmp/renku-venus-ch-XXXXXX";
+	int sfd = mkstemp(tmpl);
+	if (sfd < 0) {
+		rsp.status = venus_from_errno(errno);
+		(void)send_attach_fd(conn->fd, &rsp, -1);
+		return;
+	}
+	unlink(tmpl);
+	if (ftruncate(sfd, (off_t)slot_sz) < 0) {
+		rsp.status = venus_from_errno(errno);
+		close(sfd);
+		(void)send_attach_fd(conn->fd, &rsp, -1);
+		return;
+	}
+	void *map = mmap(NULL, (size_t)slot_sz, PROT_READ | PROT_WRITE,
+		MAP_SHARED, sfd, 0);
+	if (map == MAP_FAILED) {
+		rsp.status = venus_from_errno(errno);
+		close(sfd);
+		(void)send_attach_fd(conn->fd, &rsp, -1);
+		return;
+	}
+
+	struct guestd_channel *c = &g->channels[ch];
+	int irc = venus_shm_init(map, slot_sz, VENUS_CLIENT_RING_SIZE);
+	if (irc == 0)
+		irc = venus_shm_validate_layout((struct venus_shm_header *)map,
+			slot_sz, &c->shm_layout);
+	if (irc < 0) {
+		munmap(map, (size_t)slot_sz);
+		close(sfd);
+		rsp.status = irc;
+		(void)send_attach_fd(conn->fd, &rsp, -1);
+		return;
+	}
+
+	c->active = true;
+	c->channel_id = ch;
+	c->generation++;
+	c->flags = granted_flags;
+	c->shm_base = (uint8_t *)map;
+	c->shm_size = slot_sz;
+	c->hdr = (struct venus_shm_header *)map;
+	c->shm_fd = sfd;
+	c->client_fd = conn->fd;
+	c->highest_completed_fence = 0;
+	venus_ring_bind_h2g_layout(c->hdr, &c->shm_layout, false, &c->h2g);
+	venus_ring_bind_g2h_layout(c->hdr, &c->shm_layout, false, &c->g2h);
+	venus_atomic_store_rel(&c->hdr->guest_status, VENUS_STATUS_GUEST_READY);
+
+	conn->attached = true;
+	conn->channel_id = ch;
+
+	rsp.status = VENUS_OK;
+	rsp.shm_size = slot_sz;
+	rsp.shm_gpa = 0;
+	rsp.channel_id = ch;
+	rsp.channel_class = granted_flags;
+	if (send_attach_fd(conn->fd, &rsp, sfd) < 0)
+		loopback_disconnect_conn(g, idx);
+}
+
+
+static void
 poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 {
-	struct pollfd pfds[1 + GUESTD_MAX_LOOPBACK_CLIENTS];
-	int slot_map[1 + GUESTD_MAX_LOOPBACK_CLIENTS];
+	struct pollfd pfds[1 + GUESTD_MAX_LOOPBACK_CONNS];
+	int slot_map[1 + GUESTD_MAX_LOOPBACK_CONNS];
 	nfds_t nfds = 0;
 
 	pfds[nfds].fd = g->listen_fd;
@@ -3120,9 +3705,9 @@ poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 	slot_map[nfds] = -1;
 	nfds++;
 
-	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++) {
-		if (g->client_fds[i] >= 0) {
-			pfds[nfds].fd = g->client_fds[i];
+	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CONNS; i++) {
+		if (g->lb_conns[i].fd >= 0) {
+			pfds[nfds].fd = g->lb_conns[i].fd;
 			pfds[nfds].events = POLLIN;
 			pfds[nfds].revents = 0;
 			slot_map[nfds] = (int)i;
@@ -3136,45 +3721,132 @@ poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 	if ((pfds[0].revents & POLLIN) != 0) {
 		int nfd = accept(g->listen_fd, NULL, NULL);
 		if (nfd >= 0) {
-			bool placed = false;
-			for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++) {
-				if (g->client_fds[i] < 0) {
-					g->client_fds[i] = nfd;
-					placed = true;
-					break;
-				}
-			}
-			if (!placed)
+			struct ucred cred;
+			socklen_t clen = sizeof(cred);
+			memset(&cred, 0, sizeof(cred));
+			if (getsockopt(nfd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 ||
+			    clen != sizeof(cred)) {
 				close(nfd);
+			} else {
+				bool placed = false;
+				for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CONNS; i++) {
+					if (g->lb_conns[i].fd < 0) {
+						memset(&g->lb_conns[i], 0, sizeof(g->lb_conns[i]));
+						g->lb_conns[i].fd = nfd;
+						g->lb_conns[i].peer_pid = (uint32_t)cred.pid;
+						g->lb_conns[i].peer_uid = (uint32_t)cred.uid;
+						placed = true;
+						break;
+					}
+				}
+				if (!placed)
+					close(nfd);
+			}
 		}
 	}
 
 	for (nfds_t p = 1; p < nfds; p++) {
 		if (pfds[p].revents == 0)
 			continue;
-		int slot = slot_map[p];
-		int fd = g->client_fds[slot];
+		uint32_t idx = (uint32_t)slot_map[p];
+		struct guestd_lb_conn *lc = &g->lb_conns[idx];
+		int fd = lc->fd;
 		if (fd < 0)
 			continue;
+		if ((pfds[p].revents & (POLLERR | POLLNVAL)) != 0 ||
+		    ((pfds[p].revents & POLLHUP) != 0 &&
+		     (pfds[p].revents & POLLIN) == 0)) {
+			loopback_disconnect_conn(g, idx);
+			continue;
+		}
+		size_t want = sizeof(struct venus_ctrl_msg) - lc->rx_len;
+		ssize_t n = recv(fd, lc->rx_buf + lc->rx_len, want, MSG_DONTWAIT);
+		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+			loopback_disconnect_conn(g, idx);
+			continue;
+		}
+		if (n < 0)
+			continue;
+		lc->rx_len += (size_t)n;
+		if (lc->rx_len < sizeof(struct venus_ctrl_msg))
+			continue;
+
 		struct venus_ctrl_msg msg;
-		ssize_t n = recv(fd, &msg, sizeof(msg), MSG_DONTWAIT);
-		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-			close(fd);
-			g->client_fds[slot] = -1;
-		} else if (n == (ssize_t)sizeof(msg) &&
-		           msg.magic == VENUS_CTRL_MAGIC &&
-		           msg.type == VENUS_CTRL_ATTACH_REQ) {
-			struct venus_ctrl_msg rsp;
-			memset(&rsp, 0, sizeof(rsp));
-			rsp.magic = VENUS_CTRL_MAGIC;
-			rsp.type = VENUS_CTRL_ATTACH_RSP;
-			rsp.status = 0;
-			rsp.area_id = -1;
-			rsp.shm_size = g->shm_size;
-			rsp.shm_gpa = 0;
-			(void)send_attach_fd(fd, &rsp, g->shm_fd);
+		memcpy(&msg, lc->rx_buf, sizeof(msg));
+		lc->rx_len = 0;
+		if (msg.magic != VENUS_CTRL_MAGIC) {
+			loopback_disconnect_conn(g, idx);
+			continue;
+		}
+		if (msg.type == VENUS_CTRL_ATTACH_REQ)
+			loopback_handle_attach(g, idx, &msg);
+	}
+}
+
+
+static bool
+guestd_drain_channel(struct guestd_state *g, uint32_t ch, uint32_t max_cmds,
+	uint8_t *payload, size_t payload_cap)
+{
+	struct guestd_channel *c = &g->channels[ch];
+	if (!c->active || c->hdr == NULL)
+		return false;
+
+	bool did_work = false;
+	uint32_t count = 0;
+	struct venus_msg_header req;
+
+	guestd_select_channel(g, ch);
+	while ((max_cmds == 0 || count < max_cmds) &&
+	       venus_ring_pop(&g->h2g, &req, payload, payload_cap) == 0) {
+		handle_command(g, &req, payload);
+		did_work = true;
+		count++;
+	}
+	guestd_save_channel(g);
+	return did_work;
+}
+
+
+static void
+guestd_set_all_waiting(struct guestd_state *g, uint32_t val)
+{
+	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++) {
+		if (g->channels[ch].active && g->channels[ch].hdr != NULL) {
+			if (val != 0)
+				venus_atomic_store_seq(&g->channels[ch].hdr->guest_waiting, 1U);
+			else
+				venus_atomic_store_rel(&g->channels[ch].hdr->guest_waiting, 0U);
 		}
 	}
+}
+
+
+static bool
+guestd_any_channel_has_work(struct guestd_state *g)
+{
+	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++) {
+		if (g->channels[ch].active &&
+		    venus_ring_used(&g->channels[ch].h2g) > 0)
+			return true;
+	}
+	if (!g->loopback && g->ch0_hdr != NULL &&
+	    g->ch0_hdr->channel_dir.magic == VENUS_CHAN_DIR_MAGIC) {
+		for (uint32_t ch = 1; ch < VENUS_MAX_CHANNELS; ch++) {
+			struct venus_channel_slot *ds = &g->ch0_hdr->channel_dir.slots[ch];
+			uint32_t hs = venus_atomic_load_acq(&ds->host_state);
+			uint32_t hg = venus_atomic_load_acq(&ds->generation);
+			if (hs == VENUS_CHAN_STATE_CLOSING &&
+			    (g->channels[ch].active ||
+			     venus_atomic_load_acq(&ds->guest_state) != VENUS_CHAN_GUEST_DETACHED ||
+			     venus_atomic_load_acq(&ds->guest_gen) != hg))
+				return true;
+			if (hs == VENUS_CHAN_STATE_ACTIVE &&
+			    (!g->channels[ch].active || g->channels[ch].generation != hg))
+				return true;
+		}
+	}
+	return false;
 }
 
 
@@ -3186,23 +3858,43 @@ run_event_loop(struct guestd_state *g)
 
 	while (!g_quit) {
 		bool did_work = false;
-		struct venus_msg_header req;
 
-		if ((venus_atomic_load_acq(&g->hdr->host_status)
+		if (g->ch0_hdr != NULL &&
+		    (venus_atomic_load_acq(&g->ch0_hdr->host_status)
 		    & VENUS_STATUS_HOST_SHUTDOWN) != 0) {
 			kms_blank_for_shutdown(g->kms);
-			venus_atomic_store_rel(&g->hdr->guest_status,
-				venus_atomic_load_rlx(&g->hdr->guest_status)
+			venus_atomic_store_rel(&g->ch0_hdr->guest_status,
+				venus_atomic_load_rlx(&g->ch0_hdr->guest_status)
 				| VENUS_STATUS_GUEST_BLANKED);
 			if (!g->loopback && g->bar0 != NULL)
 				g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
 			break;
 		}
 
-		while (venus_ring_pop(&g->h2g, &req, payload, sizeof(payload)) == 0) {
-			handle_command(g, &req, payload);
+		if (g->loopback) {
+			poll_loopback_ctrl(g, 0);
+		} else if (guestd_sync_pci_channels(g)) {
 			did_work = true;
 		}
+
+		/* Priority 1: Always drain Channel 0 (KMS_REALTIME) completely first! */
+		if (guestd_drain_channel(g, 0, 0, payload, sizeof(payload)))
+			did_work = true;
+
+		/* Priority 2: Bounded round-robin across isolated 3D client channels */
+		for (uint32_t step = 0; step < VENUS_MAX_CLIENT_CHANNELS; step++) {
+			uint32_t ch = 1U + ((g->rr_next_ch - 1U + step) % VENUS_MAX_CLIENT_CHANNELS);
+			if (!g->channels[ch].active)
+				continue;
+			if (guestd_drain_channel(g, ch, GUESTD_CLIENT_BURST_LIMIT,
+			    payload, sizeof(payload))) {
+				did_work = true;
+				/* Preempt between 3D clients if KMS queued a frame/cursor */
+				if (venus_ring_used(&g->channels[0].h2g) > 0)
+					(void)guestd_drain_channel(g, 0, 0, payload, sizeof(payload));
+			}
+		}
+		g->rr_next_ch = 1U + (g->rr_next_ch % VENUS_MAX_CLIENT_CHANNELS);
 
 		if (g->virgl.active)
 			g->virgl.poll();
@@ -3225,10 +3917,10 @@ run_event_loop(struct guestd_state *g)
 			continue;
 		}
 
-		venus_atomic_store_seq(&g->hdr->guest_waiting, 1);
+		guestd_set_all_waiting(g, 1U);
 		venus_atomic_fence_seq();
-		if (venus_ring_used(&g->h2g) > 0) {
-			venus_atomic_store_rel(&g->hdr->guest_waiting, 0);
+		if (guestd_any_channel_has_work(g)) {
+			guestd_set_all_waiting(g, 0U);
 			continue;
 		}
 
@@ -3266,7 +3958,7 @@ run_event_loop(struct guestd_state *g)
 				kms_drain_drm_events(g->kms, 0);
 			usleep(4000);
 		}
-		venus_atomic_store_rel(&g->hdr->guest_waiting, 0);
+		guestd_set_all_waiting(g, 0U);
 	}
 }
 
@@ -3282,11 +3974,18 @@ main(int argc, char **argv)
 	memset(&g, 0, sizeof(g));
 	g.bar0_fd = -1;
 	g.bar2_fd = -1;
+	g.bar4_fd = -1;
 	g.uio_fd = -1;
 	g.shm_fd = -1;
 	g.listen_fd = -1;
-	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++)
-		g.client_fds[i] = -1;
+	g.rr_next_ch = 1U;
+	for (uint32_t i = 0; i < VENUS_MAX_CHANNELS; i++) {
+		g.channels[i].channel_id = i;
+		g.channels[i].shm_fd = -1;
+		g.channels[i].client_fd = -1;
+	}
+	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CONNS; i++)
+		g.lb_conns[i].fd = -1;
 	g.prefer_lavapipe = true;
 
 	static const struct option long_opts[] = {
@@ -3362,8 +4061,10 @@ main(int argc, char **argv)
 	run_event_loop(&g);
 
 	guestd_kms_destroy(&g);
+	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++)
+		guestd_teardown_channel(&g, ch);
+	g.rvk = NULL;
 	if (g.vk_ready) {
-		guestd_vk_exec_destroy(&g);
 		if (g.vk_device != NULL && g.vk.DeviceWaitIdle != NULL)
 			(void)g.vk.DeviceWaitIdle(g.vk_device);
 		for (uint32_t i = 0; i < 2; i++) {
@@ -3385,14 +4086,14 @@ main(int argc, char **argv)
 		dlclose(g.virgl.lib);
 	if (g.socket_path[0] != '\0')
 		unlink(g.socket_path);
-	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++) {
-		if (g.client_fds[i] >= 0)
-			close(g.client_fds[i]);
+	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CONNS; i++) {
+		if (g.lb_conns[i].fd >= 0)
+			close(g.lb_conns[i].fd);
 	}
 	if (g.listen_fd >= 0)
 		close(g.listen_fd);
-	if (g.shm_base != NULL)
-		munmap(g.shm_base, (size_t)g.shm_size);
+	if (g.ch0_base != NULL)
+		munmap(g.ch0_base, (size_t)g.ch0_size);
 	if (g.bar0 != NULL)
 		munmap((void *)g.bar0, VENUS_BAR0_SIZE);
 	if (g.shm_fd >= 0)
@@ -3401,5 +4102,7 @@ main(int argc, char **argv)
 		close(g.bar0_fd);
 	if (g.bar2_fd >= 0)
 		close(g.bar2_fd);
+	if (g.bar4_fd >= 0)
+		close(g.bar4_fd);
 	return 0;
 }

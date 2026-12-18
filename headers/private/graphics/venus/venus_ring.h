@@ -26,6 +26,10 @@
 	(p)->store((v), std::memory_order_seq_cst)
 #define venus_atomic_fetch_add_rlx(p, v) \
 	(p)->fetch_add((v), std::memory_order_relaxed)
+#define venus_atomic_fetch_or_acq_rel(p, v) \
+	(p)->fetch_or((v), std::memory_order_acq_rel)
+#define venus_atomic_exchange_acq_rel(p, v) \
+	(p)->exchange((v), std::memory_order_acq_rel)
 #define venus_atomic_cas_acq(p, exp_ptr, des) \
 	(p)->compare_exchange_weak(*(exp_ptr), (des), \
 		std::memory_order_acquire, std::memory_order_relaxed)
@@ -44,6 +48,10 @@
 	atomic_store_explicit((p), (v), memory_order_seq_cst)
 #define venus_atomic_fetch_add_rlx(p, v) \
 	atomic_fetch_add_explicit((p), (v), memory_order_relaxed)
+#define venus_atomic_fetch_or_acq_rel(p, v) \
+	atomic_fetch_or_explicit((p), (v), memory_order_acq_rel)
+#define venus_atomic_exchange_acq_rel(p, v) \
+	atomic_exchange_explicit((p), (v), memory_order_acq_rel)
 #define venus_atomic_cas_acq(p, exp_ptr, des) \
 	atomic_compare_exchange_weak_explicit((p), (exp_ptr), (des), \
 		memory_order_acquire, memory_order_relaxed)
@@ -61,7 +69,44 @@ extern "C" {
 #define VENUS_PAGE_SIZE		4096U
 
 /* -------------------------------------------------------------------------- */
-/* Shared-Memory Control Page (4096 bytes at BAR2 offset 0)                   */
+/* Multi-Client Channel Directory (embedded in Channel 0 / BAR2 header page)  */
+/* -------------------------------------------------------------------------- */
+
+struct venus_channel_slot {
+	VENUS_ATOMIC(uint32_t) host_state;	/* VENUS_CHAN_STATE_* (broker writes) */
+	VENUS_ATOMIC(uint32_t) guest_state;	/* VENUS_CHAN_GUEST_* (guestd writes) */
+	VENUS_ATOMIC(uint32_t) generation;	/* Incremented on each attach */
+	VENUS_ATOMIC(uint32_t) guest_gen;	/* Generation observed/detached by guest */
+	uint32_t channel_id;			/* 0..VENUS_MAX_CHANNELS-1 */
+	uint32_t flags;				/* VENUS_CHAN_FLAG_* (broker only) */
+	uint64_t bar4_offset;			/* Byte offset inside BAR4 (0 for ch 0) */
+	uint64_t shm_size;			/* Channel private SHM size */
+	uint64_t shm_gpa;			/* Guest physical address */
+	uint32_t peer_pid;			/* Authenticated host PID */
+	uint32_t peer_uid;			/* Authenticated host UID */
+	uint8_t _pad[8];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_channel_slot) == VENUS_CACHELINE_SIZE,
+	"venus_channel_slot must be 64 bytes");
+
+struct venus_channel_dir {
+	/* 64-byte directory header */
+	uint32_t magic;				/* VENUS_CHAN_DIR_MAGIC */
+	uint32_t version;			/* 1 */
+	uint32_t max_channels;			/* VENUS_MAX_CHANNELS */
+	VENUS_ATOMIC(uint32_t) active_mask;	/* Bitmask of host-active channels */
+	VENUS_ATOMIC(uint32_t) g2h_notify_mask;	/* Bitmask of channels with G2H wakeups */
+	uint8_t _pad[VENUS_CACHELINE_SIZE - 20];
+
+	/* 16 * 64 = 1024 bytes of per-channel descriptors */
+	struct venus_channel_slot slots[VENUS_MAX_CHANNELS];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_channel_dir)
+	== VENUS_CACHELINE_SIZE + (VENUS_MAX_CHANNELS * VENUS_CACHELINE_SIZE),
+	"venus_channel_dir size mismatch");
+
+/* -------------------------------------------------------------------------- */
+/* Shared-Memory Control Page (4096 bytes at BAR2 / slot offset 0)            */
 /* -------------------------------------------------------------------------- */
 
 struct venus_shm_header {
@@ -107,7 +152,7 @@ struct venus_shm_header {
 	VENUS_ATOMIC(uint64_t) g2h_messages;
 	uint8_t _pad5[VENUS_CACHELINE_SIZE - 40];
 
-	/* Cacheline 6: multi-client host coordination (Mode-B + 3D apps) */
+	/* Cacheline 6: multi-client host coordination (legacy fallback + IDs) */
 	VENUS_ATOMIC(uint32_t) host_ring_lock;
 	VENUS_ATOMIC(uint32_t) client_slot_mask;
 	VENUS_ATOMIC(uint32_t) next_ctx_id;
@@ -115,7 +160,11 @@ struct venus_shm_header {
 	VENUS_ATOMIC(uint64_t) next_request_id;
 	uint8_t _pad6[VENUS_CACHELINE_SIZE - 24];
 
-	uint8_t _reserved[VENUS_SHM_HEADER_SIZE - (7 * VENUS_CACHELINE_SIZE)];
+	/* Cachelines 7..23 (1088 bytes): Multi-Client Channel Directory (BAR2 only) */
+	struct venus_channel_dir channel_dir;
+
+	uint8_t _reserved[VENUS_SHM_HEADER_SIZE - (7 * VENUS_CACHELINE_SIZE)
+		- sizeof(struct venus_channel_dir)];
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_shm_header) == VENUS_SHM_HEADER_SIZE,
 	"venus_shm_header must be exactly 4096 bytes");

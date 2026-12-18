@@ -38,6 +38,7 @@ struct rvk_buf_entry {
 
 struct rvk_img_entry {
 	bool in_use;
+	bool shareable;
 	uint32_t id;
 	VkImage handle;
 	uint32_t width;
@@ -151,15 +152,16 @@ rvk_alloc_handle(struct rvk_handle_entry *tbl, uint32_t id)
 }
 
 static void
-guestd_vk_exec_destroy(struct guestd_state *g)
+guestd_vk_exec_destroy_state(struct guestd_state *g,
+	struct rvk_exec_state **s_ptr)
 {
-	struct rvk_exec_state *s = g->rvk;
+	struct rvk_exec_state *s = (s_ptr != NULL) ? *s_ptr : NULL;
 	struct vk_funcs *vk = &g->vk;
 	if (s == NULL)
 		return;
 	if (!g->vk_ready) {
 		free(s);
-		g->rvk = NULL;
+		*s_ptr = NULL;
 		return;
 	}
 
@@ -204,7 +206,13 @@ guestd_vk_exec_destroy(struct guestd_state *g)
 		vk->FreeMemory(g->vk_device, s->present_stg_mem, NULL);
 	memset(s, 0, sizeof(*s));
 	free(s);
-	g->rvk = NULL;
+	*s_ptr = NULL;
+}
+
+static void
+guestd_vk_exec_destroy(struct guestd_state *g)
+{
+	guestd_vk_exec_destroy_state(g, &g->rvk);
 }
 
 static void
@@ -917,6 +925,7 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 			memset(&mr, 0, sizeof(mr));
 			vk->GetImageMemoryRequirements(g->vk_device, img, &mr);
 			slot->in_use = true;
+			slot->shareable = ((c.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0);
 			slot->id = c.hdr.obj_id;
 			slot->handle = img;
 			slot->width = c.width;

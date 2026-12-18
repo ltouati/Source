@@ -15,7 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -656,6 +659,434 @@ test_end_to_end_guestd(const char *guestd_path)
 }
 
 
+/* -------------------------------------------------------------------------- */
+/* 8. Phase 1B: Multi-Client Broker, Isolation, Privilege & SIGKILL Tests     */
+/* -------------------------------------------------------------------------- */
+
+static int
+raw_ctrl_attach_class(const char *sock_path, uint32_t chan_class,
+	struct venus_ctrl_msg *rsp_out, int *fd_out)
+{
+	int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (sfd < 0)
+		return -1;
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+	if (connect(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		close(sfd);
+		return -1;
+	}
+	struct venus_ctrl_msg req;
+	memset(&req, 0, sizeof(req));
+	req.magic = VENUS_CTRL_MAGIC;
+	req.type = VENUS_CTRL_ATTACH_REQ;
+	req.channel_class = chan_class;
+	if (send(sfd, &req, sizeof(req), MSG_NOSIGNAL) != (ssize_t)sizeof(req)) {
+		close(sfd);
+		return -1;
+	}
+
+	struct iovec iov;
+	struct msghdr msgh;
+	union {
+		char buf[CMSG_SPACE(sizeof(int))];
+		struct cmsghdr align;
+	} cmsg_buf;
+	memset(&msgh, 0, sizeof(msgh));
+	memset(&cmsg_buf, 0, sizeof(cmsg_buf));
+	iov.iov_base = rsp_out;
+	iov.iov_len = sizeof(*rsp_out);
+	msgh.msg_iov = &iov;
+	msgh.msg_iovlen = 1;
+	msgh.msg_control = cmsg_buf.buf;
+	msgh.msg_controllen = sizeof(cmsg_buf.buf);
+	*fd_out = -1;
+	ssize_t n = recvmsg(sfd, &msgh, MSG_WAITALL);
+	if (n != (ssize_t)sizeof(*rsp_out)) {
+		close(sfd);
+		return -1;
+	}
+	for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msgh); cm != NULL;
+	     cm = CMSG_NXTHDR(&msgh, cm)) {
+		if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+		    cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+			memcpy(fd_out, CMSG_DATA(cm), sizeof(int));
+			break;
+		}
+	}
+	return sfd;
+}
+
+static void
+test_pci_broker_multi_client(void)
+{
+	struct pci_bus bus;
+	pci_bus_init(&bus);
+
+	uint64_t shm_size = 2ULL * 1024ULL * 1024ULL;
+	char tmpl[] = "/tmp/renku-broker-test-XXXXXX";
+	int bar2_fd = mkstemp(tmpl);
+	assert(bar2_fd >= 0);
+	unlink(tmpl);
+	assert(ftruncate(bar2_fd, (off_t)shm_size) == 0);
+	void *bar2_hva = mmap(NULL, (size_t)shm_size, PROT_READ | PROT_WRITE,
+		MAP_SHARED, bar2_fd, 0);
+	assert(bar2_hva != MAP_FAILED);
+
+	struct venus_pci_dev vdev;
+	assert(venus_pci_dev_init(&vdev, &bus, VENUS_DEFAULT_BAR0_GPA,
+		VENUS_DEFAULT_BAR2_GPA, shm_size, bar2_hva, -1, bar2_fd,
+		NULL, NULL, NULL) == 0);
+	venus_pci_dev_set_slot_allocator(&vdev, NULL, NULL, 1024ULL * 1024ULL);
+
+	/* Verify BAR4 MMIO geometry & feature bit */
+	assert((venus_pci_dev_mmio_read(&vdev, VENUS_REG_FEATURES)
+		& VENUS_FEAT_MULTI_CLIENT) != 0);
+	uint64_t bar4_gpa = ((uint64_t)venus_pci_dev_mmio_read(&vdev, VENUS_REG_BAR4_GPA_HI) << 32)
+		| venus_pci_dev_mmio_read(&vdev, VENUS_REG_BAR4_GPA_LO);
+	uint64_t bar4_sz = ((uint64_t)venus_pci_dev_mmio_read(&vdev, VENUS_REG_BAR4_SIZE_HI) << 32)
+		| venus_pci_dev_mmio_read(&vdev, VENUS_REG_BAR4_SIZE_LO);
+	assert(bar4_gpa == VENUS_DEFAULT_BAR4_GPA);
+	assert(bar4_sz == VENUS_BAR4_APERTURE_SIZE);
+
+	/* Simulate guest ready so slot teardown enforces guest_state == DETACHED */
+	venus_pci_dev_mmio_write(&vdev, VENUS_REG_STATUS, VENUS_STATUS_GUEST_READY);
+
+	char sock_path[96];
+	snprintf(sock_path, sizeof(sock_path), "/tmp/renku-broker-mc-%d.sock",
+		(int)getpid());
+	assert(venus_pci_dev_start_ctrl_server(&vdev, sock_path) == 0);
+
+	/* 1. Attach KMS master -> must receive Channel 0 (BAR2) */
+	struct venus_ctrl_msg kms_rsp;
+	int kms_shm_fd = -1;
+	int kms_sock = raw_ctrl_attach_class(sock_path, VENUS_CHAN_CLASS_KMS_REALTIME,
+		&kms_rsp, &kms_shm_fd);
+	assert(kms_sock >= 0 && kms_rsp.status == VENUS_OK);
+	assert(kms_rsp.channel_id == 0);
+	assert((kms_rsp.channel_class & VENUS_CHAN_FLAG_KMS) != 0);
+	assert(kms_shm_fd >= 0);
+
+	/* 2. External process trying to hijack KMS Channel 0 -> MUST get VENUS_ERR_PERM */
+	pid_t attacker = fork();
+	assert(attacker >= 0);
+	if (attacker == 0) {
+		struct venus_ctrl_msg arsp;
+		int afd = -1;
+		int asock = raw_ctrl_attach_class(sock_path, VENUS_CHAN_CLASS_KMS_REALTIME,
+			&arsp, &afd);
+		int ok = (asock >= 0 && arsp.status == VENUS_ERR_PERM && afd < 0) ? 0 : 1;
+		if (afd >= 0)
+			close(afd);
+		if (asock >= 0)
+			close(asock);
+		_exit(ok);
+	}
+	int wst = 0;
+	assert(waitpid(attacker, &wst, 0) == attacker);
+	assert(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+
+	/* 3. Attach 3 normal clients -> must receive distinct isolated BAR4 channels 1..3 */
+	int csocks[3] = { -1, -1, -1 };
+	int cfds[3] = { -1, -1, -1 };
+	uint8_t *cmaps[3] = { NULL, NULL, NULL };
+	struct venus_ctrl_msg crsp[3];
+	for (int i = 0; i < 3; i++) {
+		csocks[i] = raw_ctrl_attach_class(sock_path, VENUS_CHAN_CLASS_CLIENT_NORMAL,
+			&crsp[i], &cfds[i]);
+		assert(csocks[i] >= 0 && crsp[i].status == VENUS_OK);
+		assert(crsp[i].channel_id == (uint32_t)(i + 1));
+		assert(crsp[i].channel_class == 0);
+		assert(crsp[i].shm_gpa == VENUS_DEFAULT_BAR4_GPA + (uint64_t)i * 1024ULL * 1024ULL);
+		assert(cfds[i] >= 0);
+		cmaps[i] = (uint8_t *)mmap(NULL, (size_t)crsp[i].shm_size,
+			PROT_READ | PROT_WRITE, MAP_SHARED, cfds[i], 0);
+		assert(cmaps[i] != MAP_FAILED);
+		/* Write distinct canary bytes into each client's arena */
+		memset(cmaps[i] + 512 * 1024, (int)(0xA0 + i), 4096);
+	}
+	/* Verify complete memory isolation across clients and BAR2 */
+	assert(cmaps[0][512 * 1024] == 0xA0);
+	assert(cmaps[1][512 * 1024] == 0xA1);
+	assert(cmaps[2][512 * 1024] == 0xA2);
+	assert(((uint8_t *)bar2_hva)[512 * 1024] != 0xA0);
+
+	/* 4. Disconnect client 1 (ch 2), ack detach as guest, verify slot reaped & gen bumped */
+	struct venus_shm_header *hdr0 = (struct venus_shm_header *)bar2_hva;
+	struct venus_channel_slot *slot2 = &hdr0->channel_dir.slots[2];
+	uint32_t gen_before = venus_atomic_load_acq(&slot2->generation);
+	assert(gen_before == 1U);
+
+	munmap(cmaps[1], (size_t)crsp[1].shm_size);
+	close(cfds[1]);
+	close(csocks[1]);
+	cmaps[1] = NULL;
+	cfds[1] = -1;
+	csocks[1] = -1;
+
+	/* Wait for broker to mark slot 2 CLOSING */
+	for (int t = 0; t < 50; t++) {
+		if (venus_atomic_load_acq(&slot2->host_state) == VENUS_CHAN_STATE_CLOSING)
+			break;
+		usleep(5000);
+	}
+	assert(venus_atomic_load_acq(&slot2->host_state) == VENUS_CHAN_STATE_CLOSING);
+
+	/* Guestd acknowledges detach + rings G2H doorbell -> broker reaps slot 2 to FREE */
+	venus_atomic_store_rel(&slot2->guest_gen, gen_before);
+	venus_atomic_store_rel(&slot2->guest_state, VENUS_CHAN_GUEST_DETACHED);
+	venus_pci_dev_mmio_write(&vdev, VENUS_REG_DOORBELL_G2H, (1U << 2));
+
+	for (int t = 0; t < 50; t++) {
+		if (venus_atomic_load_acq(&slot2->host_state) == VENUS_CHAN_STATE_FREE)
+			break;
+		usleep(5000);
+	}
+	assert(venus_atomic_load_acq(&slot2->host_state) == VENUS_CHAN_STATE_FREE);
+
+	/* Re-attach normal client -> reuses slot 2 with fresh zeroed memory & gen == 2 */
+	csocks[1] = raw_ctrl_attach_class(sock_path, VENUS_CHAN_CLASS_CLIENT_NORMAL,
+		&crsp[1], &cfds[1]);
+	assert(csocks[1] >= 0 && crsp[1].status == VENUS_OK && crsp[1].channel_id == 2);
+	assert(venus_atomic_load_acq(&slot2->generation) == gen_before + 1U);
+	cmaps[1] = (uint8_t *)mmap(NULL, (size_t)crsp[1].shm_size,
+		PROT_READ | PROT_WRITE, MAP_SHARED, cfds[1], 0);
+	assert(cmaps[1] != MAP_FAILED);
+	/* Old 0xA1 canary MUST NOT leak into new client's SHM! */
+	assert(cmaps[1][512 * 1024] == 0x00);
+
+	for (int i = 0; i < 3; i++) {
+		if (cmaps[i] != NULL)
+			munmap(cmaps[i], (size_t)crsp[i].shm_size);
+		if (cfds[i] >= 0)
+			close(cfds[i]);
+		if (csocks[i] >= 0)
+			close(csocks[i]);
+	}
+	close(kms_shm_fd);
+	close(kms_sock);
+
+	venus_pci_dev_destroy(&vdev);
+	pci_bus_destroy(&bus);
+	munmap(bar2_hva, (size_t)shm_size);
+	close(bar2_fd);
+	printf("  [PASS] test_pci_broker_multi_client (BAR4 isolation, KMS auth, gen-reap)\n");
+}
+
+
+struct mc_worker_arg {
+	const char *sock_path;
+	uint32_t worker_id;
+	bool ok;
+};
+
+static void *
+mc_3d_worker(void *opaque)
+{
+	struct mc_worker_arg *a = (struct mc_worker_arg *)opaque;
+	struct venus_client *c = NULL;
+	char name[32];
+	snprintf(name, sizeof(name), "mc-3d-%u", a->worker_id);
+	if (venus_client_connect(a->sock_path, name, &c) != 0 || c == NULL)
+		return NULL;
+
+	if (venus_client_channel_id(c) == 0 || venus_client_channel_flags(c) != 0) {
+		venus_client_disconnect(c);
+		return NULL;
+	}
+
+	uint32_t ctx_id = 0;
+	if (venus_client_ctx_create(c, VENUS_CAPSET_ID_VENUS, name, &ctx_id) != 0) {
+		venus_client_disconnect(c);
+		return NULL;
+	}
+
+	const uint32_t W = 64, H = 64, STRIDE = W * 4U;
+	struct venus_blob fb;
+	if (venus_client_blob_create(c, ctx_id, VENUS_BLOB_MEM_GUEST,
+	    VENUS_BLOB_FLAG_MAPPABLE, 0, (uint64_t)STRIDE * H, &fb) != 0) {
+		venus_client_disconnect(c);
+		return NULL;
+	}
+
+	bool all_ok = true;
+	for (uint32_t f = 0; f < 5; f++) {
+		struct venus_rsp_present_blit rsp;
+		if (venus_client_present_blit(c, ctx_id, 0, &fb, W, H, STRIDE,
+		    VENUS_PIXEL_FORMAT_BGRA8888, a->worker_id * 10U + f, &rsp) != 0) {
+			all_ok = false;
+			break;
+		}
+		uint32_t crc = venus_crc32(fb.host_ptr, (size_t)STRIDE * H);
+		if (crc != rsp.pixel_crc32) {
+			all_ok = false;
+			break;
+		}
+	}
+
+	(void)venus_client_blob_destroy(c, ctx_id, &fb);
+	(void)venus_client_ctx_destroy(c, ctx_id);
+	venus_client_disconnect(c);
+	a->ok = all_ok;
+	return NULL;
+}
+
+static void
+test_end_to_end_multi_client_isolation(const char *guestd_path)
+{
+	char sock_path[96];
+	snprintf(sock_path, sizeof(sock_path), "/tmp/renku-venus-mc-%d.sock",
+		(int)getpid());
+	unlink(sock_path);
+
+	pid_t pid = fork();
+	assert(pid >= 0);
+	if (pid == 0) {
+		execl(guestd_path, guestd_path, "--loopback", sock_path,
+			"--shm-mb", "16", (char *)NULL);
+		_exit(127);
+	}
+
+	/* 1. Connect KMS_REALTIME master on Channel 0 */
+	struct venus_client *kms = NULL;
+	int rc = -1;
+	for (int tries = 0; tries < 100; tries++) {
+		rc = venus_client_connect_ex(sock_path, "kms-master",
+			VENUS_CHAN_CLASS_KMS_REALTIME, &kms);
+		if (rc == 0)
+			break;
+		usleep(20000);
+	}
+	assert(rc == 0 && kms != NULL);
+	assert(venus_client_channel_id(kms) == 0);
+	assert((venus_client_channel_flags(kms) & VENUS_CHAN_FLAG_KMS) != 0);
+	assert((venus_client_info(kms)->server_features & VENUS_FEAT_MULTI_CLIENT) != 0);
+
+	/* 2. Concurrent stress: 8 isolated 3D clients + KMS running simultaneously */
+	pthread_t th[8];
+	struct mc_worker_arg args[8];
+	for (uint32_t i = 0; i < 8; i++) {
+		args[i].sock_path = sock_path;
+		args[i].worker_id = i + 1U;
+		args[i].ok = false;
+		assert(pthread_create(&th[i], NULL, mc_3d_worker, &args[i]) == 0);
+	}
+
+	/* Interleave KMS config & ping while all 8 3D clients are active */
+	for (int k = 0; k < 10; k++) {
+		struct venus_rsp_kms_get_config cfg;
+		assert(venus_client_kms_get_config(kms, &cfg) == 0);
+		assert(venus_client_ping(kms, 2000) == 0);
+	}
+
+	for (uint32_t i = 0; i < 8; i++) {
+		pthread_join(th[i], NULL);
+		assert(args[i].ok);
+	}
+
+	/* 3. Privilege escalation & cross-client resource spoofing rejection */
+	struct venus_client *client_a = NULL;
+	struct venus_client *client_b = NULL;
+	assert(venus_client_connect(sock_path, "client-a", &client_a) == 0);
+	assert(venus_client_connect(sock_path, "client-b", &client_b) == 0);
+	assert(venus_client_channel_id(client_a) != venus_client_channel_id(client_b));
+	assert(venus_client_channel_id(client_a) > 0 && venus_client_channel_id(client_b) > 0);
+
+	/* Normal client MUST be denied KMS mutations & power state */
+	struct venus_cmd_kms_set_mode smode;
+	memset(&smode, 0, sizeof(smode));
+	smode.width = 1280;
+	smode.height = 720;
+	assert(venus_client_kms_set_mode(client_a, &smode) == VENUS_ERR_PERM);
+
+	struct venus_cmd_kms_set_cursor scur;
+	memset(&scur, 0, sizeof(scur));
+	assert(venus_client_kms_set_cursor(client_a, &scur) == VENUS_ERR_PERM);
+
+	struct venus_cmd_kms_present_frame kpf;
+	struct venus_rsp_kms_present_frame kpr;
+	memset(&kpf, 0, sizeof(kpf));
+	memset(&kpr, 0, sizeof(kpr));
+	assert(venus_client_kms_present_frame(client_a, &kpf, &kpr) == VENUS_ERR_PERM);
+
+	struct venus_rsp_power_state pwr;
+	assert(venus_client_power_state(client_a, VENUS_POWER_CMD_QUERY, &pwr)
+		== VENUS_ERR_PERM);
+
+	/* Client A creates ctx_id=1 & blob_id=1; Client B tries to spoof/destroy them */
+	uint32_t ctx_a = 0;
+	struct venus_blob blob_a;
+	assert(venus_client_ctx_create(client_a, VENUS_CAPSET_ID_VENUS, "ctx-a", &ctx_a) == 0);
+	assert(venus_client_blob_create(client_a, ctx_a, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 8192, &blob_a) == 0);
+
+	/* Client B has NOT created ctx_a or blob_a -> all cross-client attempts rejected */
+	assert(venus_client_ctx_destroy(client_b, ctx_a) == VENUS_ERR_PERM);
+	struct venus_blob spoof_blob = blob_a;
+	assert(venus_client_blob_destroy(client_b, ctx_a, &spoof_blob) == VENUS_ERR_PERM);
+	struct venus_blob b_try;
+	assert(venus_client_blob_create(client_b, ctx_a, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 4096, &b_try) == VENUS_ERR_PERM);
+
+	/* Client A's context & blob are completely unharmed */
+	assert(venus_client_blob_destroy(client_a, ctx_a, &blob_a) == 0);
+	assert(venus_client_ctx_destroy(client_a, ctx_a) == 0);
+	venus_client_disconnect(client_a);
+	venus_client_disconnect(client_b);
+
+	/* 4. Abrupt SIGKILL crash cleanup & full channel reclamation */
+	for (int k = 0; k < 4; k++) {
+		pid_t victim = fork();
+		assert(victim >= 0);
+		if (victim == 0) {
+			struct venus_client *vc = NULL;
+			if (venus_client_connect(sock_path, "crash-victim", &vc) != 0)
+				_exit(1);
+			uint32_t vctx = 0;
+			struct venus_blob vblob;
+			if (venus_client_ctx_create(vc, VENUS_CAPSET_ID_VENUS, "vctx", &vctx) != 0)
+				_exit(2);
+			if (venus_client_blob_create(vc, vctx, VENUS_BLOB_MEM_GUEST,
+			    VENUS_BLOB_FLAG_MAPPABLE, 0, 16384, &vblob) != 0)
+				_exit(3);
+			/* Stay alive with active context/blob until SIGKILLed! */
+			for (;;)
+				pause();
+		}
+		usleep(40000);
+		kill(victim, SIGKILL);
+		int vst = 0;
+		assert(waitpid(victim, &vst, 0) == victim);
+	}
+	usleep(50000);
+
+	/* Verify KMS still responsive and all 15 client slots are cleanly available */
+	assert(venus_client_ping(kms, 2000) == 0);
+	struct venus_client *pool[VENUS_MAX_CLIENT_CHANNELS];
+	for (uint32_t i = 0; i < VENUS_MAX_CLIENT_CHANNELS; i++) {
+		assert(venus_client_connect(sock_path, "pool-check", &pool[i]) == 0);
+		assert(venus_client_ping(pool[i], 2000) == 0);
+	}
+	/* 16th normal client must cleanly fail with VENUS_ERR_NOSPC (bounded table) */
+	struct venus_client *overflow = NULL;
+	assert(venus_client_connect(sock_path, "overflow", &overflow) == VENUS_ERR_NOSPC);
+	assert(overflow == NULL);
+
+	for (uint32_t i = 0; i < VENUS_MAX_CLIENT_CHANNELS; i++)
+		venus_client_disconnect(pool[i]);
+	venus_client_disconnect(kms);
+
+	kill(pid, SIGTERM);
+	int wstatus = 0;
+	waitpid(pid, &wstatus, 0);
+	unlink(sock_path);
+
+	printf("  [PASS] test_end_to_end_multi_client_isolation (KMS + 8x3D + spoofing + 4xSIGKILL + 15-slot pool)\n");
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -673,10 +1104,13 @@ main(int argc, char **argv)
 	test_arena_allocator();
 	test_uart16550();
 	test_pci_and_venus_device();
+	test_pci_broker_multi_client();
 	test_linux_boot_loader();
 
-	if (guestd_path != NULL)
+	if (guestd_path != NULL) {
 		test_end_to_end_guestd(guestd_path);
+		test_end_to_end_multi_client_isolation(guestd_path);
+	}
 
 	printf("All Reverse Venus Milestone 1 tests PASSED!\n");
 	return 0;
