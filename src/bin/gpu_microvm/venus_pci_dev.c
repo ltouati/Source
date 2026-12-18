@@ -303,7 +303,7 @@ venus_ctrl_server_thread(void *arg)
 			nfds++;
 		}
 
-		int rc = poll(pfds, nfds, 50);
+		int rc = poll(pfds, nfds, 200);
 		if (rc <= 0)
 			continue;
 

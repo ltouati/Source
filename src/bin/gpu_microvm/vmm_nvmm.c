@@ -1101,7 +1101,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 			case NVMM_VCPU_EXIT_HALTED: {
 				struct timespec ts;
 				clock_gettime(CLOCK_REALTIME, &ts);
-				ts.tv_nsec += 1000000L; /* 1 ms */
+				ts.tv_nsec += 10000000L; /* 10 ms fallback; MSI/IRQ wakes immediately */
 				if (ts.tv_nsec >= 1000000000L) {
 					ts.tv_sec++;
 					ts.tv_nsec -= 1000000000L;
