@@ -10,6 +10,7 @@
 #include <KernelExport.h>
 #include <OS.h>
 
+#include <cpu.h>
 #include <lock.h>
 #include <vm/vm.h>
 #include <vm/VMAddressSpace.h>
