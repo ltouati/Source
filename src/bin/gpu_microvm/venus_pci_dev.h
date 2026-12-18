@@ -54,6 +54,7 @@ struct venus_pci_dev {
 	/* Host client control socket */
 	int listen_fd;
 	int client_fd;
+	int wake_pipe[2];
 	char socket_path[108];
 	pthread_t ctrl_thread;
 	bool ctrl_started;

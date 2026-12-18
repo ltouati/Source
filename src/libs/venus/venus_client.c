@@ -231,16 +231,19 @@ venus_ctrl_recv_attach(int fd, struct venus_ctrl_msg *msg_out, int *fd_out)
 }
 
 
-static void
+static int
 venus_kick_guest(struct venus_client *c)
 {
 	struct venus_ctrl_msg kick;
 	memset(&kick, 0, sizeof(kick));
 	kick.magic = VENUS_CTRL_MAGIC;
 	kick.type = VENUS_CTRL_KICK_GUEST;
-	(void)venus_ctrl_send_all(c->ctrl_fd, &kick);
+	int rc = venus_ctrl_send_all(c->ctrl_fd, &kick);
+	if (rc < 0)
+		return VENUS_ERR_PIPE;
 	venus_atomic_store_rel(&c->hdr->h2g_doorbells,
 		venus_atomic_load_rlx(&c->hdr->h2g_doorbells) + 1);
+	return VENUS_OK;
 }
 
 
@@ -327,15 +330,19 @@ venus_push_h2g_blocking(struct venus_client *c,
 		if (rc == 0) {
 			venus_atomic_store_rel(&c->hdr->h2g_messages,
 				venus_atomic_load_rlx(&c->hdr->h2g_messages) + 1);
-			if (need_notify)
-				venus_kick_guest(c);
+			if (need_notify) {
+				int krc = venus_kick_guest(c);
+				if (krc < 0)
+					return krc;
+			}
 			return 0;
 		}
 		if (rc != VENUS_ERR_AGAIN)
 			return rc;
 
 		/* Ring full: nudge guest and wait briefly. */
-		venus_kick_guest(c);
+		if (venus_kick_guest(c) < 0)
+			return VENUS_ERR_PIPE;
 		if (spins++ < VENUS_SPIN_ITERS) {
 			sched_yield();
 			continue;

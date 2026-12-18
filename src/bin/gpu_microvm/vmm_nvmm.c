@@ -115,6 +115,12 @@ static void *
 vm_power_thread(void *opaque)
 {
 	struct microvm_state *vm = (struct microvm_state *)opaque;
+	sigset_t sigmask;
+	sigemptyset(&sigmask);
+	sigaddset(&sigmask, SIGINT);
+	sigaddset(&sigmask, SIGTERM);
+	(void)pthread_sigmask(SIG_BLOCK, &sigmask, NULL);
+
 	for (;;) {
 		pthread_mutex_lock(&vm->power_lock);
 		while (vm->power_pending == 0 && !vm->power_stop)
@@ -1066,6 +1072,8 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 			rc = venus_from_errno(errno);
 			break;
 		}
+		if (g_stop_requested)
+			break;
 		exit_count++;
 		if (vm.verbose && (exit_count <= 20 || (exit_count % 50000) == 0)) {
 			uint64_t rip = 0;
@@ -1101,7 +1109,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 			case NVMM_VCPU_EXIT_HALTED: {
 				struct timespec ts;
 				clock_gettime(CLOCK_REALTIME, &ts);
-				ts.tv_nsec += 10000000L; /* 10 ms fallback; MSI/IRQ wakes immediately */
+				ts.tv_nsec += 20000000L; /* 20 ms fallback; MSI/IRQ wakes immediately */
 				if (ts.tv_nsec >= 1000000000L) {
 					ts.tv_sec++;
 					ts.tv_nsec -= 1000000000L;

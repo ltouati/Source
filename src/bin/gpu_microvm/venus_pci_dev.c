@@ -7,7 +7,9 @@
 #include "venus_pci_dev.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,6 +71,8 @@ venus_pci_dev_init(struct venus_pci_dev *dev, struct pci_bus *bus,
 	dev->opaque = opaque;
 	dev->listen_fd = -1;
 	dev->client_fd = -1;
+	dev->wake_pipe[0] = -1;
+	dev->wake_pipe[1] = -1;
 	dev->status = VENUS_STATUS_HOST_READY;
 	dev->features = VENUS_FEAT_VIRGL_VENUS | VENUS_FEAT_VULKAN_DIRECT
 		| VENUS_FEAT_BLOB_ZERO_COPY | VENUS_FEAT_TIMELINE_FENCE
@@ -279,36 +283,67 @@ venus_ctrl_server_thread(void *arg)
 {
 	struct venus_pci_dev *dev = (struct venus_pci_dev *)arg;
 
+	/* Route SIGINT/SIGTERM to the main vCPU thread so shutdown is immediate */
+	sigset_t sigmask;
+	sigemptyset(&sigmask);
+	sigaddset(&sigmask, SIGINT);
+	sigaddset(&sigmask, SIGTERM);
+	(void)pthread_sigmask(SIG_BLOCK, &sigmask, NULL);
+
 	for (;;) {
-		struct pollfd pfds[2];
+		struct pollfd pfds[3];
 		nfds_t nfds = 0;
+		int wake_idx = -1;
+		int listen_idx = -1;
+		int client_idx = -1;
 
 		pthread_mutex_lock(&dev->lock);
 		bool running = dev->ctrl_running;
+		int wfd = dev->wake_pipe[0];
+		int lfd = dev->listen_fd;
 		int cfd = dev->client_fd;
 		pthread_mutex_unlock(&dev->lock);
 
 		if (!running)
 			break;
 
-		pfds[nfds].fd = dev->listen_fd;
-		pfds[nfds].events = POLLIN;
-		pfds[nfds].revents = 0;
-		nfds++;
+		if (wfd >= 0) {
+			wake_idx = (int)nfds;
+			pfds[nfds].fd = wfd;
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			nfds++;
+		}
+
+		if (lfd >= 0) {
+			listen_idx = (int)nfds;
+			pfds[nfds].fd = lfd;
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			nfds++;
+		}
 
 		if (cfd >= 0) {
+			client_idx = (int)nfds;
 			pfds[nfds].fd = cfd;
 			pfds[nfds].events = POLLIN;
 			pfds[nfds].revents = 0;
 			nfds++;
 		}
 
-		int rc = poll(pfds, nfds, 200);
+		int rc = poll(pfds, nfds, (wfd >= 0) ? -1 : 50);
 		if (rc <= 0)
 			continue;
 
-		if ((pfds[0].revents & POLLIN) != 0) {
-			int nfd = accept(dev->listen_fd, NULL, NULL);
+		if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN) != 0) {
+			char drain[16];
+			ssize_t dn = read(wfd, drain, sizeof(drain));
+			(void)dn;
+			continue;
+		}
+
+		if (listen_idx >= 0 && (pfds[listen_idx].revents & POLLIN) != 0) {
+			int nfd = accept(lfd, NULL, NULL);
 			if (nfd >= 0) {
 				struct timeval tv;
 				tv.tv_sec = 1;
@@ -320,11 +355,11 @@ venus_ctrl_server_thread(void *arg)
 				dev->client_fd = nfd;
 				pthread_mutex_unlock(&dev->lock);
 			}
-			/* Skip stale pfds[1] since old cfd may have just been closed. */
+			/* Skip stale client_idx since old cfd may have just been closed. */
 			continue;
 		}
 
-		if (nfds == 2 && pfds[1].revents != 0) {
+		if (client_idx >= 0 && pfds[client_idx].revents != 0) {
 			struct venus_ctrl_msg msg;
 			ssize_t n = recv(cfd, &msg, sizeof(msg), MSG_WAITALL);
 			if (n != (ssize_t)sizeof(msg)) {
@@ -400,6 +435,18 @@ venus_pci_dev_start_ctrl_server(struct venus_pci_dev *dev,
 		return err;
 	}
 
+	if (pipe(dev->wake_pipe) == 0) {
+		for (int i = 0; i < 2; i++) {
+			int fl = fcntl(dev->wake_pipe[i], F_GETFL, 0);
+			if (fl >= 0)
+				(void)fcntl(dev->wake_pipe[i], F_SETFL, fl | O_NONBLOCK);
+			(void)fcntl(dev->wake_pipe[i], F_SETFD, FD_CLOEXEC);
+		}
+	} else {
+		dev->wake_pipe[0] = -1;
+		dev->wake_pipe[1] = -1;
+	}
+
 	snprintf(dev->socket_path, sizeof(dev->socket_path), "%s", socket_path);
 	pthread_mutex_lock(&dev->lock);
 	dev->ctrl_running = true;
@@ -409,6 +456,14 @@ venus_pci_dev_start_ctrl_server(struct venus_pci_dev *dev,
 		pthread_mutex_lock(&dev->lock);
 		dev->ctrl_running = false;
 		pthread_mutex_unlock(&dev->lock);
+		if (dev->wake_pipe[0] >= 0) {
+			close(dev->wake_pipe[0]);
+			dev->wake_pipe[0] = -1;
+		}
+		if (dev->wake_pipe[1] >= 0) {
+			close(dev->wake_pipe[1]);
+			dev->wake_pipe[1] = -1;
+		}
 		close(dev->listen_fd);
 		dev->listen_fd = -1;
 		unlink(socket_path);
@@ -427,7 +482,21 @@ venus_pci_dev_stop_ctrl_server(struct venus_pci_dev *dev)
 	if (dev->ctrl_started) {
 		pthread_mutex_lock(&dev->lock);
 		dev->ctrl_running = false;
+		int cfd = dev->client_fd;
+		int lfd = dev->listen_fd;
+		int wfd = dev->wake_pipe[1];
 		pthread_mutex_unlock(&dev->lock);
+
+		/* Immediately signal EOF to host clients and unblock poll/recv */
+		if (cfd >= 0)
+			(void)shutdown(cfd, SHUT_RDWR);
+		if (lfd >= 0)
+			(void)shutdown(lfd, SHUT_RDWR);
+		if (wfd >= 0) {
+			char b = 1;
+			ssize_t wn = write(wfd, &b, 1);
+			(void)wn;
+		}
 		pthread_join(dev->ctrl_thread, NULL);
 		dev->ctrl_started = false;
 	}
@@ -439,6 +508,14 @@ venus_pci_dev_stop_ctrl_server(struct venus_pci_dev *dev)
 	if (dev->listen_fd >= 0) {
 		close(dev->listen_fd);
 		dev->listen_fd = -1;
+	}
+	if (dev->wake_pipe[0] >= 0) {
+		close(dev->wake_pipe[0]);
+		dev->wake_pipe[0] = -1;
+	}
+	if (dev->wake_pipe[1] >= 0) {
+		close(dev->wake_pipe[1]);
+		dev->wake_pipe[1] = -1;
 	}
 	pthread_mutex_unlock(&dev->lock);
 	if (dev->socket_path[0] != '\0') {
