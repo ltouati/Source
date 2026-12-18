@@ -769,7 +769,8 @@ os_vmspace_map_mmio(os_vmspace_t *vm, gpaddr_t gpa, paddr_t hpa,
 	size_t size, uint32_t memtype)
 {
 	if (vm == NULL || vm->address_space == NULL || size == 0 ||
-	    size > (4ULL << 30) ||
+	    size > (32ULL << 30) ||
+	    gpa + size < gpa || hpa + size < hpa ||
 	    (gpa % PAGE_SIZE) != 0 || (hpa % PAGE_SIZE) != 0 ||
 	    (size % PAGE_SIZE) != 0)
 		return EINVAL;
@@ -816,22 +817,30 @@ os_vmspace_map_mmio(os_vmspace_t *vm, gpaddr_t gpa, paddr_t hpa,
 	area->SetMemoryType(haikuMemType);
 	cache->Unlock();
 
-	/* Pre-populate EPT/RVI entries directly with requested UC/WC memory type */
+	/* Pre-populate EPT/RVI entries directly in 64 MiB chunks with UC/WC memory type */
 	VMTranslationMap *map = addressSpace->TranslationMap();
-	size_t reservePages = map->MaxPagesNeededToMap(gpa, gpa + size - 1);
-	vm_page_reservation reservation;
-	vm_page_reserve_pages(&reservation, reservePages, VM_PRIORITY_SYSTEM);
-
-	map->Lock();
+	const size_t kChunkSize = 64ULL << 20;
 	status_t mapStatus = B_OK;
-	for (size_t off = 0; off < size; off += B_PAGE_SIZE) {
-		mapStatus = map->Map(gpa + off, hpa + off,
-			B_READ_AREA | B_WRITE_AREA, haikuMemType, &reservation);
-		if (mapStatus != B_OK)
-			break;
+	for (size_t chunkOff = 0; chunkOff < size && mapStatus == B_OK;
+	    chunkOff += kChunkSize) {
+		size_t chunkLen = size - chunkOff;
+		if (chunkLen > kChunkSize)
+			chunkLen = kChunkSize;
+		size_t reservePages = map->MaxPagesNeededToMap(
+			gpa + chunkOff, gpa + chunkOff + chunkLen - 1);
+		vm_page_reservation reservation;
+		vm_page_reserve_pages(&reservation, reservePages, VM_PRIORITY_SYSTEM);
+
+		map->Lock();
+		for (size_t off = 0; off < chunkLen; off += B_PAGE_SIZE) {
+			mapStatus = map->Map(gpa + chunkOff + off, hpa + chunkOff + off,
+				B_READ_AREA | B_WRITE_AREA, haikuMemType, &reservation);
+			if (mapStatus != B_OK)
+				break;
+		}
+		map->Unlock();
+		vm_page_unreserve_pages(&reservation);
 	}
-	map->Unlock();
-	vm_page_unreserve_pages(&reservation);
 
 	if (mapStatus != B_OK) {
 		vm_unmap_address_range(addressSpace, gpa, size, true);

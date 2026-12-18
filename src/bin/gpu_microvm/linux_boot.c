@@ -156,11 +156,43 @@ build_acpi_tables(uint8_t *ram, uint32_t num_vcpus)
 
 	madt[9] = acpi_checksum(madt, madt_len);
 
-	/* Minimal FADT ("FACP") */
+	/* Minimal DSDT with \_SB.PCI0 (PNP0A03) root bridge + Bus/IO/Mem32/Mem64 _CRS */
+	static const uint8_t kDsdtPci0Aml[] = {
+		0x10, 0x42, 0x0A, 0x5F, 0x53, 0x42, 0x5F, 0x5B, 0x82, 0x4A, 0x09, 0x50,
+		0x43, 0x49, 0x30, 0x08, 0x5F, 0x48, 0x49, 0x44, 0x0C, 0x41, 0xD0, 0x0A,
+		0x03, 0x08, 0x5F, 0x42, 0x42, 0x4E, 0x00, 0x08, 0x5F, 0x41, 0x44, 0x52,
+		0x00, 0x08, 0x5F, 0x43, 0x52, 0x53, 0x11, 0x48, 0x07, 0x0A, 0x74, 0x88,
+		0x0D, 0x00, 0x02, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00,
+		0x00, 0x00, 0x01, 0x87, 0x17, 0x00, 0x01, 0x0C, 0x03, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x87, 0x17, 0x00, 0x00, 0x0C, 0x01, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0xFF, 0xFF, 0xBF, 0xFE, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x3E, 0x8A, 0x2B, 0x00, 0x00, 0x0C,
+		0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x0F, 0x00, 0x00, 0x00, 0x79, 0x00,
+	};
+	uint8_t *dsdt = ram + MICROVM_ACPI_DSDT_GPA;
+	uint32_t dsdt_len = 36U + (uint32_t)sizeof(kDsdtPci0Aml);
+	acpi_init_sdt_header(dsdt, "DSDT", dsdt_len, 2);
+	memcpy(dsdt + 36U, kDsdtPci0Aml, sizeof(kDsdtPci0Aml));
+	dsdt[9] = acpi_checksum(dsdt, dsdt_len);
+
+	/* Minimal FADT ("FACP") pointing to our DSDT + ACPI PM1a/PM_TMR blocks */
 	uint8_t *fadt = ram + MICROVM_ACPI_FADT_GPA;
 	uint32_t fadt_len = 244;
 	acpi_init_sdt_header(fadt, "FACP", fadt_len, 4);
+	put_le32(fadt + 40, (uint32_t)MICROVM_ACPI_DSDT_GPA);
+	put_le16(fadt + 46, 9U);		/* SCI_INT = IRQ 9 */
+	put_le32(fadt + 56, 0x00000600U);	/* PM1a_EVT_BLK */
+	put_le32(fadt + 64, 0x00000604U);	/* PM1a_CNT_BLK */
+	put_le32(fadt + 76, 0x00000608U);	/* PM_TMR_BLK */
+	fadt[88] = 4U;				/* PM1_EVT_LEN */
+	fadt[89] = 2U;				/* PM1_CNT_LEN */
+	fadt[91] = 4U;				/* PM_TMR_LEN */
 	put_le32(fadt + 112, (1U << 0) | (1U << 2) | (1U << 4) | (1U << 5));
+	put_le64(fadt + 140, MICROVM_ACPI_DSDT_GPA);
 	fadt[9] = acpi_checksum(fadt, fadt_len);
 
 	/* XSDT */
@@ -309,7 +341,7 @@ linux_boot_prepare(uint8_t *guest_ram, uint64_t ram_size,
 	} else {
 		snprintf((char *)cmd_dst, 4096,
 			"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 "
-			"reboot=k panic=1 pci=conf1");
+			"no-kvmclock nopv reboot=k panic=1 pci=conf1");
 	}
 
 	/* Populate boot_params zero-page at 0x10000. */
@@ -351,6 +383,83 @@ linux_boot_prepare(uint8_t *guest_ram, uint64_t ram_size,
 	out_info->initrd_gpa = initrd_gpa;
 	out_info->initrd_size = initrd_size;
 	out_info->boot_protocol_version = proto_ver;
+	out_info->acpi_extra_cursor_gpa = MICROVM_ACPI_EXTRA_GPA;
 
+	return 0;
+}
+
+
+int
+linux_boot_patch_vfct_bdf(uint8_t *vfct, size_t len,
+	uint8_t guest_bus, uint8_t guest_dev, uint8_t guest_func)
+{
+	if (vfct == NULL || len < 76U)
+		return VENUS_ERR_INVALID;
+	if (memcmp(vfct, "VFCT", 4) != 0)
+		return VENUS_ERR_INVALID;
+
+	uint32_t tbl_len = get_le32(vfct + 4);
+	if (tbl_len < 76U || tbl_len > len)
+		return VENUS_ERR_INVALID;
+
+	/* ACPI VFCT header: VBIOSImageOffset sits at offset 52 (typically 0x4C) */
+	uint32_t vbios_off = get_le32(vfct + 52);
+	if (vbios_off < 56U || vbios_off > tbl_len || tbl_len - vbios_off < 28U)
+		return VENUS_ERR_INVALID;
+
+	/* Patch GOP_VBIOS_CONTENT / VFCT_IMAGE_HEADER (PCIBus, PCIDevice, PCIFunc) */
+	put_le32(vfct + vbios_off + 0, (uint32_t)guest_bus);
+	put_le32(vfct + vbios_off + 4, (uint32_t)guest_dev);
+	put_le32(vfct + vbios_off + 8, (uint32_t)guest_func);
+
+	/* Recompute ACPI table checksum byte at offset 9 */
+	vfct[9] = 0;
+	vfct[9] = acpi_checksum(vfct, tbl_len);
+	return 0;
+}
+
+
+int
+linux_boot_add_acpi_table(uint8_t *guest_ram, uint64_t ram_size,
+	struct linux_boot_info *info,
+	const uint8_t *table, size_t table_size)
+{
+	if (guest_ram == NULL || info == NULL || table == NULL || table_size < 36U)
+		return VENUS_ERR_INVALID;
+	if (ram_size < MICROVM_KERNEL_GPA)
+		return VENUS_ERR_INVALID;
+
+	uint32_t tbl_len = get_le32(table + 4);
+	if (tbl_len < 36U || tbl_len > table_size)
+		return VENUS_ERR_INVALID;
+
+	uint64_t cursor = info->acpi_extra_cursor_gpa;
+	if (cursor < MICROVM_ACPI_EXTRA_GPA)
+		cursor = MICROVM_ACPI_EXTRA_GPA;
+	uint64_t dst_gpa = (cursor + 15ULL) & ~15ULL;
+	if (dst_gpa < cursor || dst_gpa > MICROVM_KERNEL_GPA ||
+	    (uint64_t)tbl_len > MICROVM_KERNEL_GPA - dst_gpa)
+		return VENUS_ERR_NOMEM;
+
+	uint8_t *xsdt = guest_ram + MICROVM_ACPI_XSDT_GPA;
+	if (memcmp(xsdt, "XSDT", 4) != 0)
+		return VENUS_ERR_INVALID;
+	uint32_t xsdt_len = get_le32(xsdt + 4);
+	/* XSDT window is 0xE0100..0xE01FF (256 bytes max before MADT) */
+	if (xsdt_len < 36U || xsdt_len + 8U > 256U)
+		return VENUS_ERR_NOMEM;
+
+	uint8_t *dst = guest_ram + dst_gpa;
+	memcpy(dst, table, tbl_len);
+	dst[9] = 0;
+	dst[9] = acpi_checksum(dst, tbl_len);
+
+	put_le64(xsdt + xsdt_len, dst_gpa);
+	xsdt_len += 8U;
+	put_le32(xsdt + 4, xsdt_len);
+	xsdt[9] = 0;
+	xsdt[9] = acpi_checksum(xsdt, xsdt_len);
+
+	info->acpi_extra_cursor_gpa = dst_gpa + tbl_len;
 	return 0;
 }

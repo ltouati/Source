@@ -29,6 +29,7 @@ KernelAddon nvmm :
 	
 	nvmm_haiku.cpp
 	nvmm_vtd.cpp
+	nvmm_amdvi.cpp
 	nvmm_vfio.cpp
 	VMVirtualAddressSpace.cpp
 	;

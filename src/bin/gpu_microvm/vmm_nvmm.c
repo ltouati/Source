@@ -15,6 +15,7 @@
 #include "venus_pci_dev.h"
 
 #include <graphics/venus/venus_ring.h>
+#include <graphics/venus/venus_client.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -47,6 +48,7 @@
 #define MSR_PAT_DEFAULT		0x0007040600070406ULL
 
 static volatile sig_atomic_t g_stop_requested = 0;
+static volatile sig_atomic_t g_power_req = 0; /* 1=suspend, 2=resume */
 
 struct microvm_pt_slot {
 	bool active;
@@ -54,6 +56,9 @@ struct microvm_pt_slot {
 	struct pci_device *pci_dev;
 	struct nvmm_ioc_pci_attach info;
 	struct microvm_state *vm;
+	bool msi_mapped;
+	uint64_t msi_addr;
+	uint32_t msi_data;
 };
 
 struct microvm_state {
@@ -70,12 +75,22 @@ struct microvm_state {
 	struct venus_pci_dev venus_dev;
 	struct microvm_pt_slot pt_slots[MICROVM_MAX_PT_DEVICES];
 	uint32_t pt_active_count;
+	bool iommu_ram_mapped;
+	bool iommu_shm_mapped;
+	uint32_t vioapic_regsel;
 
 	pthread_mutex_t halt_lock;
 	pthread_cond_t halt_cond;
 	bool wakeup_pending;
 	bool running;
 	bool verbose;
+
+	pthread_t power_thread;
+	bool power_thread_started;
+	pthread_mutex_t power_lock;
+	pthread_cond_t power_cond;
+	int power_pending;
+	bool power_stop;
 };
 
 static struct microvm_state *g_vm = NULL;
@@ -84,9 +99,54 @@ static struct microvm_state *g_vm = NULL;
 static void
 handle_signal(int sig)
 {
-	(void)sig;
 	/* Async-signal-safe only: HLT timedwait polls every 5 ms. */
-	g_stop_requested = 1;
+	if (sig == SIGUSR1)
+		g_power_req = 1;
+	else if (sig == SIGUSR2)
+		g_power_req = 2;
+	else
+		g_stop_requested = 1;
+}
+
+
+static void *
+vm_power_thread(void *opaque)
+{
+	struct microvm_state *vm = (struct microvm_state *)opaque;
+	for (;;) {
+		pthread_mutex_lock(&vm->power_lock);
+		while (vm->power_pending == 0 && !vm->power_stop)
+			pthread_cond_wait(&vm->power_cond, &vm->power_lock);
+		int req = vm->power_pending;
+		vm->power_pending = 0;
+		bool stop = vm->power_stop;
+		pthread_mutex_unlock(&vm->power_lock);
+
+		if (stop)
+			break;
+		if (req != 1 && req != 2)
+			continue;
+
+		uint32_t target = (req == 1) ? VENUS_POWER_CMD_SUSPEND
+			: VENUS_POWER_CMD_RESUME;
+		struct venus_client *vc = NULL;
+		int err = venus_client_connect(vm->venus_dev.socket_path,
+			"gpu_microvm_power", &vc);
+		if (err == 0 && vc != NULL) {
+			struct venus_rsp_power_state rsp;
+			memset(&rsp, 0, sizeof(rsp));
+			err = venus_client_power_state(vc, target, &rsp);
+			venus_client_disconnect(vc);
+			fprintf(stderr, "gpu_microvm: host power %s -> %s (suspended=%u)\n",
+				(target == VENUS_POWER_CMD_SUSPEND) ? "SUSPEND" : "RESUME",
+				(err == 0) ? "ok" : venus_strerror(err), rsp.suspended);
+		} else {
+			fprintf(stderr, "gpu_microvm: host power %s connect failed: %s\n",
+				(target == VENUS_POWER_CMD_SUSPEND) ? "SUSPEND" : "RESUME",
+				venus_strerror(err));
+		}
+	}
+	return NULL;
 }
 
 
@@ -149,10 +209,20 @@ vm_pt_cfg_write_cb(void *opaque, struct pci_device *pdev,
 		uint64_t msi_addr = 0;
 		uint32_t msi_data = 0;
 		if (pci_device_get_msi(pdev, &msi_addr, &msi_data)) {
-			(void)nvmm_pci_msi_map(&vm->mach, slot->pt_handle, 0,
-				false, msi_addr, msi_data);
-		} else {
+			if (!slot->msi_mapped || slot->msi_addr != msi_addr ||
+			    slot->msi_data != msi_data) {
+				if (nvmm_pci_msi_map(&vm->mach, slot->pt_handle, 0,
+				    false, msi_addr, msi_data) == 0) {
+					slot->msi_mapped = true;
+					slot->msi_addr = msi_addr;
+					slot->msi_data = msi_data;
+				}
+			}
+		} else if (slot->msi_mapped) {
 			(void)nvmm_pci_msi_unmap(&vm->mach, slot->pt_handle);
+			slot->msi_mapped = false;
+			slot->msi_addr = 0;
+			slot->msi_data = 0;
 		}
 	}
 }
@@ -176,13 +246,15 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 
 	struct nvmm_ioc_iommu_info iommu;
 	if (nvmm_iommu_info(&iommu) == -1 || !iommu.available) {
-		fprintf(stderr, "gpu_microvm: Intel VT-d IOMMU not available; "
+		fprintf(stderr, "gpu_microvm: IOMMU (Intel VT-d / AMD-Vi) not available; "
 			"cannot pass through PCIe devices safely\n");
 		return VENUS_ERR_NOTSUP;
 	}
-	fprintf(stderr, "gpu_microvm: VT-d IOMMU ready (DRHDs=%u HAW=%u AGAW=%u "
+	const char *iommu_kind = (iommu.available == NVMM_IOMMU_AMD_VI)
+		? "AMD-Vi" : "Intel VT-d";
+	fprintf(stderr, "gpu_microvm: %s IOMMU ready (units=%u HAW=%u AGAW=%u "
 		"coherent=%u PT=%u)\n",
-		iommu.drhd_count, iommu.host_addr_width, iommu.agaw_bits,
+		iommu_kind, iommu.drhd_count, iommu.host_addr_width, iommu.agaw_bits,
 		iommu.snoop_coherent, iommu.passthrough_supported);
 
 	/* Pin Guest RAM and BAR2 shared memory into VT-d IOMMU domain */
@@ -192,6 +264,7 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 			strerror(errno));
 		return venus_from_errno(errno);
 	}
+	vm->iommu_ram_mapped = true;
 	if (nvmm_iommu_map(&vm->mach, (uintptr_t)vm->shm_hva,
 	    VENUS_DEFAULT_BAR2_GPA, (size_t)vm->shm_size,
 	    NVMM_PROT_READ | NVMM_PROT_WRITE) == -1) {
@@ -199,6 +272,7 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 			strerror(errno));
 		return venus_from_errno(errno);
 	}
+	vm->iommu_shm_mapped = true;
 
 	uint64_t next_bar32_gpa = 0xE0000000ULL;
 	uint64_t next_bar64_gpa = 0x200000000ULL; /* 8 GiB high-MMIO for large/ReBAR */
@@ -217,14 +291,32 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 		slot->vm = vm;
 		slot->active = true;
 
+		/*
+		 * Headless GPU microVMs do not execute legacy VGA Option ROMs.
+		 * Expose passed-through VGA GPUs (0x0300xx) as Display Controller
+		 * (0x038000) so Linux vgaarb does not mark them as already-POSTed
+		 * boot VGA and amdgpu runs ATOM BIOS ASIC_Init from VFCT.
+		 */
+		uint32_t guest_class = slot->info.class_code;
+		if ((guest_class & 0xFFFF00U) == 0x030000U)
+			guest_class = 0x038000U;
+
 		struct pci_device *pdev = pci_bus_add_device(&vm->pci,
 			(uint8_t)(VENUS_PCI_SLOT + 1U + i), 0,
 			slot->info.vendor_id, slot->info.device_id,
-			slot->info.class_code, slot->info.revision,
+			guest_class, slot->info.revision,
 			slot->info.subsys_vendor_id, slot->info.subsys_id,
 			(uint8_t)(12U + i), 1U);
 		if (pdev == NULL)
 			return VENUS_ERR_NOMEM;
+		/*
+		 * Hardware device starts with Memory Space & Bus Master disabled
+		 * after nvmm_pt_do_flr(). Reflect that in virtual config space so
+		 * Linux pci_enable_device()/pci_set_master() always write PCI_CMD
+		 * and trigger vm_pt_cfg_write_cb() to enable real hardware DMA.
+		 */
+		pdev->config[0x04] = 0x00U;
+		pdev->config[0x05] = 0x00U;
 		slot->pci_dev = pdev;
 
 		for (uint8_t b = 0; b < 6; b++) {
@@ -319,6 +411,25 @@ vm_io_callback(struct nvmm_io *io)
 		return;
 	}
 
+	/* ACPI PM1a_EVT (0x600), PM1a_CNT (0x604), PM_TMR (0x608, 3.579545 MHz) */
+	if (port >= 0x600U && port <= 0x60BU) {
+		if (io->in) {
+			uint32_t val = 0;
+			if (port == 0x604U) {
+				val = 1U; /* SCI_EN = 1 (ACPI already enabled) */
+			} else if (port == 0x608U) {
+				struct timespec ts;
+				clock_gettime(CLOCK_MONOTONIC, &ts);
+				uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL
+					+ (uint64_t)ts.tv_nsec;
+				val = (uint32_t)(((ns * 3579545ULL) / 1000000000ULL)
+					& 0x00FFFFFFULL);
+			}
+			memcpy(io->data, &val, io->size <= 4 ? io->size : 4);
+		}
+		return;
+	}
+
 	/* Standard reboot port 0xCF9 / keyboard controller 0x64 reset. */
 	if (!io->in && ((port == 0xCF9U && (io->data[0] & 0x06U) != 0) ||
 	    (port == 0x64U && io->data[0] == 0xFEU))) {
@@ -361,16 +472,34 @@ vm_mem_callback(struct nvmm_mem *mem)
 	}
 
 	/* In-kernel vIOAPIC MMIO */
+	/* Virtual I/O APIC MMIO: 0x00=IOREGSEL, 0x10=IOWIN, 0x40=EOIR */
 	if (gpa >= VIOAPIC_BASE_GPA && gpa < VIOAPIC_BASE_GPA + VIOAPIC_SIZE) {
-		uint32_t reg = (uint32_t)(gpa - VIOAPIC_BASE_GPA);
-		if (mem->write) {
+		uint32_t off = (uint32_t)(gpa - VIOAPIC_BASE_GPA);
+		if (off == 0x00U) {
+			if (mem->write) {
+				uint32_t sel = 0;
+				memcpy(&sel, mem->data, mem->size <= 4 ? mem->size : 4);
+				vm->vioapic_regsel = sel & 0xFFU;
+			} else {
+				uint32_t sel = vm->vioapic_regsel;
+				memcpy(mem->data, &sel, mem->size <= 4 ? mem->size : 4);
+			}
+		} else if (off == 0x10U) {
+			if (mem->write) {
+				uint64_t val = 0;
+				memcpy(&val, mem->data, mem->size <= 4 ? mem->size : 4);
+				(void)nvmm_vioapic_write(mem->mach, vm->vioapic_regsel, val);
+			} else {
+				uint64_t val = 0;
+				(void)nvmm_vioapic_read(mem->mach, vm->vioapic_regsel, &val);
+				memcpy(mem->data, &val, mem->size <= 4 ? mem->size : 4);
+			}
+		} else if (off == 0x40U && mem->write) {
 			uint64_t val = 0;
-			memcpy(&val, mem->data, mem->size <= 8 ? mem->size : 8);
-			(void)nvmm_vioapic_write(mem->mach, reg, val);
-		} else {
-			uint64_t val = 0;
-			(void)nvmm_vioapic_read(mem->mach, reg, &val);
-			memcpy(mem->data, &val, mem->size <= 8 ? mem->size : 8);
+			memcpy(&val, mem->data, mem->size <= 4 ? mem->size : 4);
+			(void)nvmm_vioapic_write(mem->mach, 0x40U, val);
+		} else if (!mem->write) {
+			memset(mem->data, 0, mem->size);
 		}
 		return;
 	}
@@ -582,6 +711,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	bool vcpu_created = false;
 	bool ram_mapped = false;
 	bool shm_mapped = false;
+	bool venus_dev_init = false;
 	int rc = 0;
 
 	if (cfg == NULL || cfg->kernel_path == NULL)
@@ -595,6 +725,8 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	vm.running = true;
 	pthread_mutex_init(&vm.halt_lock, NULL);
 	pthread_cond_init(&vm.halt_cond, NULL);
+	pthread_mutex_init(&vm.power_lock, NULL);
+	pthread_cond_init(&vm.power_cond, NULL);
 
 	bzimage = read_entire_file(cfg->kernel_path, &bzimage_size);
 	if (bzimage == NULL) {
@@ -692,6 +824,46 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 		goto out;
 	}
 
+	/* Inject optional extra ACPI tables (e.g., AMD iGPU VFCT VBIOS) */
+	for (uint32_t t = 0; t < cfg->acpi_table_count; t++) {
+		size_t tsize = 0;
+		uint8_t *tbuf = read_entire_file(cfg->acpi_tables[t], &tsize);
+		if (tbuf == NULL) {
+			fprintf(stderr, "gpu_microvm: failed to read ACPI table '%s': %s\n",
+				cfg->acpi_tables[t], strerror(errno));
+			rc = venus_from_errno(errno);
+			goto out;
+		}
+		if (tsize >= 76U && memcmp(tbuf, "VFCT", 4) == 0 &&
+		    (cfg->has_vfct_bdf || cfg->pt_count > 0)) {
+			uint8_t gbus = cfg->has_vfct_bdf ? cfg->vfct_bdf.bus : 0U;
+			uint8_t gdev = cfg->has_vfct_bdf ? cfg->vfct_bdf.dev
+				: (uint8_t)(VENUS_PCI_SLOT + 1U);
+			uint8_t gfunc = cfg->has_vfct_bdf ? cfg->vfct_bdf.func : 0U;
+			int prc = linux_boot_patch_vfct_bdf(tbuf, tsize, gbus, gdev, gfunc);
+			if (prc < 0) {
+				fprintf(stderr, "gpu_microvm: VFCT BDF patch failed for '%s': %s\n",
+					cfg->acpi_tables[t], venus_strerror(prc));
+				free(tbuf);
+				rc = prc;
+				goto out;
+			}
+			fprintf(stderr, "gpu_microvm: patched ACPI VFCT BDF -> %02x:%02x.%u\n",
+				gbus, gdev, gfunc);
+		}
+		int arc = linux_boot_add_acpi_table(vm.ram_hva, vm.ram_size,
+			&boot_info, tbuf, tsize);
+		free(tbuf);
+		if (arc < 0) {
+			fprintf(stderr, "gpu_microvm: failed to inject ACPI table '%s': %s\n",
+				cfg->acpi_tables[t], venus_strerror(arc));
+			rc = arc;
+			goto out;
+		}
+		fprintf(stderr, "gpu_microvm: injected ACPI table '%s' (%zu bytes)\n",
+			cfg->acpi_tables[t], tsize);
+	}
+
 	/* Initialize virtual devices */
 	uart16550_init(&vm.uart, uart_tx_handler, vm_irq_line_handler, &vm);
 	pci_bus_init(&vm.pci);
@@ -705,6 +877,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 			venus_strerror(rc));
 		goto out;
 	}
+	venus_dev_init = true;
 
 	rc = venus_pci_dev_start_ctrl_server(&vm.venus_dev, cfg->socket_path);
 	if (rc < 0) {
@@ -743,8 +916,13 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	}
 
 	g_vm = &vm;
+	if (pthread_create(&vm.power_thread, NULL, vm_power_thread, &vm) == 0)
+		vm.power_thread_started = true;
+
 	signal(SIGINT, handle_signal);
 	signal(SIGTERM, handle_signal);
+	signal(SIGUSR1, handle_signal);
+	signal(SIGUSR2, handle_signal);
 
 	fprintf(stderr, "gpu_microvm: booting Linux (proto 0x%04x, RAM %llu MiB, "
 		"BAR2 SHM %llu MiB area_id=%d, socket=%s)\n",
@@ -754,7 +932,18 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 		(int)vm.shm_area,
 		vm.venus_dev.socket_path);
 
+	uint64_t exit_count = 0;
 	while (vm.running && !g_stop_requested) {
+		if (g_power_req != 0) {
+			int preq = (int)g_power_req;
+			g_power_req = 0;
+			if (vm.power_thread_started) {
+				pthread_mutex_lock(&vm.power_lock);
+				vm.power_pending = preq;
+				pthread_cond_signal(&vm.power_cond);
+				pthread_mutex_unlock(&vm.power_lock);
+			}
+		}
 		if (nvmm_vcpu_run(&vm.mach, &vm.vcpu) == -1) {
 			if (errno == EINTR)
 				continue;
@@ -762,6 +951,17 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 				strerror(errno));
 			rc = venus_from_errno(errno);
 			break;
+		}
+		exit_count++;
+		if (vm.verbose && (exit_count <= 20 || (exit_count % 50000) == 0)) {
+			uint64_t rip = 0;
+			if (nvmm_vcpu_getstate(&vm.mach, &vm.vcpu, NVMM_X64_STATE_GPRS) == 0)
+				rip = vm.vcpu.state->gprs[NVMM_X64_GPR_RIP];
+			fprintf(stderr, "gpu_microvm: [exit #%llu] reason=0x%llx rip=0x%llx\n",
+				(unsigned long long)exit_count,
+				(unsigned long long)vm.vcpu.exit->reason,
+				(unsigned long long)rip);
+			fflush(stderr);
 		}
 
 		switch (vm.vcpu.exit->reason) {
@@ -808,27 +1008,90 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 				handle_wrmsr(&vm);
 				break;
 
-			case NVMM_VCPU_EXIT_SHUTDOWN:
-				fprintf(stderr, "gpu_microvm: guest shutdown\n");
-				vm.running = false;
+			case NVMM_VCPU_EXIT_INT_READY:
+			case NVMM_VCPU_EXIT_NMI_READY:
+			case NVMM_VCPU_EXIT_TPR_CHANGED:
 				break;
 
-			default:
-				if (vm.verbose) {
-					fprintf(stderr, "gpu_microvm: exit reason 0x%llx\n",
-						(unsigned long long)vm.vcpu.exit->reason);
+			case NVMM_VCPU_EXIT_MONITOR:
+			case NVMM_VCPU_EXIT_MWAIT:
+				if (nvmm_vcpu_getstate(&vm.mach, &vm.vcpu,
+				    NVMM_X64_STATE_GPRS) == 0) {
+					vm.vcpu.state->gprs[NVMM_X64_GPR_RIP] =
+						vm.vcpu.exit->u.insn.npc;
+					(void)nvmm_vcpu_setstate(&vm.mach, &vm.vcpu,
+						NVMM_X64_STATE_GPRS);
 				}
+				break;
+
+			case NVMM_VCPU_EXIT_SHUTDOWN: {
+				uint64_t rip = 0, cr0 = 0, cr3 = 0;
+				if (nvmm_vcpu_getstate(&vm.mach, &vm.vcpu,
+				    NVMM_X64_STATE_GPRS | NVMM_X64_STATE_CRS) == 0) {
+					rip = vm.vcpu.state->gprs[NVMM_X64_GPR_RIP];
+					cr0 = vm.vcpu.state->crs[NVMM_X64_CR_CR0];
+					cr3 = vm.vcpu.state->crs[NVMM_X64_CR_CR3];
+				}
+				fprintf(stderr, "gpu_microvm: guest shutdown "
+					"(RIP=0x%llx CR0=0x%llx CR3=0x%llx)\n",
+					(unsigned long long)rip,
+					(unsigned long long)cr0,
+					(unsigned long long)cr3);
+				fflush(stderr);
 				vm.running = false;
 				break;
+			}
+
+			default: {
+				uint64_t rip = 0, cr0 = 0, cr3 = 0;
+				if (nvmm_vcpu_getstate(&vm.mach, &vm.vcpu,
+				    NVMM_X64_STATE_GPRS | NVMM_X64_STATE_CRS) == 0) {
+					rip = vm.vcpu.state->gprs[NVMM_X64_GPR_RIP];
+					cr0 = vm.vcpu.state->crs[NVMM_X64_CR_CR0];
+					cr3 = vm.vcpu.state->crs[NVMM_X64_CR_CR3];
+				}
+				fprintf(stderr, "gpu_microvm: unhandled exit reason 0x%llx "
+					"(RIP=0x%llx CR0=0x%llx CR3=0x%llx)\n",
+					(unsigned long long)vm.vcpu.exit->reason,
+					(unsigned long long)rip,
+					(unsigned long long)cr0,
+					(unsigned long long)cr3);
+				fflush(stderr);
+				vm.running = false;
+				break;
+			}
 		}
 	}
 
 out:
 	g_vm = NULL;
-	venus_pci_dev_destroy(&vm.venus_dev);
+	if (vm.power_thread_started) {
+		pthread_mutex_lock(&vm.power_lock);
+		vm.power_stop = true;
+		pthread_cond_signal(&vm.power_cond);
+		pthread_mutex_unlock(&vm.power_lock);
+		pthread_join(vm.power_thread, NULL);
+	}
+	if (venus_dev_init)
+		venus_pci_dev_destroy(&vm.venus_dev);
 	pci_bus_destroy(&vm.pci);
 	if (vcpu_created)
 		nvmm_vcpu_destroy(&vm.mach, &vm.vcpu);
+	for (uint32_t i = 0; i < MICROVM_MAX_PT_DEVICES; i++) {
+		if (vm.pt_slots[i].active) {
+			(void)nvmm_pci_detach(&vm.mach, vm.pt_slots[i].pt_handle);
+			vm.pt_slots[i].active = false;
+		}
+	}
+	if (vm.iommu_shm_mapped) {
+		(void)nvmm_iommu_unmap(&vm.mach, VENUS_DEFAULT_BAR2_GPA,
+			(size_t)vm.shm_size);
+		vm.iommu_shm_mapped = false;
+	}
+	if (vm.iommu_ram_mapped) {
+		(void)nvmm_iommu_unmap(&vm.mach, 0, (size_t)vm.ram_size);
+		vm.iommu_ram_mapped = false;
+	}
 	if (shm_mapped) {
 		nvmm_gpa_unmap(&vm.mach, (uintptr_t)vm.shm_hva,
 			VENUS_DEFAULT_BAR2_GPA, (size_t)vm.shm_size);
@@ -847,6 +1110,8 @@ out:
 		nvmm_machine_destroy(&vm.mach);
 	free(initrd);
 	free(bzimage);
+	pthread_cond_destroy(&vm.power_cond);
+	pthread_mutex_destroy(&vm.power_lock);
 	pthread_cond_destroy(&vm.halt_cond);
 	pthread_mutex_destroy(&vm.halt_lock);
 	return rc;
