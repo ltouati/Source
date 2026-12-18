@@ -146,6 +146,10 @@ nvmm_vcpu_alloc(struct nvmm_machine *mach, nvmm_cpuid_t cpuid,
 #ifdef __HAIKU__
 	vcpu->hlt_waiting = 0;
 	vcpu->hlt_sem = create_sem(0, "nvmm vcpu hlt");
+	if (vcpu->hlt_sem < 0) {
+		vcpu->present = false;
+		return ENOMEM;
+	}
 #endif
 	*ret = vcpu;
 	return 0;

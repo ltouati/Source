@@ -1972,6 +1972,7 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 #ifdef __HAIKU__
 		if (exit->reason == NVMM_VCPU_EXIT_HALTED &&
+		    vcpu->hlt_sem >= 0 &&
 		    vcpu->vlapic != NULL && vcpu->vlapic->present &&
 		    (vmcb->state.rflags & PSL_I) != 0) {
 			svm_vcpu_guest_misc_leave(vcpu);
