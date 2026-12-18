@@ -158,6 +158,67 @@ nvmm_pt_do_flr(pci_module_info *pci, uint8_t bus, uint8_t dev, uint8_t func,
 }
 
 
+/*
+ * Quiesce active Intel IGD UEFI GOP primary/cursor display planes BEFORE
+ * disabling Bus Master or enabling VT-d remapping on DRHD[0]. Otherwise the
+ * live display engine keeps issuing DMA reads to host stolen RAM (RMRR) across
+ * the VT-d transition, causing DMA faults and brief scrambled screen noise
+ * until the guest i915 driver disables the inherited BIOS plane.
+ */
+static void
+nvmm_pt_quiesce_igd_display(pci_module_info *pci, const pci_info *pinfo,
+	const struct nvmm_pt_bar_desc bars[6])
+{
+	if (bars[0].hpa == 0 || (bars[0].flags & NVMM_PT_BAR_IO) != 0 ||
+	    bars[0].size < 0x80000ULL || (bars[0].hpa & (B_PAGE_SIZE - 1)) != 0 ||
+	    bars[0].hpa > UINT64_MAX - 0x74000ULL)
+		return;
+
+	uint16_t cmd = (uint16_t)pci->read_pci_config(pinfo->bus, pinfo->device,
+		pinfo->function, PCI_command, 2);
+	if ((cmd & PCI_command_memory) == 0)
+		return;
+
+	void *va = NULL;
+	area_id area = map_physical_memory("nvmm_igd_quiesce",
+		(phys_addr_t)(bars[0].hpa + 0x70000ULL), 0x4000,
+		B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &va);
+	if (area < 0 || va == NULL)
+		return;
+
+	volatile uint32_t *mmio = (volatile uint32_t *)va;
+	bool disabled_any = false;
+
+	/* Pipes A, B, C: DSPxCNTR/PLANE_CTL_1 at +0x180, DSPxSURF at +0x19C */
+	for (uint32_t pipe = 0; pipe < 3; pipe++) {
+		uint32_t base = pipe * 0x1000U;
+		uint32_t ctl = mmio[(base + 0x180U) / 4U];
+		if (ctl != 0xFFFFFFFFU && (ctl & (1U << 31)) != 0) {
+			mmio[(base + 0x180U) / 4U] = ctl & ~(1U << 31);
+			mmio[(base + 0x19CU) / 4U] = 0U;
+			disabled_any = true;
+		}
+		uint32_t cur = mmio[(base + 0x080U) / 4U];
+		if (cur != 0xFFFFFFFFU && (cur & 0x3FU) != 0) {
+			mmio[(base + 0x080U) / 4U] = 0U;
+			mmio[(base + 0x084U) / 4U] = 0U;
+			disabled_any = true;
+		}
+	}
+
+	/* Readback to flush posted MMIO writes */
+	(void)mmio[0x180U / 4U];
+	delete_area(area);
+
+	/* Allow ~1.5 VBlanks (at 60 Hz) for double-buffered plane disable to latch */
+	if (disabled_any) {
+		dprintf("nvmm_vfio: quiesced active Intel IGD boot display planes\n");
+		snooze(25000);
+	}
+}
+
+
 static void
 nvmm_pt_unmap_msi_locked(pci_module_info *pci, struct nvmm_pt_device *ptd)
 {
@@ -533,15 +594,20 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 		}
 	}
 
+	nvmm_pt_read_bars(pci, &pinfo, slot->bars);
+
+	uint32_t attach_flags = 0;
+	if (args->segment == 0 && args->bus == 0 && args->dev == 2 && args->func == 0
+	    && pinfo.vendor_id == 0x8086U && pinfo.class_base == PCI_display) {
+		attach_flags |= NVMM_VTD_ATTACH_IGD_RMRR_OK;
+		nvmm_pt_quiesce_igd_display(pci, &pinfo, slot->bars);
+	}
+
 	/* Quiesce device & perform FLR BEFORE binding to VT-d */
 	nvmm_pt_do_flr(pci, args->bus, args->dev, args->func,
 		slot->has_flr, slot->pcie_cap_off);
 
 	/* Bind device into VM's isolated Intel VT-d domain */
-	uint32_t attach_flags = 0;
-	if (args->segment == 0 && args->bus == 0 && args->dev == 2 && args->func == 0
-	    && pinfo.vendor_id == 0x8086U && pinfo.class_base == PCI_display)
-		attach_flags |= NVMM_VTD_ATTACH_IGD_RMRR_OK;
 	int vtd_err = nvmm_vtd_attach_device(pt->vtd_domain, args->segment,
 		args->bus, args->dev, args->func, attach_flags);
 	if (vtd_err != 0) {
@@ -553,7 +619,6 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 		return vtd_err;
 	}
 
-	nvmm_pt_read_bars(pci, &pinfo, slot->bars);
 	slot->vtd_attached = true;
 	slot->handle = ++pt->next_handle;
 	slot->present = true;
