@@ -52,8 +52,8 @@ bool
 VenusHWInterface::IsDisabledBySafeMode()
 {
 	const char* env = getenv("RENKU_DISABLE_GPU_MICROVM");
-	if (env != NULL && (strcmp(env, "1") == 0 || strcmp(env, "true") == 0))
-		return true;
+	if (env != NULL && env[0] != '\0')
+		return strcmp(env, "0") != 0;
 
 #ifdef __HAIKU__
 	char buf[16];
