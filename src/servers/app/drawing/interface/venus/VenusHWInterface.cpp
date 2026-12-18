@@ -121,13 +121,28 @@ VenusHWInterface::Initialize()
 	if (sock == NULL || sock[0] == '\0')
 		sock = VENUS_CTRL_DEFAULT_SOCKET;
 
-	// Fast non-blocking probe: if the microVM socket doesn't exist, fall back
-	// immediately to AccelerantHWInterface (UEFI GOP / VESA / native driver).
+	// Fast non-blocking probe when no microVM is starting. If the boot
+	// service created /tmp/renku-venus.booting, wait up to 15 seconds for
+	// Linux + DRM/KMS + venus_guestd to finish booting before falling back
+	// cleanly to AccelerantHWInterface (UEFI GOP / VESA / native driver).
+	const char* bootMarker = "/tmp/renku-venus.booting";
+	bigtime_t deadline = system_time() + 15000000LL;
+	while (access(sock, F_OK) != 0 && access(bootMarker, F_OK) == 0
+		&& system_time() < deadline) {
+		snooze(100000);
+	}
 	if (access(sock, F_OK) != 0)
 		return B_ENTRY_NOT_FOUND;
 
-	if (venus_client_connect(sock, "app_server-kms", &fClient) != 0)
-		return B_ERROR;
+	int connectRc = -1;
+	for (;;) {
+		connectRc = venus_client_connect(sock, "app_server-kms", &fClient);
+		if (connectRc == 0)
+			break;
+		if (access(bootMarker, F_OK) != 0 || system_time() >= deadline)
+			return B_ERROR;
+		snooze(200000);
+	}
 
 	const struct venus_rsp_hello* info = venus_client_info(fClient);
 	if (info == NULL || (info->server_features & VENUS_FEAT_KMS_DISPLAY) == 0) {
