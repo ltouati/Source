@@ -89,15 +89,19 @@ renku_vn_winsys_open(const char *socket_path, const char *app_name,
 		return rc;
 	}
 
-	rc = venus_client_ctx_create(ws->client, RENKU_VN_CAPSET_ID_VENUS,
-		app_name != NULL ? app_name : "mesa-venus", &ws->ctx_id);
+	const struct venus_rsp_hello *info = venus_client_info(ws->client);
+	uint32_t ctx_flags = 0;
+	if (info != NULL && (info->server_features & VENUS_FEAT_VIRGL_VENUS) != 0)
+		ctx_flags |= VENUS_CTX_FLAG_VIRGL_VENUS;
+
+	rc = venus_client_ctx_create_ex(ws->client, RENKU_VN_CAPSET_ID_VENUS,
+		ctx_flags, app_name != NULL ? app_name : "mesa-venus", &ws->ctx_id);
 	if (rc != 0) {
 		venus_client_disconnect(ws->client);
 		free(ws);
 		return rc;
 	}
 
-	const struct venus_rsp_hello *info = venus_client_info(ws->client);
 	if (info != NULL) {
 		ws->server_features = info->server_features;
 		memcpy(ws->backend_name, info->backend_name,
@@ -198,9 +202,10 @@ renku_vn_winsys_bo_create(struct renku_vn_winsys *ws, uint64_t blob_id,
 		return VENUS_ERR_INVALID;
 
 	memset(out_bo, 0, sizeof(*out_bo));
+	uint32_t blob_mem = (blob_id == 0)
+		? VENUS_BLOB_MEM_GUEST : VENUS_BLOB_MEM_HOST3D;
 	int rc = venus_client_blob_create(ws->client, ws->ctx_id,
-		VENUS_BLOB_MEM_HOST3D_GUEST, blob_flags, blob_id,
-		(uint64_t)size, &out_bo->blob);
+		blob_mem, blob_flags, blob_id, (uint64_t)size, &out_bo->blob);
 	if (rc != 0)
 		return rc;
 
@@ -245,6 +250,57 @@ renku_vn_winsys_wait_fence(struct renku_vn_winsys *ws, uint64_t fence_id,
 	if (ws == NULL || ws->client == NULL)
 		return VENUS_ERR_INVALID;
 	return venus_client_wait_fence(ws->client, fence_id, timeout_ms);
+}
+
+static inline int
+renku_vn_winsys_bo_sync(struct renku_vn_winsys *ws,
+	const struct renku_vn_bo *bo, uint32_t direction,
+	uint64_t offset, uint64_t size)
+{
+	if (ws == NULL || ws->client == NULL || bo == NULL)
+		return VENUS_ERR_INVALID;
+	return venus_client_blob_sync(ws->client, ws->ctx_id, &bo->blob,
+		direction, offset, size);
+}
+
+static inline int
+renku_vn_winsys_bo_get_map_info(struct renku_vn_winsys *ws,
+	const struct renku_vn_bo *bo, struct venus_rsp_blob_map_info *out_info)
+{
+	if (ws == NULL || ws->client == NULL || bo == NULL || out_info == NULL)
+		return VENUS_ERR_INVALID;
+	return venus_client_blob_get_map_info(ws->client, ws->ctx_id,
+		bo->res_id, out_info);
+}
+
+static inline int
+renku_vn_winsys_bo_export_scanout(struct renku_vn_winsys *ws,
+	const struct renku_vn_bo *bo, uint32_t width, uint32_t height,
+	uint32_t stride, uint32_t drm_format,
+	struct venus_rsp_blob_export_scanout *out_rsp)
+{
+	if (ws == NULL || ws->client == NULL || bo == NULL || out_rsp == NULL)
+		return VENUS_ERR_INVALID;
+	struct venus_cmd_blob_export_scanout cmd;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.resource_id = bo->res_id;
+	cmd.width = width;
+	cmd.height = height;
+	cmd.stride = stride;
+	cmd.drm_format = drm_format;
+	return venus_client_blob_export_scanout(ws->client, ws->ctx_id, &cmd, out_rsp);
+}
+
+static inline bool
+renku_vn_winsys_has_virgl_venus(const struct renku_vn_winsys *ws)
+{
+	return ws != NULL && (ws->server_features & VENUS_FEAT_VIRGL_VENUS) != 0;
+}
+
+static inline bool
+renku_vn_winsys_has_video_decode(const struct renku_vn_winsys *ws)
+{
+	return ws != NULL && (ws->server_features & VENUS_FEAT_VIDEO_DECODE) != 0;
 }
 
 static inline bool

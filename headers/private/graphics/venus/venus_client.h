@@ -59,6 +59,9 @@ int venus_client_get_capset(struct venus_client *client, uint32_t capset_id,
 int venus_client_ctx_create(struct venus_client *client, uint32_t capset_id,
 	const char *name, uint32_t *out_ctx_id);
 
+int venus_client_ctx_create_ex(struct venus_client *client, uint32_t capset_id,
+	uint32_t flags, const char *name, uint32_t *out_ctx_id);
+
 int venus_client_ctx_destroy(struct venus_client *client, uint32_t ctx_id);
 
 int venus_client_blob_create(struct venus_client *client, uint32_t ctx_id,
@@ -67,6 +70,17 @@ int venus_client_blob_create(struct venus_client *client, uint32_t ctx_id,
 
 int venus_client_blob_destroy(struct venus_client *client, uint32_t ctx_id,
 	struct venus_blob *blob);
+
+int venus_client_blob_sync(struct venus_client *client, uint32_t ctx_id,
+	const struct venus_blob *blob, uint32_t direction,
+	uint64_t offset, uint64_t size);
+
+int venus_client_blob_get_map_info(struct venus_client *client, uint32_t ctx_id,
+	uint32_t resource_id, struct venus_rsp_blob_map_info *out_info);
+
+int venus_client_blob_export_scanout(struct venus_client *client, uint32_t ctx_id,
+	const struct venus_cmd_blob_export_scanout *cmd,
+	struct venus_rsp_blob_export_scanout *out_rsp);
 
 /*
  * Submit a Venus command stream.

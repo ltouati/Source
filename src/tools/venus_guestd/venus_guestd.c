@@ -884,10 +884,17 @@ struct vk_funcs {
 /* Optional virglrenderer dynamic ABI (VIRGL_RENDERER_VENUS)                  */
 /* -------------------------------------------------------------------------- */
 
-#define VIRGL_RENDERER_USE_ASYNC_FENCE_CB	(1U << 6)
-#define VIRGL_RENDERER_RENDER_SERVER		(1U << 10)
-#define VIRGL_RENDERER_VENUS			(1U << 12)
-#define VIRGL_RENDERER_NO_VIRGL			(1U << 13)
+/* Exact virglrenderer 1.2.0 init flags (verified from virglrenderer.h) */
+#define VIRGL_RENDERER_THREAD_SYNC		(1U << 1)
+#define VIRGL_RENDERER_USE_EXTERNAL_BLOB	(1U << 5)
+#define VIRGL_RENDERER_VENUS			(1U << 6)
+#define VIRGL_RENDERER_NO_VIRGL			(1U << 7)
+#define VIRGL_RENDERER_ASYNC_FENCE_CB		(1U << 8)
+#define VIRGL_RENDERER_RENDER_SERVER		(1U << 9)
+
+#define VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF	0x0001U
+#define VIRGL_RENDERER_BLOB_FD_TYPE_OPAQUE	0x0002U
+#define VIRGL_RENDERER_BLOB_FD_TYPE_SHM		0x0003U
 
 struct virgl_renderer_callbacks {
 	int version;
@@ -916,14 +923,21 @@ struct virgl_funcs {
 	void *lib;
 	bool active;
 	int (*init)(void *cookie, int flags, struct virgl_renderer_callbacks *cb);
+	void (*cleanup)(void *cookie);
 	void (*poll)(void);
 	void (*get_cap_set)(uint32_t set, uint32_t *max_ver, uint32_t *max_size);
 	void (*fill_caps)(uint32_t set, uint32_t version, void *caps);
 	int (*context_create_with_flags)(uint32_t ctx_id, uint32_t ctx_flags,
 		uint32_t nlen, const char *name);
 	void (*context_destroy)(uint32_t handle);
+	void (*context_poll)(uint32_t ctx_id);
+	int (*context_get_poll_fd)(uint32_t ctx_id);
 	int (*resource_create_blob)(
 		const struct virgl_renderer_resource_create_blob_args *args);
+	int (*resource_map)(uint32_t res_handle, void **map, uint64_t *out_size);
+	int (*resource_unmap)(uint32_t res_handle);
+	int (*resource_get_map_info)(uint32_t res_handle, uint32_t *map_info);
+	int (*resource_export_blob)(uint32_t res_id, uint32_t *fd_type, int *fd);
 	void (*resource_unref)(uint32_t res_handle);
 	void (*ctx_attach_resource)(int ctx_id, int res_handle);
 	void (*ctx_detach_resource)(int ctx_id, int res_handle);
@@ -943,19 +957,29 @@ struct virgl_funcs {
 
 struct guest_blob_entry {
 	bool in_use;
+	bool use_virgl;
 	uint32_t owner_ch;
 	uint32_t resource_id;
 	uint32_t ctx_id;
+	uint32_t blob_mem;
+	uint32_t blob_flags;
 	uint64_t shm_offset;
 	uint64_t size;
 	struct iovec iov;
+	void *virgl_map;
+	uint64_t virgl_map_size;
+	int export_fd;
+	uint32_t export_fd_type;
+	uint32_t scanout_token;
 };
 
 struct guest_ctx_entry {
 	bool in_use;
+	bool use_virgl;
 	uint32_t owner_ch;
 	uint32_t ctx_id;
 	uint32_t capset_id;
+	int virgl_poll_fd;
 	char name[64];
 };
 
@@ -1058,7 +1082,9 @@ struct guestd_state {
 	uint32_t vk_queue_flags;
 	bool vk_has_ext_mem_host;
 	bool vk_has_dmabuf_export;
+	bool vk_has_video_decode;
 	bool vk_is_hw_gpu;
+	uint32_t next_scanout_token;
 	struct VkPhysicalDeviceProperties vk_props;
 	struct VkPhysicalDeviceMemoryProperties vk_mem_props;
 	struct rvk_exec_state *rvk;
@@ -1414,9 +1440,10 @@ guestd_init_vulkan(struct guestd_state *g)
 	g->vk_is_hw_gpu = (g->vk_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
 		|| (g->vk_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
 
-	/* Probe optional zero-copy & DMA-BUF export device extensions */
+	/* Probe optional zero-copy, DMA-BUF export, and Vulkan Video extensions */
 	g->vk_has_ext_mem_host = false;
 	g->vk_has_dmabuf_export = false;
+	g->vk_has_video_decode = false;
 	bool has_ext_mem = false;
 	bool has_ext_mem_fd = false;
 	bool has_ext_mem_dmabuf = false;
@@ -1443,6 +1470,8 @@ guestd_init_vulkan(struct guestd_state *g)
 							has_get_mem_req2 = true;
 						else if (strcmp(exts[e].extensionName, "VK_KHR_dedicated_allocation") == 0)
 							has_dedicated_alloc = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_video_decode_queue") == 0)
+							g->vk_has_video_decode = true;
 					}
 				}
 				free(exts);
@@ -2314,50 +2343,27 @@ virgl_cb_write_fence(void *cookie, uint32_t fence)
 
 
 static void
-virgl_cb_write_context_fence(void *cookie, uint32_t ctx_id,
+virgl_cb_write_context_fence(void *cookie, uint32_t vctx,
 	uint32_t ring_idx, uint64_t fence_id)
 {
 	struct guestd_state *g = (struct guestd_state *)cookie;
-	guestd_signal_fence(g, ctx_id, ring_idx, fence_id);
-}
+	uint32_t ch = (vctx >> 24) & 0xFFU;
+	uint32_t local_ctx = vctx & 0x00FFFFFFU;
 
+	if (ch >= VENUS_MAX_CHANNELS || !g->channels[ch].active)
+		return;
 
-static void *
-virgl_cb_create_gl_context(void *cookie, int scanout_idx, void *param)
-{
-	(void)cookie; (void)scanout_idx; (void)param;
-	return NULL;
-}
-
-
-static void
-virgl_cb_destroy_gl_context(void *cookie, void *ctx)
-{
-	(void)cookie; (void)ctx;
-}
-
-
-static int
-virgl_cb_make_current(void *cookie, int scanout_idx, void *ctx)
-{
-	(void)cookie; (void)scanout_idx; (void)ctx;
-	return -1;
-}
-
-
-static int
-virgl_cb_get_drm_fd(void *cookie)
-{
-	(void)cookie;
-	return -1;
-}
-
-
-static int
-virgl_cb_get_server_fd(void *cookie, uint32_t version)
-{
-	(void)cookie; (void)version;
-	return -1;
+	uint32_t prev_ch = g->active_ch;
+	if (prev_ch != ch) {
+		guestd_save_channel(g);
+		guestd_select_channel(g, ch);
+	}
+	guestd_signal_fence(g, local_ctx, ring_idx, fence_id);
+	if (prev_ch != ch) {
+		guestd_save_channel(g);
+		if (prev_ch < VENUS_MAX_CHANNELS && g->channels[prev_ch].active)
+			guestd_select_channel(g, prev_ch);
+	}
 }
 
 
@@ -2386,12 +2392,19 @@ guestd_init_virgl(struct guestd_state *g)
 } while (0)
 
 	LOAD_V(init, "virgl_renderer_init");
+	*(void **)(&v->cleanup) = dlsym(v->lib, "virgl_renderer_cleanup");
 	LOAD_V(poll, "virgl_renderer_poll");
 	*(void **)(&v->get_cap_set) = dlsym(v->lib, "virgl_renderer_get_cap_set");
 	LOAD_V(fill_caps, "virgl_renderer_fill_caps");
 	LOAD_V(context_create_with_flags, "virgl_renderer_context_create_with_flags");
 	LOAD_V(context_destroy, "virgl_renderer_context_destroy");
+	*(void **)(&v->context_poll) = dlsym(v->lib, "virgl_renderer_context_poll");
+	*(void **)(&v->context_get_poll_fd) = dlsym(v->lib, "virgl_renderer_context_get_poll_fd");
 	LOAD_V(resource_create_blob, "virgl_renderer_resource_create_blob");
+	*(void **)(&v->resource_map) = dlsym(v->lib, "virgl_renderer_resource_map");
+	*(void **)(&v->resource_unmap) = dlsym(v->lib, "virgl_renderer_resource_unmap");
+	*(void **)(&v->resource_get_map_info) = dlsym(v->lib, "virgl_renderer_resource_get_map_info");
+	*(void **)(&v->resource_export_blob) = dlsym(v->lib, "virgl_renderer_resource_export_blob");
 	LOAD_V(resource_unref, "virgl_renderer_resource_unref");
 	LOAD_V(ctx_attach_resource, "virgl_renderer_ctx_attach_resource");
 	LOAD_V(ctx_detach_resource, "virgl_renderer_ctx_detach_resource");
@@ -2403,20 +2416,21 @@ guestd_init_virgl(struct guestd_state *g)
 	memset(&cbs, 0, sizeof(cbs));
 	cbs.version = 3;
 	cbs.write_fence = virgl_cb_write_fence;
-	cbs.create_gl_context = virgl_cb_create_gl_context;
-	cbs.destroy_gl_context = virgl_cb_destroy_gl_context;
-	cbs.make_current = virgl_cb_make_current;
-	cbs.get_drm_fd = virgl_cb_get_drm_fd;
 	cbs.write_context_fence = virgl_cb_write_context_fence;
-	cbs.get_server_fd = virgl_cb_get_server_fd;
+	/* Leave get_server_fd NULL so virglrenderer spawns virgl_render_server. */
 
-	int flags = VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_VENUS
-		| VIRGL_RENDERER_USE_ASYNC_FENCE_CB | VIRGL_RENDERER_NO_VIRGL;
+	int flags = VIRGL_RENDERER_VENUS | VIRGL_RENDERER_NO_VIRGL
+		| VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_USE_EXTERNAL_BLOB
+		| VIRGL_RENDERER_THREAD_SYNC;
 	if (v->init(g, flags, &cbs) != 0)
 		goto fail;
 
 	v->active = true;
-	fprintf(stderr, "venus_guestd: virglrenderer Venus backend initialized\n");
+	uint32_t max_ver = 0, max_size = 0;
+	if (v->get_cap_set != NULL)
+		v->get_cap_set(VENUS_CAPSET_ID_VENUS, &max_ver, &max_size);
+	fprintf(stderr, "venus_guestd: virglrenderer Venus active (capset v%u, %u bytes, video=%u)\n",
+		max_ver, max_size, g->vk_has_video_decode ? 1U : 0U);
 	return true;
 
 fail:
@@ -2537,30 +2551,53 @@ guestd_find_overlay_img(struct guestd_state *g, uint32_t owner_ch,
 
 
 static void
+guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
+{
+	if (b == NULL || !b->in_use)
+		return;
+	if (b->export_fd >= 0) {
+		close(b->export_fd);
+		b->export_fd = -1;
+	}
+	if (b->use_virgl && g->virgl.active) {
+		uint32_t vres = guestd_virgl_id(b->owner_ch, b->resource_id);
+		if (b->virgl_map != NULL && g->virgl.resource_unmap != NULL) {
+			(void)g->virgl.resource_unmap(vres);
+			b->virgl_map = NULL;
+			b->virgl_map_size = 0;
+		}
+		if (b->ctx_id != 0) {
+			g->virgl.ctx_detach_resource(
+				(int)guestd_virgl_id(b->owner_ch, b->ctx_id),
+				(int)vres);
+		}
+		g->virgl.resource_unref(vres);
+	}
+	b->virgl_map = NULL;
+	b->virgl_map_size = 0;
+	b->use_virgl = false;
+	b->scanout_token = 0;
+	b->in_use = false;
+}
+
+
+static void
 guestd_cleanup_channel_resources(struct guestd_state *g, uint32_t ch)
 {
 	if (ch >= VENUS_MAX_CHANNELS)
 		return;
 
 	for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
-		if (g->blobs[i].in_use && g->blobs[i].owner_ch == ch) {
-			if (g->virgl.active) {
-				uint32_t vres = guestd_virgl_id(ch, g->blobs[i].resource_id);
-				if (g->blobs[i].ctx_id != 0) {
-					g->virgl.ctx_detach_resource(
-						(int)guestd_virgl_id(ch, g->blobs[i].ctx_id),
-						(int)vres);
-				}
-				g->virgl.resource_unref(vres);
-			}
-			g->blobs[i].in_use = false;
-		}
+		if (g->blobs[i].in_use && g->blobs[i].owner_ch == ch)
+			guestd_destroy_blob_entry(g, &g->blobs[i]);
 	}
 	for (size_t i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
 		if (g->contexts[i].in_use && g->contexts[i].owner_ch == ch) {
-			if (g->virgl.active)
+			if (g->contexts[i].use_virgl && g->virgl.active)
 				g->virgl.context_destroy(
 					guestd_virgl_id(ch, g->contexts[i].ctx_id));
+			g->contexts[i].virgl_poll_fd = -1;
+			g->contexts[i].use_virgl = false;
 			g->contexts[i].in_use = false;
 		}
 	}
@@ -2633,6 +2670,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					rsp.server_features |= VENUS_FEAT_HW_GPU;
 				if (g->vk_has_ext_mem_host)
 					rsp.server_features |= VENUS_FEAT_EXT_MEM_HOST;
+				if (g->vk_has_video_decode)
+					rsp.server_features |= VENUS_FEAT_VIDEO_DECODE;
 				rsp.vk_api_version = g->vk_props.apiVersion;
 				rsp.vk_driver_version = g->vk_props.driverVersion;
 				rsp.vk_vendor_id = g->vk_props.vendorID;
@@ -2684,11 +2723,24 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			rsp.capset_version = cmd.capset_version;
 
 			if (g->virgl.active) {
-				uint32_t max_ver = 0, max_size = 256;
+				uint32_t max_ver = 0, max_size = 0;
 				if (g->virgl.get_cap_set != NULL)
 					g->virgl.get_cap_set(cmd.capset_id, &max_ver, &max_size);
-				if (max_size == 0 || max_size > VENUS_CAPSET_MAX_DATA)
-					max_size = 256;
+				if (max_size == 0) {
+					rsp_hdr.status = VENUS_ERR_NOTSUP;
+					guestd_push_g2h(g, &rsp_hdr, &rsp,
+						offsetof(struct venus_rsp_get_capset, data));
+					break;
+				}
+				if (max_size > VENUS_CAPSET_MAX_DATA) {
+					rsp_hdr.status = VENUS_ERR_NOBUFS;
+					guestd_push_g2h(g, &rsp_hdr, &rsp,
+						offsetof(struct venus_rsp_get_capset, data));
+					break;
+				}
+				if (cmd.capset_version > max_ver)
+					cmd.capset_version = max_ver;
+				rsp.capset_version = cmd.capset_version;
 				g->virgl.fill_caps(cmd.capset_id, cmd.capset_version, rsp.data);
 				rsp.data_size = max_size;
 			} else {
@@ -2726,7 +2778,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				cmd.name[safe_name_len] = '\0';
 			}
 
-			if (cmd.ctx_id == 0) {
+			if (cmd.ctx_id == 0 || cmd.ctx_id >= 0x01000000U) {
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
 				break;
 			}
@@ -2746,18 +2798,26 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			if (status == VENUS_OK && slot == NULL) {
 				status = VENUS_ERR_NOSPC;
 			} else if (status == VENUS_OK) {
-				if (g->virgl.active) {
+				bool want_virgl = g->virgl.active
+					&& ((cmd.flags & VENUS_CTX_FLAG_VIRGL_VENUS) != 0);
+				int poll_fd = -1;
+				if (want_virgl) {
+					uint32_t vctx = guestd_virgl_id(g->active_ch, cmd.ctx_id);
 					int rc = g->virgl.context_create_with_flags(
-						guestd_virgl_id(g->active_ch, cmd.ctx_id),
-						cmd.capset_id, safe_name_len, cmd.name);
-					if (rc != 0)
+						vctx, cmd.capset_id & 0xFFU, safe_name_len, cmd.name);
+					if (rc != 0) {
 						status = (rc < 0) ? rc : VENUS_ERR_IO;
+					} else if (g->virgl.context_get_poll_fd != NULL) {
+						poll_fd = g->virgl.context_get_poll_fd(vctx);
+					}
 				}
 				if (status == VENUS_OK) {
 					slot->in_use = true;
+					slot->use_virgl = want_virgl;
 					slot->owner_ch = g->active_ch;
 					slot->ctx_id = cmd.ctx_id;
 					slot->capset_id = cmd.capset_id;
+					slot->virgl_poll_fd = poll_fd;
 					snprintf(slot->name, sizeof(slot->name), "%s", cmd.name);
 				}
 			}
@@ -2779,10 +2839,20 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				if (g->contexts[i].in_use &&
 				    g->contexts[i].owner_ch == g->active_ch) {
 					if (g->contexts[i].ctx_id == cmd.ctx_id) {
-						if (g->virgl.active) {
+						/* Detach/unref blobs bound to this context first */
+						for (size_t b = 0; b < GUESTD_MAX_BLOBS; b++) {
+							if (g->blobs[b].in_use &&
+							    g->blobs[b].owner_ch == g->active_ch &&
+							    g->blobs[b].ctx_id == cmd.ctx_id) {
+								guestd_destroy_blob_entry(g, &g->blobs[b]);
+							}
+						}
+						if (g->contexts[i].use_virgl && g->virgl.active) {
 							g->virgl.context_destroy(
 								guestd_virgl_id(g->active_ch, cmd.ctx_id));
 						}
+						g->contexts[i].virgl_poll_fd = -1;
+						g->contexts[i].use_virgl = false;
 						g->contexts[i].in_use = false;
 						found = true;
 					} else {
@@ -2811,11 +2881,15 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			memcpy(&cmd, payload, sizeof(cmd));
 
-			if (req->ctx_id != 0 && find_ctx(g, req->ctx_id) == NULL) {
-				send_generic_reply(g, req, VENUS_ERR_PERM);
-				break;
+			struct guest_ctx_entry *ctx = NULL;
+			if (req->ctx_id != 0) {
+				ctx = find_ctx(g, req->ctx_id);
+				if (ctx == NULL) {
+					send_generic_reply(g, req, VENUS_ERR_PERM);
+					break;
+				}
 			}
-			if (cmd.resource_id == 0 ||
+			if (cmd.resource_id == 0 || cmd.resource_id >= 0x01000000U ||
 			    !guestd_shm_range_valid(g, cmd.shm_offset, cmd.size) ||
 			    find_blob(g, cmd.resource_id) != NULL) {
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
@@ -2833,36 +2907,60 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			if (slot == NULL) {
 				status = VENUS_ERR_NOSPC;
 			} else {
+				bool want_virgl = (ctx != NULL && ctx->use_virgl && g->virgl.active);
+				memset(slot, 0, sizeof(*slot));
 				slot->owner_ch = g->active_ch;
 				slot->resource_id = cmd.resource_id;
 				slot->ctx_id = req->ctx_id;
+				slot->blob_mem = cmd.blob_mem;
+				slot->blob_flags = cmd.blob_flags;
 				slot->shm_offset = cmd.shm_offset;
 				slot->size = cmd.size;
 				slot->iov.iov_base = g->shm_base + cmd.shm_offset;
 				slot->iov.iov_len = (size_t)cmd.size;
+				slot->export_fd = -1;
 
-				if (g->virgl.active) {
+				if (want_virgl) {
 					struct virgl_renderer_resource_create_blob_args args;
 					memset(&args, 0, sizeof(args));
 					uint32_t vres = guestd_virgl_id(g->active_ch, cmd.resource_id);
-					uint32_t vctx = (req->ctx_id != 0)
-						? guestd_virgl_id(g->active_ch, req->ctx_id) : 0U;
+					uint32_t vctx = guestd_virgl_id(g->active_ch, req->ctx_id);
 					args.res_handle = vres;
 					args.ctx_id = vctx;
 					args.blob_mem = cmd.blob_mem;
 					args.blob_flags = cmd.blob_flags;
 					args.blob_id = cmd.blob_id;
 					args.size = cmd.size;
-					args.iovecs = &slot->iov;
-					args.num_iovs = 1;
+					if (cmd.blob_mem != VENUS_BLOB_MEM_HOST3D) {
+						args.iovecs = &slot->iov;
+						args.num_iovs = 1;
+					}
 					int rc = g->virgl.resource_create_blob(&args);
-					if (rc != 0)
+					if (rc != 0) {
 						status = (rc < 0) ? rc : VENUS_ERR_IO;
-					else if (vctx != 0)
+					} else {
 						g->virgl.ctx_attach_resource((int)vctx, (int)vres);
+						if ((cmd.blob_mem == VENUS_BLOB_MEM_HOST3D ||
+						     cmd.blob_mem == VENUS_BLOB_MEM_HOST3D_GUEST) &&
+						    (cmd.blob_flags & VENUS_BLOB_FLAG_MAPPABLE) != 0 &&
+						    g->virgl.resource_map != NULL) {
+							void *vmap = NULL;
+							uint64_t vsize = 0;
+							if (g->virgl.resource_map(vres, &vmap, &vsize) == 0) {
+								if (vmap != NULL && vsize >= cmd.size) {
+									slot->virgl_map = vmap;
+									slot->virgl_map_size = vsize;
+								} else if (g->virgl.resource_unmap != NULL) {
+									(void)g->virgl.resource_unmap(vres);
+								}
+							}
+						}
+					}
 				}
-				if (status == VENUS_OK)
+				if (status == VENUS_OK) {
+					slot->use_virgl = want_virgl;
 					slot->in_use = true;
+				}
 			}
 			send_generic_reply(g, req, status);
 			break;
@@ -2881,16 +2979,152 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				send_generic_reply(g, req, VENUS_ERR_PERM);
 				break;
 			}
-			if (g->virgl.active) {
-				uint32_t vres = guestd_virgl_id(g->active_ch, b->resource_id);
-				if (b->ctx_id != 0)
-					g->virgl.ctx_detach_resource(
-						(int)guestd_virgl_id(g->active_ch, b->ctx_id),
-						(int)vres);
-				g->virgl.resource_unref(vres);
-			}
-			b->in_use = false;
+			guestd_destroy_blob_entry(g, b);
 			send_generic_reply(g, req, VENUS_OK);
+			break;
+		}
+
+		case VENUS_CMD_BLOB_SYNC: {
+			struct venus_cmd_blob_sync cmd;
+			if (req->payload_size < sizeof(cmd)) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+			struct guest_blob_entry *b = find_blob(g, cmd.resource_id);
+			if (b == NULL) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
+			if (cmd.size == 0 || cmd.offset > b->size ||
+			    cmd.size > b->size - cmd.offset ||
+			    (cmd.direction != VENUS_BLOB_SYNC_TO_DEVICE &&
+			     cmd.direction != VENUS_BLOB_SYNC_FROM_DEVICE)) {
+				send_generic_reply(g, req, VENUS_ERR_INVALID);
+				break;
+			}
+			if (b->virgl_map != NULL) {
+				if (cmd.offset > b->virgl_map_size ||
+				    cmd.size > b->virgl_map_size - cmd.offset) {
+					send_generic_reply(g, req, VENUS_ERR_INVALID);
+					break;
+				}
+				uint8_t *shm_ptr = g->shm_base + b->shm_offset + cmd.offset;
+				uint8_t *dev_ptr = (uint8_t *)b->virgl_map + cmd.offset;
+				if (cmd.direction == VENUS_BLOB_SYNC_TO_DEVICE)
+					memcpy(dev_ptr, shm_ptr, (size_t)cmd.size);
+				else
+					memcpy(shm_ptr, dev_ptr, (size_t)cmd.size);
+				send_generic_reply(g, req, VENUS_OK);
+			} else if (b->blob_mem == VENUS_BLOB_MEM_GUEST || !b->use_virgl) {
+				/* WB guest SHM is already hardware-coherent */
+				send_generic_reply(g, req, VENUS_OK);
+			} else {
+				send_generic_reply(g, req, VENUS_ERR_NOTSUP);
+			}
+			break;
+		}
+
+		case VENUS_CMD_BLOB_GET_MAP_INFO: {
+			struct venus_cmd_blob_op cmd;
+			struct venus_msg_header rsp_hdr;
+			struct venus_rsp_blob_map_info rsp;
+			memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+			memset(&rsp, 0, sizeof(rsp));
+			rsp_hdr.opcode = VENUS_RSP_BLOB_GET_MAP_INFO;
+			rsp_hdr.request_id = req->request_id;
+			rsp_hdr.ctx_id = req->ctx_id;
+
+			if (req->payload_size < sizeof(cmd)) {
+				rsp_hdr.status = VENUS_ERR_INVALID;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+			struct guest_blob_entry *b = find_blob(g, cmd.resource_id);
+			if (b == NULL) {
+				rsp_hdr.status = VENUS_ERR_PERM;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+			rsp.resource_id = b->resource_id;
+			rsp.map_info = VENUS_MAP_CACHE_CACHED;
+			rsp.mapped_size = b->size;
+			if (b->use_virgl && g->virgl.active &&
+			    g->virgl.resource_get_map_info != NULL) {
+				uint32_t vres = guestd_virgl_id(g->active_ch, b->resource_id);
+				uint32_t mi = 0;
+				if (g->virgl.resource_get_map_info(vres, &mi) == 0)
+					rsp.map_info = mi & 0x0FU;
+				if (b->virgl_map != NULL)
+					rsp.mapped_size = b->virgl_map_size;
+			}
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+			break;
+		}
+
+		case VENUS_CMD_BLOB_EXPORT_SCANOUT: {
+			struct venus_cmd_blob_export_scanout cmd;
+			struct venus_msg_header rsp_hdr;
+			struct venus_rsp_blob_export_scanout rsp;
+			memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+			memset(&rsp, 0, sizeof(rsp));
+			rsp_hdr.opcode = VENUS_RSP_BLOB_EXPORT_SCANOUT;
+			rsp_hdr.request_id = req->request_id;
+			rsp_hdr.ctx_id = req->ctx_id;
+
+			if (req->payload_size < sizeof(cmd)) {
+				rsp_hdr.status = VENUS_ERR_INVALID;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+			memcpy(&cmd, payload, sizeof(cmd));
+			struct guest_blob_entry *b = find_blob(g, cmd.resource_id);
+			if (b == NULL || (b->blob_flags & VENUS_BLOB_FLAG_SHAREABLE) == 0) {
+				rsp_hdr.status = VENUS_ERR_PERM;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+			if (cmd.width == 0 || cmd.height == 0 ||
+			    cmd.width > 8192U || cmd.height > 8192U ||
+			    (uint64_t)cmd.stride < (uint64_t)cmd.width * 4ULL ||
+			    cmd.stride > 65536U) {
+				rsp_hdr.status = VENUS_ERR_INVALID;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+			if (!b->use_virgl || !g->virgl.active ||
+			    g->virgl.resource_export_blob == NULL) {
+				rsp_hdr.status = VENUS_ERR_NOTSUP;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+			if (b->export_fd >= 0) {
+				close(b->export_fd);
+				b->export_fd = -1;
+			}
+			uint32_t vres = guestd_virgl_id(g->active_ch, b->resource_id);
+			uint32_t fd_type = 0;
+			int efd = -1;
+			int erc = g->virgl.resource_export_blob(vres, &fd_type, &efd);
+			if (erc != 0 || efd < 0) {
+				if (efd >= 0)
+					close(efd);
+				rsp_hdr.status = (erc < 0) ? erc : VENUS_ERR_NOTSUP;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
+			}
+			b->export_fd = efd;
+			b->export_fd_type = fd_type;
+			if (b->scanout_token == 0) {
+				if (++g->next_scanout_token == 0)
+					g->next_scanout_token = 1U;
+				b->scanout_token = g->next_scanout_token;
+			}
+			rsp.resource_id = b->resource_id;
+			rsp.scanout_token = b->scanout_token;
+			rsp.fd_type = fd_type;
+			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 			break;
 		}
 
@@ -2905,9 +3139,13 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			memcpy(&cmd, payload, sizeof(cmd));
 
-			if (req->ctx_id != 0 && find_ctx(g, req->ctx_id) == NULL) {
-				send_generic_reply(g, req, VENUS_ERR_PERM);
-				break;
+			struct guest_ctx_entry *ctx = NULL;
+			if (req->ctx_id != 0) {
+				ctx = find_ctx(g, req->ctx_id);
+				if (ctx == NULL) {
+					send_generic_reply(g, req, VENUS_ERR_PERM);
+					break;
+				}
 			}
 			if (cmd.cs_size == 0) {
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
@@ -2942,20 +3180,23 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				cs_ptr = g->shm_base + cmd.cs_shm_offset;
 			}
 
-			if (g->virgl.active) {
+			if (ctx != NULL && ctx->use_virgl && g->virgl.active) {
 				if ((cmd.cs_size & 3U) != 0) {
 					send_generic_reply(g, req, VENUS_ERR_INVALID);
 					break;
 				}
-				uint32_t vctx = (req->ctx_id != 0)
-					? guestd_virgl_id(g->active_ch, req->ctx_id) : 0U;
+				uint32_t vctx = guestd_virgl_id(g->active_ch, req->ctx_id);
 				int rc = g->virgl.submit_cmd((void *)cs_ptr,
 					(int)vctx, (int)(cmd.cs_size / 4U));
 				if (rc != 0)
 					status = (rc < 0) ? rc : VENUS_ERR_IO;
 				if (status == VENUS_OK && cmd.fence_id != 0) {
-					(void)g->virgl.context_create_fence(
+					int frc = g->virgl.context_create_fence(
 						vctx, 0, cmd.ring_idx, cmd.fence_id);
+					if (frc != 0)
+						status = (frc < 0) ? frc : VENUS_ERR_IO;
+					if (g->virgl.context_poll != NULL)
+						g->virgl.context_poll(vctx);
 					g->virgl.poll();
 				}
 			} else if (cmd.fence_id != 0) {
@@ -3896,8 +4137,17 @@ run_event_loop(struct guestd_state *g)
 		}
 		g->rr_next_ch = 1U + (g->rr_next_ch % VENUS_MAX_CLIENT_CHANNELS);
 
-		if (g->virgl.active)
+		if (g->virgl.active) {
+			if (g->virgl.context_poll != NULL) {
+				for (size_t i = 0; i < GUESTD_MAX_CONTEXTS; i++) {
+					if (g->contexts[i].in_use && g->contexts[i].use_virgl) {
+						g->virgl.context_poll(guestd_virgl_id(
+							g->contexts[i].owner_ch, g->contexts[i].ctx_id));
+					}
+				}
+			}
 			g->virgl.poll();
+		}
 
 		if (did_work) {
 			last_work_ns = monotonic_ns();
@@ -3927,11 +4177,13 @@ run_event_loop(struct guestd_state *g)
 		if (g->loopback) {
 			poll_loopback_ctrl(g, 10);
 		} else if (g->bar2_has_irq && g->bar2_fd >= 0) {
-			struct pollfd pfds[2];
+			struct pollfd pfds[2 + VENUS_MAX_CHANNELS];
+			uint32_t vctx_ids[2 + VENUS_MAX_CHANNELS];
 			nfds_t nfds = 1;
 			pfds[0].fd = g->bar2_fd;
 			pfds[0].events = POLLIN;
 			pfds[0].revents = 0;
+			vctx_ids[0] = 0;
 			int drm_idx = -1;
 			if (g->kms != NULL && kms_drm_flip_pending(g->kms)) {
 				int dfd = kms_drm_event_fd(g->kms);
@@ -3940,7 +4192,22 @@ run_event_loop(struct guestd_state *g)
 					pfds[nfds].fd = dfd;
 					pfds[nfds].events = POLLIN;
 					pfds[nfds].revents = 0;
+					vctx_ids[nfds] = 0;
 					nfds++;
+				}
+			}
+			nfds_t virgl_start = nfds;
+			if (g->virgl.active) {
+				for (size_t i = 0; i < GUESTD_MAX_CONTEXTS && nfds < (2 + VENUS_MAX_CHANNELS); i++) {
+					if (g->contexts[i].in_use && g->contexts[i].use_virgl &&
+					    g->contexts[i].virgl_poll_fd >= 0) {
+						pfds[nfds].fd = g->contexts[i].virgl_poll_fd;
+						pfds[nfds].events = POLLIN;
+						pfds[nfds].revents = 0;
+						vctx_ids[nfds] = guestd_virgl_id(
+							g->contexts[i].owner_ch, g->contexts[i].ctx_id);
+						nfds++;
+					}
 				}
 			}
 			int prc = poll(pfds, nfds, 250);
@@ -3952,6 +4219,18 @@ run_event_loop(struct guestd_state *g)
 				}
 				if (drm_idx >= 0 && (pfds[drm_idx].revents & POLLIN) != 0)
 					kms_drain_drm_events(g->kms, 0);
+				for (nfds_t vi = virgl_start; vi < nfds; vi++) {
+					if ((pfds[vi].revents & POLLNVAL) != 0) {
+						for (size_t ci = 0; ci < GUESTD_MAX_CONTEXTS; ci++) {
+							if (g->contexts[ci].in_use &&
+							    g->contexts[ci].virgl_poll_fd == pfds[vi].fd)
+								g->contexts[ci].virgl_poll_fd = -1;
+						}
+					} else if ((pfds[vi].revents & POLLIN) != 0 &&
+					    g->virgl.context_poll != NULL) {
+						g->virgl.context_poll(vctx_ids[vi]);
+					}
+				}
 			}
 		} else {
 			if (g->kms != NULL && kms_drm_flip_pending(g->kms))
@@ -3986,6 +4265,10 @@ main(int argc, char **argv)
 	}
 	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CONNS; i++)
 		g.lb_conns[i].fd = -1;
+	for (uint32_t i = 0; i < GUESTD_MAX_CONTEXTS; i++)
+		g.contexts[i].virgl_poll_fd = -1;
+	for (uint32_t i = 0; i < GUESTD_MAX_BLOBS; i++)
+		g.blobs[i].export_fd = -1;
 	g.prefer_lavapipe = true;
 
 	static const struct option long_opts[] = {
@@ -4081,6 +4364,10 @@ main(int argc, char **argv)
 			g.vk.DestroyInstance(g.vk_instance, NULL);
 		if (g.vk.lib != NULL)
 			dlclose(g.vk.lib);
+	}
+	if (g.virgl.active && g.virgl.cleanup != NULL) {
+		g.virgl.cleanup(&g);
+		g.virgl.active = false;
 	}
 	if (g.virgl.lib != NULL)
 		dlclose(g.virgl.lib);
