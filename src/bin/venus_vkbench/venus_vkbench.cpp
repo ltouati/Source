@@ -418,6 +418,8 @@ main(int argc, char **argv)
 	uint32_t width = 640, height = 480, frames = 30, draws = 1;
 	bool headless = false;
 	const char *dump_ppm = NULL;
+	int win_x = 80;
+	int win_y = 80;
 
 	static const struct option opts[] = {
 		{ "socket", required_argument, NULL, 's' },
@@ -427,10 +429,12 @@ main(int argc, char **argv)
 		{ "draws", required_argument, NULL, 'd' },
 		{ "headless", no_argument, NULL, 'H' },
 		{ "dump-ppm", required_argument, NULL, 'o' },
+		{ "x", required_argument, NULL, 'x' },
+		{ "y", required_argument, NULL, 'y' },
 		{ NULL, 0, NULL, 0 }
 	};
 	int opt;
-	while ((opt = getopt_long(argc, argv, "s:w:h:f:d:Ho:", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "s:w:h:f:d:Ho:x:y:", opts, NULL)) != -1) {
 		switch (opt) {
 			case 's': setenv("RENKU_VENUS_SOCKET", optarg, 1); break;
 			case 'w': width = (uint32_t)strtoul(optarg, NULL, 10); break;
@@ -439,6 +443,8 @@ main(int argc, char **argv)
 			case 'd': draws = (uint32_t)strtoul(optarg, NULL, 10); break;
 			case 'H': headless = true; break;
 			case 'o': dump_ppm = optarg; break;
+			case 'x': win_x = (int)strtol(optarg, NULL, 10); break;
+			case 'y': win_y = (int)strtol(optarg, NULL, 10); break;
 			default: return 1;
 		}
 	}
@@ -706,7 +712,8 @@ main(int argc, char **argv)
 		haiku_app = new BApplication("application/x-vnd.RenkuOS-VenusVkBench");
 		char title[300];
 		snprintf(title, sizeof(title), "RenkuOS Vulkan - %.255s", props.deviceName);
-		haiku_win = new BWindow(BRect(80, 80, 80 + width - 1, 80 + height - 1),
+		haiku_win = new BWindow(
+			BRect(win_x, win_y, win_x + width - 1, win_y + height - 1),
 			title, B_TITLED_WINDOW, B_QUIT_ON_WINDOW_CLOSE);
 		haiku_view = new BView(haiku_win->Bounds(), "vk_view",
 			B_FOLLOW_ALL, B_WILL_DRAW);
@@ -790,6 +797,18 @@ main(int argc, char **argv)
 				memcpy(haiku_bmp->Bits(), frame_info.pixels, copy_bytes);
 				haiku_view->DrawBitmap(haiku_bmp, haiku_view->Bounds());
 				haiku_view->Sync();
+			}
+			if ((f & 15U) == 15U) {
+				double el = (double)(now_ns() - t_bench_start) / 1e9;
+				double live_fps = (el > 0.0) ? ((double)(f + 1U) / el) : 0.0;
+				char live_title[320];
+				snprintf(live_title, sizeof(live_title),
+					"RenkuOS Vulkan — %.180s (%.1f FPS)",
+					props.deviceName, live_fps);
+				haiku_win->SetTitle(live_title);
+				printf("venus_vkbench: live frame %u/%u -> %.1f FPS (%s)\n",
+					f + 1U, frames, live_fps, props.deviceName);
+				fflush(stdout);
 			}
 			haiku_win->Unlock();
 		}

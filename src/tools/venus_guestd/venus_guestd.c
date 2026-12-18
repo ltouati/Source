@@ -784,6 +784,8 @@ struct vk_funcs {
 		const struct VkBufferCopy *);
 	void (*CmdCopyBufferToImage)(VkCommandBuffer, VkBuffer, VkImage, int,
 		uint32_t, const struct VkBufferImageCopy *);
+	void (*CmdBlitImage)(VkCommandBuffer, VkImage, int, VkImage, int,
+		uint32_t, const void *, int);
 };
 
 /* -------------------------------------------------------------------------- */
@@ -865,6 +867,7 @@ struct guest_ctx_entry {
 
 struct guestd_state;
 struct rvk_exec_state;
+struct kms_state;
 static bool guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset, uint64_t len);
 static void guestd_push_g2h(struct guestd_state *g, const struct venus_msg_header *hdr,
 	const void *payload, uint32_t payload_len);
@@ -873,6 +876,8 @@ static void guestd_signal_fence(struct guestd_state *g, uint32_t ctx_id,
 static uint64_t monotonic_ns(void);
 static uint32_t vk_find_memory_type(const struct VkPhysicalDeviceMemoryProperties *props,
 	uint32_t type_filter, VkFlags required);
+
+#define GUESTD_MAX_LOOPBACK_CLIENTS	16U
 
 struct guestd_state {
 	bool loopback;
@@ -897,7 +902,7 @@ struct guestd_state {
 	/* Loopback mode */
 	int shm_fd;
 	int listen_fd;
-	int client_fd;
+	int client_fds[GUESTD_MAX_LOOPBACK_CLIENTS];
 	char socket_path[108];
 
 	/* Renderer backends */
@@ -916,6 +921,7 @@ struct guestd_state {
 	struct VkPhysicalDeviceProperties vk_props;
 	struct VkPhysicalDeviceMemoryProperties vk_mem_props;
 	struct rvk_exec_state *rvk;
+	struct kms_state *kms;
 
 	/* Active contexts & blobs */
 	struct guest_ctx_entry contexts[GUESTD_MAX_CONTEXTS];
@@ -948,13 +954,17 @@ guestd_kick_host(struct guestd_state *g)
 {
 	if (!g->loopback && g->bar0 != NULL) {
 		g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
-	} else if (g->loopback && g->client_fd >= 0) {
+	} else if (g->loopback) {
 		struct venus_ctrl_msg ev;
 		memset(&ev, 0, sizeof(ev));
 		ev.magic = VENUS_CTRL_MAGIC;
 		ev.type = VENUS_CTRL_GUEST_EVENT;
-		(void)send(g->client_fd, &ev, sizeof(ev),
-			MSG_DONTWAIT | MSG_NOSIGNAL);
+		for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++) {
+			if (g->client_fds[i] >= 0) {
+				(void)send(g->client_fds[i], &ev, sizeof(ev),
+					MSG_DONTWAIT | MSG_NOSIGNAL);
+			}
+		}
 	}
 	venus_atomic_store_rel(&g->hdr->g2h_doorbells,
 		venus_atomic_load_rlx(&g->hdr->g2h_doorbells) + 1);
@@ -1117,6 +1127,7 @@ guestd_init_vulkan(struct guestd_state *g)
 	LOAD_VK_OPT(CmdDispatch);
 	LOAD_VK_OPT(CmdCopyBuffer);
 	LOAD_VK_OPT(CmdCopyBufferToImage);
+	LOAD_VK_OPT(CmdBlitImage);
 #undef LOAD_VK_OPT
 
 	struct VkApplicationInfo app;
@@ -2080,8 +2091,9 @@ send_generic_reply(struct guestd_state *g, const struct venus_msg_header *req,
 }
 
 
-/* Include Reverse-Venus Vulkan CS Execution Engine (RVKS) */
+/* Include Reverse-Venus Vulkan CS Execution Engine (RVKS) & Mode-B KMS */
 #include "venus_guestd_vk_exec.h"
+#include "venus_guestd_kms.h"
 
 
 static void
@@ -2100,12 +2112,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			rsp.protocol_version = VENUS_PROTOCOL_VERSION;
 			rsp.max_contexts = GUESTD_MAX_CONTEXTS;
 			rsp.server_features = VENUS_FEAT_BLOB_ZERO_COPY
-				| VENUS_FEAT_TIMELINE_FENCE | VENUS_FEAT_PRESENT_BLIT;
+				| VENUS_FEAT_TIMELINE_FENCE | VENUS_FEAT_PRESENT_BLIT
+				| VENUS_FEAT_KMS_DISPLAY | VENUS_FEAT_SUSPEND_RESUME;
 
 			if (g->virgl.active)
 				rsp.server_features |= VENUS_FEAT_VIRGL_VENUS;
 			if (g->vk_ready) {
-				rsp.server_features |= VENUS_FEAT_VULKAN_DIRECT | VENUS_FEAT_VK_CS_EXEC;
+				rsp.server_features |= VENUS_FEAT_VULKAN_DIRECT | VENUS_FEAT_VK_CS_EXEC
+					| VENUS_FEAT_VRAM_COMPOSITE;
 				if (g->vk_is_hw_gpu)
 					rsp.server_features |= VENUS_FEAT_HW_GPU;
 				if (g->vk_has_ext_mem_host)
@@ -2466,6 +2480,26 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			guestd_handle_vk_exec(g, req, payload);
 			break;
 
+		case VENUS_CMD_KMS_GET_CONFIG:
+			guestd_handle_kms_get_config(g, req);
+			break;
+
+		case VENUS_CMD_KMS_SET_MODE:
+			guestd_handle_kms_set_mode(g, req, payload);
+			break;
+
+		case VENUS_CMD_KMS_PRESENT_FRAME:
+			guestd_handle_kms_present_frame(g, req, payload);
+			break;
+
+		case VENUS_CMD_KMS_SET_CURSOR:
+			guestd_handle_kms_set_cursor(g, req, payload);
+			break;
+
+		case VENUS_CMD_POWER_STATE:
+			guestd_handle_power_state(g, req, payload);
+			break;
+
 		default:
 			send_generic_reply(g, req, VENUS_ERR_NOSYS);
 			break;
@@ -2590,8 +2624,12 @@ open_pci_transport(struct guestd_state *g, const char *explicit_bdf)
 
 	uint64_t shm_size = ((uint64_t)g->bar0[VENUS_REG_SHM_SIZE_HI / 4U] << 32)
 		| (uint64_t)g->bar0[VENUS_REG_SHM_SIZE_LO / 4U];
-	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2", bdf);
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2_wc", bdf);
 	g->bar2_fd = open(path, O_RDWR);
+	if (g->bar2_fd < 0) {
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2", bdf);
+		g->bar2_fd = open(path, O_RDWR);
+	}
 	if (g->bar2_fd < 0)
 		return venus_from_errno(errno);
 
@@ -2726,19 +2764,24 @@ open_loopback_transport(struct guestd_state *g, const char *socket_path,
 static void
 poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 {
-	struct pollfd pfds[2];
+	struct pollfd pfds[1 + GUESTD_MAX_LOOPBACK_CLIENTS];
+	int slot_map[1 + GUESTD_MAX_LOOPBACK_CLIENTS];
 	nfds_t nfds = 0;
 
 	pfds[nfds].fd = g->listen_fd;
 	pfds[nfds].events = POLLIN;
 	pfds[nfds].revents = 0;
+	slot_map[nfds] = -1;
 	nfds++;
 
-	if (g->client_fd >= 0) {
-		pfds[nfds].fd = g->client_fd;
-		pfds[nfds].events = POLLIN;
-		pfds[nfds].revents = 0;
-		nfds++;
+	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++) {
+		if (g->client_fds[i] >= 0) {
+			pfds[nfds].fd = g->client_fds[i];
+			pfds[nfds].events = POLLIN;
+			pfds[nfds].revents = 0;
+			slot_map[nfds] = (int)i;
+			nfds++;
+		}
 	}
 
 	if (poll(pfds, nfds, timeout_ms) <= 0)
@@ -2747,18 +2790,31 @@ poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 	if ((pfds[0].revents & POLLIN) != 0) {
 		int nfd = accept(g->listen_fd, NULL, NULL);
 		if (nfd >= 0) {
-			if (g->client_fd >= 0)
-				close(g->client_fd);
-			g->client_fd = nfd;
+			bool placed = false;
+			for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++) {
+				if (g->client_fds[i] < 0) {
+					g->client_fds[i] = nfd;
+					placed = true;
+					break;
+				}
+			}
+			if (!placed)
+				close(nfd);
 		}
 	}
 
-	if (nfds == 2 && pfds[1].revents != 0) {
+	for (nfds_t p = 1; p < nfds; p++) {
+		if (pfds[p].revents == 0)
+			continue;
+		int slot = slot_map[p];
+		int fd = g->client_fds[slot];
+		if (fd < 0)
+			continue;
 		struct venus_ctrl_msg msg;
-		ssize_t n = recv(g->client_fd, &msg, sizeof(msg), MSG_DONTWAIT);
+		ssize_t n = recv(fd, &msg, sizeof(msg), MSG_DONTWAIT);
 		if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-			close(g->client_fd);
-			g->client_fd = -1;
+			close(fd);
+			g->client_fds[slot] = -1;
 		} else if (n == (ssize_t)sizeof(msg) &&
 		           msg.magic == VENUS_CTRL_MAGIC &&
 		           msg.type == VENUS_CTRL_ATTACH_REQ) {
@@ -2770,7 +2826,7 @@ poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 			rsp.area_id = -1;
 			rsp.shm_size = g->shm_size;
 			rsp.shm_gpa = 0;
-			(void)send_attach_fd(g->client_fd, &rsp, g->shm_fd);
+			(void)send_attach_fd(fd, &rsp, g->shm_fd);
 		}
 	}
 }
@@ -2780,6 +2836,7 @@ static void
 run_event_loop(struct guestd_state *g)
 {
 	uint8_t payload[VENUS_MAX_MSG_PAYLOAD];
+	uint64_t last_work_ns = 0;
 
 	while (!g_quit) {
 		bool did_work = false;
@@ -2793,8 +2850,23 @@ run_event_loop(struct guestd_state *g)
 		if (g->virgl.active)
 			g->virgl.poll();
 
-		if (did_work)
+		if (did_work) {
+			last_work_ns = monotonic_ns();
 			continue;
+		}
+
+		/*
+		 * Adaptive busy-poll for 50 ms after the last command so active
+		 * 3D frame submission avoids nested hrtimer sleep latency while
+		 * still dropping to low-power sleep when idle.
+		 */
+		if (!g->loopback && last_work_ns != 0 &&
+		    (monotonic_ns() - last_work_ns) < 50ULL * 1000000ULL) {
+#if defined(__x86_64__) || defined(__i386__)
+			__builtin_ia32_pause();
+#endif
+			continue;
+		}
 
 		venus_atomic_store_seq(&g->hdr->guest_waiting, 1);
 		venus_atomic_fence_seq();
@@ -2829,7 +2901,8 @@ main(int argc, char **argv)
 	g.uio_fd = -1;
 	g.shm_fd = -1;
 	g.listen_fd = -1;
-	g.client_fd = -1;
+	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++)
+		g.client_fds[i] = -1;
 	g.prefer_lavapipe = true;
 
 	static const struct option long_opts[] = {
@@ -2885,9 +2958,10 @@ main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
-	/* Initialize Vulkan (lavapipe) and optional virglrenderer Venus backends. */
+	/* Initialize Vulkan (lavapipe/hardware), virglrenderer, and Mode-B KMS. */
 	(void)guestd_init_vulkan(&g);
 	(void)guestd_init_virgl(&g);
+	guestd_kms_init(&g);
 
 	int rc;
 	if (g.loopback)
@@ -2903,6 +2977,7 @@ main(int argc, char **argv)
 
 	run_event_loop(&g);
 
+	guestd_kms_destroy(&g);
 	if (g.vk_ready) {
 		guestd_vk_exec_destroy(&g);
 		if (g.vk_cmd_pool != NULL)
@@ -2918,8 +2993,10 @@ main(int argc, char **argv)
 		dlclose(g.virgl.lib);
 	if (g.socket_path[0] != '\0')
 		unlink(g.socket_path);
-	if (g.client_fd >= 0)
-		close(g.client_fd);
+	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CLIENTS; i++) {
+		if (g.client_fds[i] >= 0)
+			close(g.client_fds[i]);
+	}
 	if (g.listen_fd >= 0)
 		close(g.listen_fd);
 	if (g.shm_base != NULL)

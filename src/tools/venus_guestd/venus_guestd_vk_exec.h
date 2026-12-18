@@ -1744,15 +1744,17 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 				uint8_t *dst = g->shm_base + c.dst_shm_offset;
 				const uint8_t *src = (const uint8_t *)s->present_stg_ptr;
 				if (c.stride == c.width * 4U) {
+					if (c.compute_crc)
+						crc = venus_crc32(src, (size_t)pixel_bytes);
 					memcpy(dst, src, (size_t)pixel_bytes);
 				} else {
 					for (uint32_t y = 0; y < c.height; y++)
 						memcpy(dst + (size_t)y * c.stride,
 							src + (size_t)y * c.width * 4U,
 							(size_t)c.width * 4U);
+					if (c.compute_crc)
+						crc = venus_crc32(dst, (size_t)needed);
 				}
-				if (c.compute_crc)
-					crc = venus_crc32(dst, (size_t)needed);
 			}
 
 			if (fence != NULL)

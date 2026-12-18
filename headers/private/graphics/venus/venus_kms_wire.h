@@ -1,0 +1,189 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ *
+ * Mode-B Single-GPU Zero-Copy KMS Display & VRAM Compositor wire protocol
+ * shared between RenkuOS app_server (VenusHWInterface), libvenus_transport.so,
+ * gpu_microvm, and the Linux GPU microVM daemon (venus_guestd).
+ */
+
+#ifndef _RENKU_VENUS_KMS_WIRE_H_
+#define _RENKU_VENUS_KMS_WIRE_H_
+
+#include <stdint.h>
+#include <stddef.h>
+
+#include "venus_protocol.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define VENUS_KMS_MAX_OUTPUTS		4U
+#define VENUS_KMS_MAX_MODES		16U
+#define VENUS_KMS_MAX_OVERLAYS		8U
+#define VENUS_KMS_MAX_CURSOR_DIM	64U
+
+/* Output flags */
+#define VENUS_KMS_OUT_CONNECTED		(1U << 0)
+#define VENUS_KMS_OUT_ACTIVE		(1U << 1)
+#define VENUS_KMS_OUT_VRR_CAPABLE	(1U << 2)
+#define VENUS_KMS_OUT_VRR_ENABLED	(1U << 3)
+#define VENUS_KMS_OUT_VIRTUAL		(1U << 4) /* Headless/virtual KMS output */
+
+/* DPMS states (matches Haiku B_DPMS_*) */
+#define VENUS_KMS_DPMS_ON		1U
+#define VENUS_KMS_DPMS_STAND_BY		2U
+#define VENUS_KMS_DPMS_SUSPEND		4U
+#define VENUS_KMS_DPMS_OFF		8U
+
+/* Overlay flags */
+#define VENUS_KMS_OVERLAY_ALPHA_BLEND	(1U << 0)
+#define VENUS_KMS_OVERLAY_SRC_VRAM_VK	(1U << 1) /* vk_image_id resides in VRAM */
+
+/* Present flags */
+#define VENUS_KMS_PRESENT_VSYNC		(1U << 0)
+#define VENUS_KMS_PRESENT_READBACK_CRC	(1U << 1) /* Verification/test readback */
+
+/* Power state commands */
+#define VENUS_POWER_CMD_SUSPEND		1U
+#define VENUS_POWER_CMD_RESUME		2U
+#define VENUS_POWER_CMD_QUERY		3U
+
+struct venus_kms_mode {
+	uint32_t width;
+	uint32_t height;
+	uint32_t refresh_mhz;	/* e.g. 60000 = 60.000 Hz, 120000 = 120 Hz */
+	uint32_t pixel_clock_khz;
+	uint16_t h_sync_start;
+	uint16_t h_sync_end;
+	uint16_t h_total;
+	uint16_t v_sync_start;
+	uint16_t v_sync_end;
+	uint16_t v_total;
+	uint32_t flags;		/* bit 0 = preferred */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_kms_mode) == 32,
+	"venus_kms_mode size mismatch");
+
+struct venus_kms_output_info {
+	uint32_t output_id;
+	uint32_t connector_id;
+	uint32_t flags;		/* VENUS_KMS_OUT_* */
+	uint32_t dpms_state;	/* VENUS_KMS_DPMS_* */
+	uint32_t phys_width_mm;
+	uint32_t phys_height_mm;
+	uint32_t scale_percent;	/* 100 = 1x, 200 = 2x HiDPI */
+	uint32_t mode_count;
+	char name[32];		/* e.g. "DP-1", "HDMI-A-1", "Virtual-0" */
+	struct venus_kms_mode current_mode;
+	struct venus_kms_mode modes[VENUS_KMS_MAX_MODES];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_kms_output_info) == 64 + 32 + 512,
+	"venus_kms_output_info size mismatch");
+
+struct venus_rsp_kms_get_config {
+	uint32_t output_count;
+	uint32_t primary_output;
+	uint32_t drm_active;	/* 1 if real Linux DRM/KMS scanout active */
+	uint32_t vram_composite_active;
+	char driver_name[32];	/* e.g. "amdgpu", "i915", "xe", "nouveau", "virtual" */
+	struct venus_kms_output_info outputs[VENUS_KMS_MAX_OUTPUTS];
+};
+
+struct venus_cmd_kms_set_mode {
+	uint32_t output_id;
+	uint32_t width;
+	uint32_t height;
+	uint32_t refresh_mhz;
+	uint32_t dpms_state;	/* 0 = unchanged, else VENUS_KMS_DPMS_* */
+	uint32_t vrr_enable;	/* 0 = off, 1 = on, 0xFFFFFFFF = unchanged */
+	uint32_t reserved[2];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_set_mode) == 32,
+	"venus_cmd_kms_set_mode size mismatch");
+
+/* Zero-copy 3D Vulkan swapchain overlay composited directly in GPU VRAM */
+struct venus_kms_overlay_rect {
+	uint32_t vk_image_id;	/* RVKS VkImage ID resident in GPU VRAM */
+	uint32_t flags;		/* VENUS_KMS_OVERLAY_* */
+	int32_t dst_x;
+	int32_t dst_y;
+	uint32_t dst_w;
+	uint32_t dst_h;
+	uint32_t src_w;
+	uint32_t src_h;
+	uint32_t z_order;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_kms_overlay_rect) == 40,
+	"venus_kms_overlay_rect size mismatch");
+
+struct venus_cmd_kms_present_frame {
+	uint32_t output_id;
+	uint32_t flags;		/* VENUS_KMS_PRESENT_* */
+	uint32_t desktop_resource_id;
+	uint32_t desktop_format;/* VENUS_PIXEL_FORMAT_BGRA8888 */
+	uint64_t desktop_shm_offset;
+	uint32_t desktop_width;
+	uint32_t desktop_height;
+	uint32_t desktop_stride;
+	uint32_t dirty_x;
+	uint32_t dirty_y;
+	uint32_t dirty_w;	/* 0 = full surface */
+	uint32_t dirty_h;	/* 0 = full surface */
+	uint32_t overlay_count;
+	uint64_t frame_seq;
+	uint64_t readback_shm_offset; /* Optional when READBACK_CRC set */
+	struct venus_kms_overlay_rect overlays[VENUS_KMS_MAX_OVERLAYS];
+};
+
+struct venus_rsp_kms_present_frame {
+	uint64_t frame_seq;
+	uint64_t composite_time_ns;
+	uint64_t vblank_time_ns;
+	uint32_t composited_crc32;
+	uint32_t overlays_composited;
+	uint32_t used_vram_gpu;	/* 1 if composited on GPU VRAM */
+	uint32_t drm_flipped;	/* 1 if scanned out via real DRM/KMS */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_kms_present_frame) == 40,
+	"venus_rsp_kms_present_frame size mismatch");
+
+struct venus_cmd_kms_set_cursor {
+	uint32_t output_id;
+	uint32_t visible;
+	int32_t x;
+	int32_t y;
+	int32_t hot_x;
+	int32_t hot_y;
+	uint32_t width;
+	uint32_t height;
+	uint32_t cursor_resource_id;
+	uint32_t reserved;
+	uint64_t cursor_shm_offset;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_set_cursor) == 48,
+	"venus_cmd_kms_set_cursor size mismatch");
+
+struct venus_cmd_power_state {
+	uint32_t command;	/* VENUS_POWER_CMD_* */
+	uint32_t flags;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_power_state) == 8,
+	"venus_cmd_power_state size mismatch");
+
+struct venus_rsp_power_state {
+	uint32_t suspended;	/* 1 if GPU microVM is quiesced */
+	uint32_t active_contexts;
+	uint64_t transition_ns;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_power_state) == 16,
+	"venus_rsp_power_state size mismatch");
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _RENKU_VENUS_KMS_WIRE_H_ */

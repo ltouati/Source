@@ -214,3 +214,88 @@ venus_vkbench --width 800 --height 600 --frames 300
 export VK_ICD_FILENAMES=/boot/system/data/vulkan/icd.d/renku_venus_icd.json
 export MESA_LOADER_DRIVER_OVERRIDE=zink
 ```
+
+## Milestone 4 — Mode-B Single-GPU Zero-Readback KMS Compositor, `app_server`, and AMD-Vi
+
+Milestone 4 completes the single-GPU end-state architecture:
+
+1. **Mode-B KMS Display & Zero-Readback VRAM Wire Protocol**
+   - `headers/private/graphics/venus/venus_kms_wire.h` defines static-asserted
+     multi-monitor KMS enumeration (`VENUS_CMD_KMS_GET_CONFIG`), mode/DPMS/VRR
+     control (`VENUS_CMD_KMS_SET_MODE`), hardware cursor (`VENUS_CMD_KMS_SET_CURSOR`),
+     Mode-B zero-readback frame present with up to 8 VRAM-resident 3D Vulkan
+     overlays (`VENUS_CMD_KMS_PRESENT_FRAME`), and host suspend/resume quiescing
+     (`VENUS_CMD_POWER_STATE`).
+   - `headers/private/graphics/venus/venus_ring.h` Cacheline 6 adds cross-process
+     multi-client coordination (`host_ring_lock`, `client_slot_mask`, atomic
+     `next_ctx_id`/`next_resource_id`/`next_request_id`) so `app_server` and
+     multiple 3D Vulkan/Zink apps share BAR2 SHM concurrently without ID or
+     arena collisions.
+2. **Guest Mode-B KMS & GPU VRAM Compositor** (`src/tools/venus_guestd/venus_guestd_kms.h`)
+   - Dynamically probes Linux DRM/KMS (`libdrm.so.2`) with automatic `Virtual-0`
+     fallback for headless/test verification.
+   - Maintains a persistent VRAM `VkImage` scanout surface + persistent
+     `HOST_CACHED` staging buffer. On each present, uploads only the dirty 2D
+     desktop rectangle (`vkCmdCopyBufferToImage`) and composites 3D Vulkan
+     swapchains directly in GPU VRAM (`vkCmdBlitImage`) with **zero PCIe readback**.
+   - Handles `VENUS_CMD_POWER_STATE` suspend (`vkDeviceWaitIdle` + quiescing new
+     presents with `VENUS_ERR_AGAIN`) and resume.
+3. **`app_server` Mode-B `VenusHWInterface`, RenkuOS `Compositor`, & Safe-Mode Fallback**
+   - `src/servers/app/drawing/interface/venus/` (`VenusBuffer`, `VenusHWInterface`)
+     exposes the zero-copy BAR2 SHM surface as a double-buffered CPU back buffer
+     (`IsDoubleBuffered() == true`, `BackBuffer() == &fFrontBuffer`) while the
+     physical scanout front buffer resides in GPU VRAM inside the microVM. This
+     activates RenkuOS's native `Compositor` (shadows, rounded corners, glass
+     blur, wobbly windows, genie minimize) automatically with tear-free
+     `PresentRegion()`, refresh-rate-paced `WaitForRetrace()`, fast-path KMS
+     hardware cursor moves, and non-destructive software drag-bitmap blending.
+   - `src/servers/app/Compositor.cpp`, `Window.h`, and `HWInterface.h` add
+     generic `HardwareOverlay3D` plane sync (`SupportsHardware3DOverlays()` /
+     `SyncHardware3DOverlays()`): `Compositor::_SyncHardware3DOverlays()` walks
+     visible windows front-to-back and promotes completely unobstructed, opaque,
+     non-wobbling, non-glass 3D VRAM windows into direct GPU overlay planes on
+     `VenusHWInterface`, automatically demoting them back to 2D compositing
+     whenever occluded, wobbling, translucent, minimized, or when a direct-screen
+     app takes over (`ScreenTaken()`).
+   - `src/servers/app/ScreenManager.cpp` probes `VenusHWInterface` first on
+     `x86_64` and falls back seamlessly to `AccelerantHWInterface` when the
+     microVM socket is absent or when disabled via `B_SAFEMODE_FAIL_SAFE_VIDEO_MODE`,
+     `disable_gpu_microvm` safe-mode option, `RENKU_DISABLE_GPU_MICROVM=1`, or
+     `/boot/system/settings/kernel/drivers/venus`.
+4. **AMD-Vi (`IVRS`) Kernel IOMMU Driver**
+   - `src/add-ons/kernel/drivers/nvmm/nvmm_amdvi_logic.h` (pure testable spec
+     engine: ACPI `IVRS` parser with `IVHD` `0x40 > 0x11 > 0x10` deduplication
+     and `IVMD` exclusion checks, 256-bit Pass-Through & Translated DTEs,
+     4-level 48-bit `IOPT` with table reclamation, 128-bit Command Buffer and
+     Event Log helpers).
+   - `src/add-ons/kernel/drivers/nvmm/nvmm_amdvi.cpp` unified behind
+     `nvmm_vtd.cpp` so `nvmm_vfio.cpp` transparently supports both Intel VT-d
+     (`DMAR`) and AMD-Vi (`IVRS`) hosts (`NVMM_IOMMU_INTEL_VTD=1`,
+     `NVMM_IOMMU_AMD_VI=2`).
+5. **`gpu_microvm` ACPI `VFCT` Forwarding & Power Signals**
+   - `--acpi-table <path>` and `--vfct-bdf <BB:DD.F>` forward host ACPI tables
+     (such as AMD Ryzen iGPU `VFCT` VBIOS) into guest `XSDT`, auto-patching
+     Entry 0's PCI BDF to match the guest passthrough slot and recomputing ACPI
+     checksums.
+   - `SIGUSR1` quiesces the guest GPU for host suspend (`VENUS_POWER_CMD_SUSPEND`)
+     and `SIGUSR2` resumes it (`VENUS_POWER_CMD_RESUME`) on a non-blocking helper
+     thread so the VCPU loop never deadlocks.
+
+### Mode-B Single-GPU Launch Example (AMD Ryzen iGPU + VFCT)
+
+```sh
+gpu_microvm --kernel /boot/home/bzImage \
+            --initrd /boot/home/venus-guest-hw-initramfs.cpio.gz \
+            --mem 1024 --shm 128 \
+            --passthrough 11:00.0 \
+            --acpi-table /boot/home/raphael_vfct.bin
+```
+
+### Safe-Mode Recovery
+
+If Mode-B KMS display handoff ever fails on a machine, reboot with **Fail-safe
+video mode** (`fail_safe_video_mode`), pass `disable_gpu_microvm=true` in
+kernel safe-mode options, or set `disable_gpu_microvm true` in
+`/boot/system/settings/kernel/drivers/venus`. Both `gpu_microvm` and
+`app_server`'s `VenusHWInterface` will skip Mode-B and boot directly onto the
+UEFI GOP framebuffer.
