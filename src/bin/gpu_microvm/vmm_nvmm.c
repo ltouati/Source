@@ -293,13 +293,15 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 
 		/*
 		 * Headless GPU microVMs do not execute legacy VGA Option ROMs.
-		 * Expose passed-through VGA GPUs (0x0300xx) as Display Controller
-		 * (0x038000) so Linux vgaarb does not mark them as already-POSTed
-		 * boot VGA and amdgpu runs ATOM BIOS ASIC_Init from VFCT.
+		 * Expose passed-through VGA GPUs (0x0300xx) as non-VGA controllers
+		 * so Linux vgaarb does not mark them as already-POSTed boot VGA:
+		 * use 0x030200 (3D Controller) for NVIDIA so nvidia.ko's PCI table
+		 * matches, and 0x038000 (Display Controller) for AMD/others so
+		 * amdgpu runs ATOM BIOS ASIC_Init from VFCT.
 		 */
 		uint32_t guest_class = slot->info.class_code;
 		if ((guest_class & 0xFFFF00U) == 0x030000U)
-			guest_class = 0x038000U;
+			guest_class = (slot->info.vendor_id == 0x10DEU) ? 0x030200U : 0x038000U;
 
 		struct pci_device *pdev = pci_bus_add_device(&vm->pci,
 			(uint8_t)(VENUS_PCI_SLOT + 1U + i), 0,
