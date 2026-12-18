@@ -398,6 +398,14 @@ struct VkBufferImageCopy {
 	struct VkExtent3D imageExtent;
 };
 
+struct VkImageCopy {
+	struct VkImageSubresourceLayers srcSubresource;
+	struct VkOffset3D srcOffset;
+	struct VkImageSubresourceLayers dstSubresource;
+	struct VkOffset3D dstOffset;
+	struct VkExtent3D extent;
+};
+
 struct VkSubmitInfo {
 	int sType;
 	const void *pNext;
@@ -859,6 +867,8 @@ struct vk_funcs {
 		const struct VkBufferCopy *);
 	void (*CmdCopyBufferToImage)(VkCommandBuffer, VkBuffer, VkImage, int,
 		uint32_t, const struct VkBufferImageCopy *);
+	void (*CmdCopyImage)(VkCommandBuffer, VkImage, int, VkImage, int,
+		uint32_t, const struct VkImageCopy *);
 	void (*CmdBlitImage)(VkCommandBuffer, VkImage, int, VkImage, int,
 		uint32_t, const void *, int);
 	void (*GetImageSubresourceLayout)(VkDevice, VkImage,
@@ -1225,6 +1235,7 @@ guestd_init_vulkan(struct guestd_state *g)
 	LOAD_VK_OPT(CmdDispatch);
 	LOAD_VK_OPT(CmdCopyBuffer);
 	LOAD_VK_OPT(CmdCopyBufferToImage);
+	LOAD_VK_OPT(CmdCopyImage);
 	LOAD_VK_OPT(CmdBlitImage);
 	LOAD_VK_OPT(GetImageSubresourceLayout);
 	LOAD_VK_OPT(GetDeviceProcAddr);
