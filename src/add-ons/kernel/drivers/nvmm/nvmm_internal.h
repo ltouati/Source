@@ -74,6 +74,11 @@ struct nvmm_cpu {
 	/* Last host CPU on which the VCPU ran. */
 	int hcpu_last;
 
+#ifdef __HAIKU__
+	sem_id hlt_sem;
+	volatile int32_t hlt_waiting;
+#endif
+
 	/* Implementation-specific. */
 	void *cpudata;
 	struct nvmm_vlapic *vlapic;
@@ -160,14 +165,20 @@ int nvmm_init(void);
 void nvmm_fini(void);
 int nvmm_ioctl(struct nvmm_owner *, unsigned long, void *);
 void nvmm_kill_machines(struct nvmm_owner *);
+void nvmm_shutdown_quiesce(void);
 
 int nvmm_vcpu_get(struct nvmm_machine *, nvmm_cpuid_t, struct nvmm_cpu **);
 void nvmm_vcpu_put(struct nvmm_cpu *);
 void nvmm_vcpu_kick(struct nvmm_cpu *);
 void nvmm_vcpu_kick_hcpu(int);
+void nvmm_vcpu_wake_hlt(struct nvmm_cpu *);
 
 #ifdef __HAIKU__
 void haiku_vcpu_kick(int hcpu);
+void haiku_vcpu_wake_hlt(struct nvmm_cpu *vcpu);
+int haiku_vcpu_wait_hlt(struct nvmm_cpu *vcpu,
+    bool (*has_work)(struct nvmm_cpu *, void *), void *arg);
+bool haiku_signal_pending(void);
 #endif
 
 #endif /* _NVMM_INTERNAL_H_ */

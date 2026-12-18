@@ -351,6 +351,41 @@ nvmm_pt_machine_destroy(struct nvmm_machine *mach)
 }
 
 
+extern "C" void
+nvmm_pt_machine_quiesce(struct nvmm_machine *mach)
+{
+	/*
+	 * Best-effort DMA & IRQ quiesce invoked during kernel shutdown right
+	 * before hardware reset/power-off. Avoid blocking on locks or freeing
+	 * memory in case a killed VMM thread was mid-operation.
+	 */
+	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
+	if (pt == NULL)
+		return;
+
+	pci_module_info *pci = NULL;
+	bool have_pci = (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK);
+	if (!have_pci)
+		return;
+
+	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
+		struct nvmm_pt_device *ptd = &pt->devices[i];
+		if (!ptd->present)
+			continue;
+		if (ptd->msi_configured || ptd->msix_configured)
+			(void)pci->disable_msi(ptd->bus, ptd->dev, ptd->func);
+		uint16_t cmd = (uint16_t)pci->read_pci_config(ptd->bus, ptd->dev,
+			ptd->func, PCI_command, 2);
+		cmd &= (uint16_t)~PCI_command_master;
+		cmd |= (uint16_t)PCI_command_int_disable;
+		pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
+			PCI_command, 2, cmd);
+	}
+
+	put_module(B_PCI_MODULE_NAME);
+}
+
+
 extern "C" bool
 nvmm_pt_hva_is_pinned(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 {

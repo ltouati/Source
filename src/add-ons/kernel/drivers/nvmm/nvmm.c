@@ -143,6 +143,10 @@ nvmm_vcpu_alloc(struct nvmm_machine *mach, nvmm_cpuid_t cpuid,
 	vcpu->mach = mach;
 	vcpu->comm = NULL;
 	vcpu->hcpu_last = -1;
+#ifdef __HAIKU__
+	vcpu->hlt_waiting = 0;
+	vcpu->hlt_sem = create_sem(0, "nvmm vcpu hlt");
+#endif
 	*ret = vcpu;
 	return 0;
 }
@@ -152,6 +156,14 @@ nvmm_vcpu_free(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 {
 	OS_ASSERT_MTX_OWNED(&vcpu->lock);
 	vcpu->present = false;
+#ifdef __HAIKU__
+	{
+		sem_id sem = __atomic_exchange_n(&vcpu->hlt_sem, -1, __ATOMIC_ACQ_REL);
+		if (sem >= 0)
+			delete_sem(sem);
+		__atomic_store_n(&vcpu->hlt_waiting, 0, __ATOMIC_RELEASE);
+	}
+#endif
 	if (vcpu->comm != NULL) {
 		os_vmobj_unmap(os_kernel_map, (vaddr_t)vcpu->comm,
 		    (vaddr_t)vcpu->comm + NVMM_COMM_PAGE_SIZE, true);
@@ -1057,6 +1069,10 @@ nvmm_init(void)
 		for (n = 0; n < NVMM_MAX_VCPUS; n++) {
 			machines[i].cpus[n].present = false;
 			machines[i].cpus[n].cpuid = n;
+#ifdef __HAIKU__
+			machines[i].cpus[n].hlt_sem = -1;
+			machines[i].cpus[n].hlt_waiting = 0;
+#endif
 			os_mtx_init(&machines[i].cpus[n].lock);
 		}
 	}
@@ -1098,9 +1114,20 @@ nvmm_vcpu_kick_hcpu(int hcpu)
 }
 
 void
+nvmm_vcpu_wake_hlt(struct nvmm_cpu *vcpu)
+{
+#ifdef __HAIKU__
+	haiku_vcpu_wake_hlt(vcpu);
+#else
+	(void)vcpu;
+#endif
+}
+
+void
 nvmm_vcpu_kick(struct nvmm_cpu *vcpu)
 {
 	int hcpu = __atomic_load_n(&vcpu->hcpu_last, __ATOMIC_ACQUIRE);
+	nvmm_vcpu_wake_hlt(vcpu);
 	nvmm_vcpu_kick_hcpu(hcpu);
 }
 
@@ -1381,4 +1408,18 @@ nvmm_kill_machines(struct nvmm_owner *owner)
 
 		os_rwl_unlock(&mach->lock);
 	}
+}
+
+void
+nvmm_shutdown_quiesce(void)
+{
+#ifdef __HAIKU__
+	size_t i;
+
+	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
+		if (machines[i].present)
+			nvmm_pt_machine_quiesce(&machines[i]);
+	}
+	nvmm_vtd_quiesce_all();
+#endif
 }
