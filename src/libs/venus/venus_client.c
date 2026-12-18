@@ -244,14 +244,19 @@ venus_kick_guest(struct venus_client *c)
 }
 
 
-static void
+static int
 venus_drain_ctrl_events(struct venus_client *c)
 {
 	struct venus_ctrl_msg ev;
 	for (;;) {
 		ssize_t n = recv(c->ctrl_fd, &ev, sizeof(ev), MSG_DONTWAIT);
-		if (n <= 0)
-			break;
+		if (n == 0)
+			return VENUS_ERR_PIPE;
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+				return 0;
+			return VENUS_ERR_PIPE;
+		}
 	}
 }
 
@@ -295,10 +300,11 @@ venus_wait_guest_activity(struct venus_client *c, uint64_t deadline_ms)
 	venus_atomic_store_rel(&c->hdr->host_waiting, 0);
 
 	if (rc > 0) {
-		if ((pfd.revents & (POLLHUP | POLLERR)) != 0 &&
+		if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 &&
 		    (pfd.revents & POLLIN) == 0)
 			return VENUS_ERR_PIPE;
-		venus_drain_ctrl_events(c);
+		if (venus_drain_ctrl_events(c) < 0)
+			return VENUS_ERR_PIPE;
 	}
 	return 0;
 }

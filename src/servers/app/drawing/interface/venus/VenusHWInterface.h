@@ -115,6 +115,7 @@ private:
 			uint64_t			fFrameSeq;
 			bool				fPageFlipping;
 			bool				fCursorUploaded;
+			bool				fClientDead;
 			bigtime_t			fRefreshIntervalUs;
 			bigtime_t			fLastPresentTime;
 			BLocker				fOverlayLock;

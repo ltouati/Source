@@ -29,6 +29,7 @@ VenusHWInterface::VenusHWInterface(uint32 outputIndex)
 	fFrameSeq(0),
 	fPageFlipping(false),
 	fCursorUploaded(false),
+	fClientDead(false),
 	fRefreshIntervalUs(16667),
 	fLastPresentTime(0),
 	fOverlayLock("venus 3d overlays")
@@ -193,13 +194,16 @@ VenusHWInterface::Initialize()
 status_t
 VenusHWInterface::Shutdown()
 {
-	_FreeDesktopSurface();
+	if (!fClientDead)
+		_FreeDesktopSurface();
+	else
+		fFrontBuffer.Unset();
 	if (fClient != NULL) {
-		if (fCursorBlob.resource_id != 0) {
+		if (!fClientDead && fCursorBlob.resource_id != 0) {
 			(void)venus_client_blob_destroy(fClient, fContextId, &fCursorBlob);
 			memset(&fCursorBlob, 0, sizeof(fCursorBlob));
 		}
-		if (fContextId != 0) {
+		if (!fClientDead && fContextId != 0) {
 			(void)venus_client_ctx_destroy(fClient, fContextId);
 			fContextId = 0;
 		}
@@ -524,7 +528,7 @@ void
 VenusHWInterface::SetCursorVisible(bool visible)
 {
 	HWInterface::SetCursorVisible(visible);
-	if (fClient == NULL || !fHardwareCursorEnabled)
+	if (fClient == NULL || fClientDead || !fHardwareCursorEnabled)
 		return;
 	struct venus_cmd_kms_set_cursor cmd;
 	memset(&cmd, 0, sizeof(cmd));
@@ -542,7 +546,7 @@ VenusHWInterface::MoveCursorTo(float x, float y)
 	// Fast path: when KMS hardware cursor is active with no drag bitmap,
 	// move the hardware cursor plane directly without triggering a 2D
 	// desktop frame present on every pointer event.
-	if (fClient != NULL && fHardwareCursorEnabled && fDragBitmap.Get() == NULL) {
+	if (fClient != NULL && !fClientDead && fHardwareCursorEnabled && fDragBitmap.Get() == NULL) {
 		if (!LockParallelAccess())
 			return;
 		bool moved = false;
@@ -571,7 +575,8 @@ VenusHWInterface::MoveCursorTo(float x, float y)
 			cmd.visible = visible ? 1U : 0U;
 			cmd.x = (int32)x;
 			cmd.y = (int32)y;
-			(void)venus_client_kms_set_cursor(fClient, &cmd);
+			if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
+				fClientDead = true;
 		}
 		return;
 	}
@@ -720,6 +725,8 @@ VenusHWInterface::_PresentDirtyRect(int32 x, int32 y, uint32 w, uint32 h,
 {
 	if (fClient == NULL || fFrontBuffer.InitCheck() != B_OK)
 		return B_NO_INIT;
+	if (fClientDead)
+		return B_OK;
 
 	if (x < 0)
 		x = 0;
@@ -760,6 +767,10 @@ VenusHWInterface::_PresentDirtyRect(int32 x, int32 y, uint32 w, uint32 h,
 
 	struct venus_rsp_kms_present_frame rsp;
 	int rc = venus_client_kms_present_frame(fClient, &cmd, &rsp);
+	if (rc == VENUS_ERR_PIPE) {
+		fClientDead = true;
+		return B_OK;
+	}
 	fLastPresentTime = system_time();
 	return (rc == 0) ? B_OK : B_ERROR;
 }
