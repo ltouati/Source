@@ -446,6 +446,26 @@ kms_destroy_vk_resources(struct guestd_state *g, struct kms_state *k)
 	k->scanout_initialized = false;
 }
 
+static inline void
+kms_clflush_rect(uint8_t *base, uint32_t pitch, uint32_t x, uint32_t y,
+	uint32_t w, uint32_t h)
+{
+#if defined(__x86_64__)
+	if (base == NULL || w == 0 || h == 0)
+		return;
+	for (uint32_t row = 0; row < h; row++) {
+		uintptr_t p = (uintptr_t)(base + (size_t)(y + row) * pitch + (size_t)x * 4U);
+		uintptr_t end = p + (size_t)w * 4U;
+		p &= ~(uintptr_t)63U;
+		for (; p < end; p += 64U)
+			__asm__ __volatile__("clflush (%0)" :: "r"(p) : "memory");
+	}
+	__asm__ __volatile__("mfence" ::: "memory");
+#else
+	(void)base; (void)pitch; (void)x; (void)y; (void)w; (void)h;
+#endif
+}
+
 static void
 kms_destroy_drm_scanout(struct kms_state *k)
 {
@@ -539,6 +559,7 @@ kms_ensure_drm_scanout(struct kms_state *k)
 		return false;
 	}
 	memset(ptr, 0, (size_t)creq.size);
+	kms_clflush_rect((uint8_t *)ptr, creq.pitch, 0, 0, w, h);
 
 	uint32_t conn_id = k->drm_connector_id;
 	if (k->fn_set_crtc(k->drm_fd, k->drm_crtc_id, fb_id, 0, 0,
@@ -618,6 +639,8 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 				k->cursor_pixels + (size_t)y * k->cursor_w * 4U,
 				(size_t)cw * 4U);
 		}
+		kms_clflush_rect(k->drm_cur_ptr, k->drm_cur_pitch, 0, 0,
+			VENUS_KMS_MAX_CURSOR_DIM, VENUS_KMS_MAX_CURSOR_DIM);
 		(void)k->fn_set_cursor(k->drm_fd, k->drm_crtc_id,
 			k->drm_cur_handle, VENUS_KMS_MAX_CURSOR_DIM,
 			VENUS_KMS_MAX_CURSOR_DIM);
@@ -941,6 +964,7 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 					shm_src + (size_t)(dy + y) * cmd.desktop_stride + (size_t)dx * 4U,
 					(size_t)copy_w * 4U);
 			}
+			kms_clflush_rect(k->drm_fb_ptr, k->drm_fb_pitch, dx, dy, copy_w, copy_h);
 			if (k->fn_dirty_fb != NULL) {
 				struct kms_drm_clip_rect clip;
 				clip.x1 = (uint16_t)dx;
@@ -1116,6 +1140,7 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 						src + (size_t)y * cmd.desktop_width * 4U,
 						(size_t)copy_w * 4U);
 				}
+				kms_clflush_rect(k->drm_fb_ptr, k->drm_fb_pitch, 0, 0, copy_w, copy_h);
 				if (k->fn_dirty_fb != NULL) {
 					struct kms_drm_clip_rect clip = { 0, 0, (uint16_t)copy_w, (uint16_t)copy_h };
 					(void)k->fn_dirty_fb(k->drm_fd, k->drm_fb_id, &clip, 1);
