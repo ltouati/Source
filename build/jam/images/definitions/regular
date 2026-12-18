@@ -139,6 +139,7 @@ rule HaikuImageGetSystemLibs
 			libtextencoding.so
 			libtracker.so
 			libtranslation.so
+			libvenus_transport.so@x86_64
 		] ]
 		;
 }
