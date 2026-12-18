@@ -209,7 +209,50 @@ struct kms_dmabuf_slot {
 	uint32_t offset;
 	bool initialized;
 	bool border_dirty;
+	bool dirty_full;
+	bool dirty_valid;
+	uint32_t dirty_x;
+	uint32_t dirty_y;
+	uint32_t dirty_w;
+	uint32_t dirty_h;
 };
+
+static inline void
+kms_slot_mark_full(struct kms_dmabuf_slot *s)
+{
+	if (s == NULL)
+		return;
+	s->dirty_full = true;
+	s->dirty_valid = false;
+}
+
+static inline void
+kms_slot_mark_dirty(struct kms_dmabuf_slot *s, uint32_t x, uint32_t y,
+	uint32_t w, uint32_t h)
+{
+	if (s == NULL || w == 0 || h == 0 || s->dirty_full)
+		return;
+	if (!s->dirty_valid) {
+		s->dirty_x = x;
+		s->dirty_y = y;
+		s->dirty_w = w;
+		s->dirty_h = h;
+		s->dirty_valid = true;
+		return;
+	}
+	uint32_t x0 = (x < s->dirty_x) ? x : s->dirty_x;
+	uint32_t y0 = (y < s->dirty_y) ? y : s->dirty_y;
+	uint32_t x1_old = s->dirty_x + s->dirty_w;
+	uint32_t y1_old = s->dirty_y + s->dirty_h;
+	uint32_t x1_new = x + w;
+	uint32_t y1_new = y + h;
+	uint32_t x1 = (x1_new > x1_old) ? x1_new : x1_old;
+	uint32_t y1 = (y1_new > y1_old) ? y1_new : y1_old;
+	s->dirty_x = x0;
+	s->dirty_y = y0;
+	s->dirty_w = x1 - x0;
+	s->dirty_h = y1 - y0;
+}
 
 struct kms_state {
 	bool initialized;
@@ -1076,6 +1119,8 @@ kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k)
 		}
 		s->initialized = false;
 		s->border_dirty = true;
+		s->dirty_full = true;
+		s->dirty_valid = false;
 	}
 
 	k->dmabuf_w = w;
@@ -1175,9 +1220,16 @@ kms_drm_flip_fb(struct kms_state *k, uint32_t fb_id, bool want_vsync)
 			k->drm_atomic_modeset_done = true;
 			k->drm_crtc_set = true;
 			if ((flags & KMS_DRM_MODE_PAGE_FLIP_EVENT) != 0) {
+				/*
+				 * Pipelined double-buffering: return immediately after
+				 * queuing the non-blocking atomic flip so app_server
+				 * composites the next frame in parallel with VBlank.
+				 * The next present drains k->drm_flip_pending before
+				 * touching the alternate scanout slot (still 60 Hz
+				 * hardware VSync paced, zero tearing, zero stalls).
+				 */
 				k->drm_flip_pending = true;
-				if (want_vsync)
-					kms_drain_drm_events(k, 50);
+				(void)want_vsync;
 			}
 			if (was_initial && k->cursor_visible && k->cursor_w > 0 && k->cursor_h > 0)
 				kms_update_drm_cursor(k, true);
@@ -1210,8 +1262,7 @@ legacy_flip:
 			KMS_DRM_MODE_PAGE_FLIP_EVENT, NULL);
 		if (rc == 0) {
 			k->drm_flip_pending = true;
-			if (want_vsync)
-				kms_drain_drm_events(k, 50);
+			(void)want_vsync;
 			return true;
 		}
 	}
@@ -1913,8 +1964,10 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 		}
 		g->kms->scanout_initialized = false;
 		g->kms->vk_scanout_dirty = true;
-		for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++)
+		for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
 			g->kms->dmabuf_slots[si].border_dirty = true;
+			kms_slot_mark_full(&g->kms->dmabuf_slots[si]);
+		}
 		if (cmd.output_id == 0 && g->kms->drm_active) {
 			if (g->kms->drm_fb_ptr != NULL && g->kms->drm_fb_size > 0) {
 				memset(g->kms->drm_fb_ptr, 0, (size_t)g->kms->drm_fb_size);
@@ -2071,24 +2124,40 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 		struct vk_funcs *vk = &g->vk;
 		struct kms_dmabuf_slot *flip_slot = dmabuf_ready
 			? &k->dmabuf_slots[k->dmabuf_next] : NULL;
-		/*
-		 * Wait for any in-flight page flip to finish BEFORE the GPU writes
-		 * into flip_slot so we never overwrite a buffer still being scanned out.
-		 */
-		if (flip_slot != NULL && k->drm_flip_pending)
-			kms_drain_drm_events(k, 50);
 		/* If scanout image was just allocated or skipped by 2D fast path, upload full 2D desktop */
 		if (!k->scanout_initialized || k->vk_scanout_dirty) {
 			dx = 0; dy = 0;
 			dw = cmd.desktop_width;
 			dh = cmd.desktop_height;
+			for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++)
+				kms_slot_mark_full(&k->dmabuf_slots[si]);
 		}
+		/*
+		 * Copy dirty rect from BAR2 SHM -> staging buffer BEFORE waiting on
+		 * the previous frame's VBlank so the CPU copy overlaps VBlank for free.
+		 */
 		const uint8_t *shm_src = g->shm_base + cmd.desktop_shm_offset;
 		uint8_t *stg_dst = (uint8_t *)k->stg_ptr;
 		for (uint32_t y = 0; y < dh; y++) {
 			memcpy(stg_dst + (size_t)y * dw * 4U,
 				shm_src + (size_t)(dy + y) * cmd.desktop_stride + (size_t)dx * 4U,
 				(size_t)dw * 4U);
+		}
+		/*
+		 * Wait for any in-flight page flip to finish BEFORE the GPU writes
+		 * into flip_slot so we never overwrite a buffer still being scanned out.
+		 */
+		if (flip_slot != NULL && k->drm_flip_pending)
+			kms_drain_drm_events(k, 50);
+
+		/* Record updated desktop dirty rect across all scanout slots */
+		if (flip_slot != NULL) {
+			for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
+				if (cmd.overlay_count > 0)
+					kms_slot_mark_full(&k->dmabuf_slots[si]);
+				else
+					kms_slot_mark_dirty(&k->dmabuf_slots[si], dx, dy, dw, dh);
+			}
 		}
 
 		bool had_in_flight = guestd_vk_has_in_flight(g);
@@ -2265,27 +2334,83 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 					flip_slot->border_dirty = false;
 				}
 
-				int filter = ((vp_w == cmd.desktop_width && vp_h == cmd.desktop_height) ||
-				    (vp_w == cmd.desktop_width * 2U && vp_h == cmd.desktop_height * 2U))
-					? 0 /* VK_FILTER_NEAREST */ : 1 /* VK_FILTER_LINEAR */;
-				struct VkImageBlit sblit;
-				memset(&sblit, 0, sizeof(sblit));
-				sblit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-				sblit.srcSubresource.layerCount = 1;
-				sblit.srcOffsets[1].x = (int32_t)cmd.desktop_width;
-				sblit.srcOffsets[1].y = (int32_t)cmd.desktop_height;
-				sblit.srcOffsets[1].z = 1;
-				sblit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-				sblit.dstSubresource.layerCount = 1;
-				sblit.dstOffsets[0].x = (int32_t)vp_x;
-				sblit.dstOffsets[0].y = (int32_t)vp_y;
-				sblit.dstOffsets[1].x = (int32_t)(vp_x + vp_w);
-				sblit.dstOffsets[1].y = (int32_t)(vp_y + vp_h);
-				sblit.dstOffsets[1].z = 1;
-				vk->CmdBlitImage(cb, k->scanout_img,
-					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-					flip_slot->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-					1, &sblit, filter);
+				bool exact_1x = (vp_x == 0 && vp_y == 0 &&
+				    vp_w == cmd.desktop_width && vp_h == cmd.desktop_height &&
+				    vp_w == k->dmabuf_w && vp_h == k->dmabuf_h);
+				bool exact_2x = (vp_w == cmd.desktop_width * 2U &&
+				    vp_h == cmd.desktop_height * 2U);
+				uint32_t ux = 0, uy = 0;
+				uint32_t uw = cmd.desktop_width, uh = cmd.desktop_height;
+				if (!flip_slot->dirty_full && flip_slot->dirty_valid &&
+				    (exact_1x || exact_2x)) {
+					ux = flip_slot->dirty_x;
+					uy = flip_slot->dirty_y;
+					uw = flip_slot->dirty_w;
+					uh = flip_slot->dirty_h;
+					if (ux >= cmd.desktop_width || uy >= cmd.desktop_height) {
+						ux = 0; uy = 0;
+						uw = cmd.desktop_width; uh = cmd.desktop_height;
+					} else {
+						if (uw > cmd.desktop_width - ux)
+							uw = cmd.desktop_width - ux;
+						if (uh > cmd.desktop_height - uy)
+							uh = cmd.desktop_height - uy;
+					}
+				}
+
+				if (exact_1x && vk->CmdCopyImage != NULL) {
+					struct VkImageCopy icopy;
+					memset(&icopy, 0, sizeof(icopy));
+					icopy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+					icopy.srcSubresource.layerCount = 1;
+					icopy.srcOffset.x = (int32_t)ux;
+					icopy.srcOffset.y = (int32_t)uy;
+					icopy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+					icopy.dstSubresource.layerCount = 1;
+					icopy.dstOffset.x = (int32_t)ux;
+					icopy.dstOffset.y = (int32_t)uy;
+					icopy.extent.width = uw;
+					icopy.extent.height = uh;
+					icopy.extent.depth = 1;
+					vk->CmdCopyImage(cb, k->scanout_img,
+						VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+						flip_slot->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+						1, &icopy);
+				} else {
+					int filter = (exact_1x || exact_2x)
+						? 0 /* VK_FILTER_NEAREST */ : 1 /* VK_FILTER_LINEAR */;
+					struct VkImageBlit sblit;
+					memset(&sblit, 0, sizeof(sblit));
+					sblit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+					sblit.srcSubresource.layerCount = 1;
+					sblit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+					sblit.dstSubresource.layerCount = 1;
+					if (exact_2x && !flip_slot->dirty_full && flip_slot->dirty_valid) {
+						sblit.srcOffsets[0].x = (int32_t)ux;
+						sblit.srcOffsets[0].y = (int32_t)uy;
+						sblit.srcOffsets[1].x = (int32_t)(ux + uw);
+						sblit.srcOffsets[1].y = (int32_t)(uy + uh);
+						sblit.srcOffsets[1].z = 1;
+						sblit.dstOffsets[0].x = (int32_t)(vp_x + ux * 2U);
+						sblit.dstOffsets[0].y = (int32_t)(vp_y + uy * 2U);
+						sblit.dstOffsets[1].x = (int32_t)(vp_x + (ux + uw) * 2U);
+						sblit.dstOffsets[1].y = (int32_t)(vp_y + (uy + uh) * 2U);
+						sblit.dstOffsets[1].z = 1;
+					} else {
+						sblit.srcOffsets[1].x = (int32_t)cmd.desktop_width;
+						sblit.srcOffsets[1].y = (int32_t)cmd.desktop_height;
+						sblit.srcOffsets[1].z = 1;
+						sblit.dstOffsets[0].x = (int32_t)vp_x;
+						sblit.dstOffsets[0].y = (int32_t)vp_y;
+						sblit.dstOffsets[1].x = (int32_t)(vp_x + vp_w);
+						sblit.dstOffsets[1].y = (int32_t)(vp_y + vp_h);
+						sblit.dstOffsets[1].z = 1;
+					}
+					vk->CmdBlitImage(cb, k->scanout_img,
+						VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+						flip_slot->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+						1, &sblit, filter);
+				}
 
 				/* Flush GPU writes into GENERAL layout for display engine DMA */
 				memset(&imb, 0, sizeof(imb));
@@ -2329,6 +2454,8 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 			used_gpu = 1U;
 			if (flip_slot != NULL) {
 				flip_slot->initialized = true;
+				flip_slot->dirty_full = false;
+				flip_slot->dirty_valid = false;
 				bool want_vsync = (cmd.flags & VENUS_KMS_PRESENT_VSYNC) != 0;
 				drm_flipped = kms_drm_flip_fb(k, flip_slot->fb_id, want_vsync);
 				if (drm_flipped) {
@@ -2405,8 +2532,10 @@ guestd_handle_power_state(struct guestd_state *g, const struct venus_msg_header 
 		g->kms->vk_scanout_dirty = true;
 		g->kms->drm_atomic_modeset_done = false;
 		g->kms->drm_crtc_set = false;
-		for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++)
+		for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
 			g->kms->dmabuf_slots[si].border_dirty = true;
+			kms_slot_mark_full(&g->kms->dmabuf_slots[si]);
+		}
 	} else if (cmd.command != VENUS_POWER_CMD_QUERY) {
 		send_generic_reply(g, req, VENUS_ERR_INVALID);
 		return;
