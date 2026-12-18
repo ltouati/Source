@@ -472,6 +472,29 @@ vtd_find_drhd_for_device(const struct vtd_dmar_info *dmar, uint16_t segment,
 }
 
 /*
+ * Check whether a DRHD is a dedicated single-endpoint IOMMU whose only PCI
+ * scope is (segment, bus, dev, func) and which does not have INCLUDE_PCI_ALL.
+ * Intel integrated graphics (00:02.0) commonly sit behind such a dedicated
+ * DRHD that lacks ECAP.PT (pass-through mode) because no other host device
+ * shares it.
+ */
+static inline bool
+vtd_drhd_is_dedicated_device(const struct vtd_dmar_drhd *d, uint16_t segment,
+	uint8_t bus, uint8_t dev, uint8_t func)
+{
+	if (d == NULL || d->segment != segment)
+		return false;
+	if ((d->flags & VTD_DRHD_INCLUDE_ALL) != 0)
+		return false;
+	if (d->scope_count != 1U)
+		return false;
+	const struct vtd_dmar_scope *sc = &d->scopes[0];
+	return sc->type == VTD_SCOPE_PCI_ENDPOINT &&
+		sc->path_hops == 1U &&
+		sc->bus == bus && sc->dev == dev && sc->func == func;
+}
+
+/*
  * Check whether a PCI device is referenced by any ACPI DMAR RMRR (firmware
  * reserved DMA region). Passing such a device without identity-mapping its
  * RMRR would break platform/UEFI DMA, so passthrough rejects it.
