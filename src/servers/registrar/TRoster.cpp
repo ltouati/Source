@@ -24,6 +24,7 @@
 #include <Directory.h>
 #include <File.h>
 #include <FindDirectory.h>
+#include <image.h>
 #include <Path.h>
 
 #include <AppMisc.h>
@@ -1410,6 +1411,27 @@ TRoster::GetShutdownApps(AppInfoList& userApps, AppInfoList& systemApps,
 	info = fRegisteredApps.InfoFor("application/x-vnd.haiku-debug_server");
 	if (info != NULL)
 		vitalSystemApps.Add(info->team);
+
+	// GPU microVM display host (keep alive alongside app_server until
+	// _kern_shutdown so the shutdown UI stays visible and clean)
+	int32 teamCookie = 0;
+	while (get_next_team_info(&teamCookie, &teamInfo) == B_OK) {
+		if (teamInfo.uid != 0)
+			continue;
+		int32 imageCookie = 0;
+		image_info imageInfo;
+		while (get_next_image_info(teamInfo.team, &imageCookie, &imageInfo)
+			== B_OK) {
+			if (imageInfo.type != B_APP_IMAGE)
+				continue;
+			if (strcmp(imageInfo.name, "/boot/system/bin/gpu_microvm") == 0
+				|| strcmp(imageInfo.name,
+					"/boot/system/non-packaged/bin/gpu_microvm") == 0) {
+				vitalSystemApps.Add(teamInfo.team);
+			}
+			break;
+		}
+	}
 
 	// populate the other groups
 	for (AppInfoList::Iterator it(fRegisteredApps.It());
