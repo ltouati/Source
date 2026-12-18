@@ -3232,7 +3232,9 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 	}
 
 	const bool haswellEdp = _IsInternalPanel()
-		&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS);
+		&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS)
+		&& fPipe->Index() == INTEL_PIPE_A
+		&& hsw_edp_uses_pipe_a(read32(HSW_TRANS_DDI_FUNC_CTL_EDP));
 
 	// Setup PanelFitter (Haswell eDP reprograms PIPESRC_A, Panel Fitter A,
 	// and TRANS_DDI_FUNC_CTL_EDP atomically while Transcoder eDP is off below).
@@ -3311,6 +3313,9 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		if (status != B_OK) {
 			ERROR("%s: Haswell eDP panel fitter setup failed: %s\n", __func__,
 				strerror(status));
+			// On timeout, hsw_configure_edp_panel_fitter() restored Transcoder
+			// eDP and Plane A; fPipe->Configure() already ran, leave fCurrentMode unchanged.
+			return status;
 		}
 		if (!needsScaling)
 			fPipe->ConfigureTimings(target, true);

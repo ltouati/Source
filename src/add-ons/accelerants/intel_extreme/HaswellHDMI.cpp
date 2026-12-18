@@ -151,6 +151,13 @@ hsw_select_wrpll(uint32 wrpll1Ctl, uint32 wrpll2Ctl)
 	return (wrpll2Ctl & HSW_WRPLL_ENABLE) == 0 ? 1 : 0;
 }
 
+bool
+hsw_edp_uses_pipe_a(uint32 currentFuncCtl)
+{
+	uint32 input = currentFuncCtl & HSW_EDP_INPUT_MASK;
+	return input == HSW_EDP_INPUT_A_ON || input == HSW_EDP_INPUT_A_ONOFF;
+}
+
 uint32
 hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter)
 {
@@ -386,8 +393,11 @@ hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 		return B_BAD_VALUE;
 	}
 
-	uint32 linetime = hsw_wm_linetime_value(panelHTotal, panelPixelClockKHz);
 	uint32 currentFunc = ops->read32(ops->ctx, HSW_TRANS_DDI_FUNC_CTL_EDP);
+	if (!hsw_edp_uses_pipe_a(currentFunc))
+		return B_NOT_SUPPORTED;
+
+	uint32 linetime = hsw_wm_linetime_value(panelHTotal, panelPixelClockKHz);
 	uint32 desiredFunc = hsw_edp_func_ctl_input(currentFunc, usePanelFitter);
 	uint32 desiredPipeSrc = ((srcWidth - 1) << 16) | (srcHeight - 1);
 	uint32 desiredPfCtl = usePanelFitter

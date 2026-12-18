@@ -59,6 +59,8 @@ enum {
 #define HSW_EDP_INPUT_MASK			(7u << 12)
 #define HSW_EDP_INPUT_A_ON			(0u << 12)
 #define HSW_EDP_INPUT_A_ONOFF		(4u << 12)
+#define HSW_EDP_INPUT_B_ONOFF		(5u << 12)
+#define HSW_EDP_INPUT_C_ONOFF		(6u << 12)
 #define HSW_PF_ENABLE				(1u << 31)
 #define HSW_PF_FILTER_MED_3x3		(1u << 23)
 
@@ -108,6 +110,7 @@ uint32		hsw_wm_linetime_value(uint32 hTotal, uint32 pixelClockKHz);
 uint32		hsw_trans_ddi_func_ctl(uint32 ddi, uint32 timingFlags, bool enable);
 uint32		hsw_ddi_buf_ctl(uint32 preservedBits, bool enable);
 uint32		hsw_select_wrpll(uint32 wrpll1Ctl, uint32 wrpll2Ctl);
+bool		hsw_edp_uses_pipe_a(uint32 currentFuncCtl);
 uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
 void		hsw_panel_fitter_window(uint32 srcWidth, uint32 srcHeight,
 				uint32 panelWidth, uint32 panelHeight, uint32* outX,

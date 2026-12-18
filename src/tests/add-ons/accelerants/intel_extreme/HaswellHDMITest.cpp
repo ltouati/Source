@@ -240,6 +240,10 @@ test_full_hdmi_bringup_and_teardown_sequence()
 static void
 test_edp_panel_fitter_input_routing()
 {
+	CHECK(hsw_edp_uses_pipe_a(0x82010006u)
+		&& hsw_edp_uses_pipe_a(0x82014006u)
+		&& !hsw_edp_uses_pipe_a(0x82015006u)
+		&& !hsw_edp_uses_pipe_a(0x82016006u));
 	CHECK(hsw_edp_func_ctl_input(0x82010006u, true) == 0x82014006u
 		&& hsw_edp_func_ctl_input(0x82014006u, false) == 0x82010006u);
 
@@ -317,6 +321,29 @@ test_edp_panel_fitter_input_routing()
 	mmio.writeCount = 0;
 	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800, 3040, 337750) == B_OK);
 	CHECK((reg_slot(mmio, HSW_DSP_CNTR_A_REG) & (uint32)DISPLAY_CONTROL_ENABLED) == 0);
+
+	// When Transcoder eDP is fed by Pipe B or Pipe C (input select 5 or 6),
+	// refuse to touch Pipe A / Panel Fitter A registers and return B_NOT_SUPPORTED.
+	init_mock_mmio(mmio, ops);
+	reg_slot(mmio, HSW_TRANS_DDI_FUNC_CTL_EDP) = 0x82015006u;
+	reg_slot(mmio, HSW_TRANS_EDP_CONF_REG) = 0xc0000008u;
+	reg_slot(mmio, HSW_DSP_CNTR_A_REG) = 0x98000000u;
+	reg_slot(mmio, HSW_DSP_SURF_A_REG) = 0x00010000u;
+	reg_slot(mmio, HSW_PIPE_SRC_A_REG) = 0x077f0437u;
+	mmio.writeCount = 0;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_NOT_SUPPORTED);
+	CHECK(hsw_configure_edp_panel_fitter(&ops, false, 2880, 1800, 2880, 1800,
+		3040, 337750) == B_NOT_SUPPORTED);
+	CHECK(mmio.writeCount == 0
+		&& reg_slot(mmio, HSW_TRANS_DDI_FUNC_CTL_EDP) == 0x82015006u
+		&& reg_slot(mmio, HSW_PIPE_SRC_A_REG) == 0x077f0437u
+		&& reg_slot(mmio, HSW_PF_CTL_A_REG) == 0);
+
+	reg_slot(mmio, HSW_TRANS_DDI_FUNC_CTL_EDP) = 0x82016006u;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_NOT_SUPPORTED);
+	CHECK(mmio.writeCount == 0);
 }
 
 static void
