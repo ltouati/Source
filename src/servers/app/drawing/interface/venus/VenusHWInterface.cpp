@@ -470,6 +470,18 @@ VenusHWInterface::SetBrightness(float brightness)
 	if (brightness > 1.0f)
 		brightness = 1.0f;
 	fBrightness = brightness;
+
+	if (fClient != NULL && !fClientDead) {
+		struct venus_cmd_kms_set_mode cmd;
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.output_id = fOutputIndex;
+		cmd.vrr_enable = 0xFFFFFFFFU;
+		cmd.brightness_milli = 1U + (uint32_t)(brightness * 1000.0f + 0.5f);
+		if (cmd.brightness_milli > 1001U)
+			cmd.brightness_milli = 1001U;
+		if (venus_client_kms_set_mode(fClient, &cmd) == VENUS_ERR_PIPE)
+			fClientDead = true;
+	}
 	return B_OK;
 }
 

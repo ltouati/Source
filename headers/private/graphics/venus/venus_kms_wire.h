@@ -99,7 +99,8 @@ struct venus_cmd_kms_set_mode {
 	uint32_t refresh_mhz;
 	uint32_t dpms_state;	/* 0 = unchanged, else VENUS_KMS_DPMS_* */
 	uint32_t vrr_enable;	/* 0 = off, 1 = on, 0xFFFFFFFF = unchanged */
-	uint32_t reserved[2];
+	uint32_t brightness_milli; /* 0 = unchanged, 1..1001 = 0.0..1.0 */
+	uint32_t reserved;
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_set_mode) == 32,
 	"venus_cmd_kms_set_mode size mismatch");
