@@ -226,6 +226,8 @@ enum venus_opcode {
 #define VENUS_BLOB_FLAG_MAPPABLE	(1U << 0)
 #define VENUS_BLOB_FLAG_SHAREABLE	(1U << 1)
 #define VENUS_BLOB_FLAG_CROSS_DEVICE	(1U << 2)
+/* Host-private flag: back HOST3D blob in host RAM + BAR4 bounce sync */
+#define VENUS_BLOB_FLAG_HOST_SHADOW	(1U << 16)
 
 /* Pixel Formats for Mode-A Present Blit */
 #define VENUS_PIXEL_FORMAT_BGRA8888	1U	/* Native Haiku B_RGBA32 */
