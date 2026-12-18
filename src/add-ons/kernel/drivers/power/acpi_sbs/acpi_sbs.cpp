@@ -77,14 +77,14 @@ static acpi_ec_module_info* sAcpiEc = NULL;
 static status_t
 sbs_ec_read_byte(void*, uint8 address, uint8* value)
 {
-	return sAcpiEc->read(address, value);
+	return sAcpiEc->read(NULL, address, value);
 }
 
 
 static status_t
 sbs_ec_write_byte(void*, uint8 address, uint8 value)
 {
-	return sAcpiEc->write(address, value);
+	return sAcpiEc->write(NULL, address, value);
 }
 
 
@@ -545,7 +545,7 @@ acpi_sbs_init_driver(device_node* node, void** _driverCookie)
 	device->ecOps.delay_ms = sbs_ec_delay_ms;
 	device->ecOps.context = device;
 
-	status = sAcpiEc->read((uint8)(device->ecBase + SBS_REG_PROTOCOL), &proto);
+	status = sAcpiEc->read(NULL, (uint8)(device->ecBase + SBS_REG_PROTOCOL), &proto);
 	if (status == B_DEV_NOT_READY) {
 		dprintf("acpi_sbs: ACPI EC not ready\n");
 		goto error;
