@@ -631,9 +631,21 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 				(size_t)dw * 4U);
 		}
 
+		bool had_in_flight = guestd_vk_has_in_flight(g);
 		VkCommandBuffer cb = NULL;
 		VkResult vr = guestd_vk_begin_reusable(g, &cb);
 		if (vr == VK_SUCCESS) {
+			if (had_in_flight) {
+				struct VkMemoryBarrier mb;
+				memset(&mb, 0, sizeof(mb));
+				mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | 0x100U;
+				mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+				vk->CmdPipelineBarrier(cb,
+					0x400U | VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+					1, &mb, 0, NULL, 0, NULL);
+			}
 			/* Transition scanout VRAM image -> TRANSFER_DST_OPTIMAL */
 			struct VkImageMemoryBarrier imb;
 			memset(&imb, 0, sizeof(imb));

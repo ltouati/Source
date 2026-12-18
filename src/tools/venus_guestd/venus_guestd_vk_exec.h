@@ -77,6 +77,17 @@ struct rvk_exec_state {
 	VkDeviceMemory present_stg_mem;
 	void *present_stg_ptr;
 	VkDeviceSize present_stg_cap;
+
+	/* Zero-copy VK_EXT_external_memory_host imported SHM present buffers */
+#define RVK_PRESENT_ZC_CAP 4U
+	struct {
+		uint64_t shm_offset;
+		VkDeviceSize size;
+		VkBuffer buf;
+		VkDeviceMemory mem;
+	} present_zc[RVK_PRESENT_ZC_CAP];
+	uint32_t present_zc_next;
+	bool ext_mem_host_failed;
 };
 
 static struct rvk_mem_entry *
@@ -178,6 +189,12 @@ guestd_vk_exec_destroy(struct guestd_state *g)
 			vk->DestroyBuffer(g->vk_device, s->bufs[i].handle, NULL);
 		if (s->mems[i].in_use)
 			vk->FreeMemory(g->vk_device, s->mems[i].handle, NULL);
+	}
+	for (uint32_t i = 0; i < RVK_PRESENT_ZC_CAP; i++) {
+		if (s->present_zc[i].buf != 0)
+			vk->DestroyBuffer(g->vk_device, s->present_zc[i].buf, NULL);
+		if (s->present_zc[i].mem != 0)
+			vk->FreeMemory(g->vk_device, s->present_zc[i].mem, NULL);
 	}
 	if (s->present_stg_ptr != NULL && s->present_stg_mem != 0)
 		vk->UnmapMemory(g->vk_device, s->present_stg_mem);
@@ -514,6 +531,113 @@ rvk_replay_cmd_stream(struct guestd_state *g, VkCommandBuffer cmd_buf,
 	return VK_SUCCESS;
 }
 
+static VkBuffer
+rvk_get_zero_copy_present_buf(struct guestd_state *g, struct rvk_exec_state *s,
+	uint64_t shm_offset, VkDeviceSize pixel_bytes)
+{
+	struct vk_funcs *vk = &g->vk;
+	if (!g->vk_has_ext_mem_host || s->ext_mem_host_failed ||
+	    vk->GetMemoryHostPointerPropertiesEXT == NULL)
+		return 0;
+
+	VkDeviceSize aligned = (pixel_bytes + 4095ULL) & ~4095ULL;
+	if (aligned == 0 || !guestd_shm_range_valid(g, shm_offset, aligned))
+		return 0;
+
+	void *host_ptr = g->shm_base + shm_offset;
+	if (((uintptr_t)host_ptr & 4095U) != 0)
+		return 0;
+
+	for (uint32_t i = 0; i < RVK_PRESENT_ZC_CAP; i++) {
+		if (s->present_zc[i].buf != 0 &&
+		    s->present_zc[i].shm_offset == shm_offset &&
+		    s->present_zc[i].size >= aligned)
+			return s->present_zc[i].buf;
+	}
+
+	struct VkMemoryHostPointerPropertiesEXT hp;
+	memset(&hp, 0, sizeof(hp));
+	hp.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
+	if (vk->GetMemoryHostPointerPropertiesEXT(g->vk_device,
+		VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+		host_ptr, &hp) != VK_SUCCESS || hp.memoryTypeBits == 0) {
+		s->ext_mem_host_failed = true;
+		return 0;
+	}
+
+	struct VkExternalMemoryBufferCreateInfo embci;
+	memset(&embci, 0, sizeof(embci));
+	embci.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+	embci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
+	struct VkBufferCreateInfo bci;
+	memset(&bci, 0, sizeof(bci));
+	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bci.pNext = &embci;
+	bci.size = aligned;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+	VkBuffer buf = 0;
+	if (vk->CreateBuffer(g->vk_device, &bci, NULL, &buf) != VK_SUCCESS) {
+		s->ext_mem_host_failed = true;
+		return 0;
+	}
+
+	struct VkMemoryRequirements mr;
+	vk->GetBufferMemoryRequirements(g->vk_device, buf, &mr);
+	uint32_t allowed_bits = mr.memoryTypeBits & hp.memoryTypeBits;
+	uint32_t mt = vk_find_memory_type(&g->vk_mem_props, allowed_bits,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	if (mt == UINT32_MAX)
+		mt = vk_find_memory_type(&g->vk_mem_props, allowed_bits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+	if (mt == UINT32_MAX || mr.size > aligned) {
+		vk->DestroyBuffer(g->vk_device, buf, NULL);
+		s->ext_mem_host_failed = true;
+		return 0;
+	}
+
+	struct VkImportMemoryHostPointerInfoEXT imp;
+	memset(&imp, 0, sizeof(imp));
+	imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
+	imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+	imp.pHostPointer = host_ptr;
+
+	struct VkMemoryAllocateInfo mai;
+	memset(&mai, 0, sizeof(mai));
+	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	mai.pNext = &imp;
+	mai.allocationSize = aligned;
+	mai.memoryTypeIndex = mt;
+
+	VkDeviceMemory mem = 0;
+	if (vk->AllocateMemory(g->vk_device, &mai, NULL, &mem) != VK_SUCCESS) {
+		vk->DestroyBuffer(g->vk_device, buf, NULL);
+		s->ext_mem_host_failed = true;
+		return 0;
+	}
+	if (vk->BindBufferMemory(g->vk_device, buf, mem, 0) != VK_SUCCESS) {
+		vk->DestroyBuffer(g->vk_device, buf, NULL);
+		vk->FreeMemory(g->vk_device, mem, NULL);
+		s->ext_mem_host_failed = true;
+		return 0;
+	}
+
+	uint32_t idx = s->present_zc_next % RVK_PRESENT_ZC_CAP;
+	s->present_zc_next++;
+	if (s->present_zc[idx].buf != 0) {
+		(void)guestd_vk_drain_in_flight(g);
+		vk->DestroyBuffer(g->vk_device, s->present_zc[idx].buf, NULL);
+		vk->FreeMemory(g->vk_device, s->present_zc[idx].mem, NULL);
+	}
+	s->present_zc[idx].shm_offset = shm_offset;
+	s->present_zc[idx].size = aligned;
+	s->present_zc[idx].buf = buf;
+	s->present_zc[idx].mem = mem;
+	return buf;
+}
+
 static void
 guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req,
 	const uint8_t *payload)
@@ -538,6 +662,12 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 		rvk_send_rsp(g, req, -13, 0, NULL, 0);
 		return;
 	}
+
+	/* Ensure any pipelined async GPU submission completes before resource
+	 * lifecycle or host-memory sync operations touch GPU objects. */
+	if (hdr.op != RVK_OP_SUBMIT_CMDS && hdr.op != RVK_OP_PRESENT_IMAGE &&
+	    hdr.op != RVK_OP_GET_PHYS_PROPS && guestd_vk_has_in_flight(g))
+		(void)guestd_vk_drain_in_flight(g);
 
 	switch (hdr.op) {
 		case RVK_OP_GET_PHYS_PROPS: {
@@ -1509,11 +1639,17 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 				stream = payload + sizeof(c);
 			}
 
-			/* Sync all host-visible SHM-backed memory allocations -> GPU before submit */
-			for (uint32_t i = 0; i < RVK_OBJ_TABLE_CAP; i++) {
-				if (s->mems[i].in_use && s->mems[i].host_visible &&
-				    s->mems[i].shm_resource_id != 0)
-					(void)rvk_sync_mem_shm(g, &s->mems[i], 0, s->mems[i].size, true);
+			bool skip_sync = (c.hdr.flags & RVK_SUBMIT_FLAG_SKIP_MEM_SYNC) != 0;
+			bool async_submit = ((c.hdr.flags & RVK_SUBMIT_FLAG_ASYNC) != 0)
+				&& skip_sync && (c.fence_id == 0);
+
+			/* Sync host-visible SHM-backed allocations -> GPU only when mapped */
+			if (!skip_sync) {
+				for (uint32_t i = 0; i < RVK_OBJ_TABLE_CAP; i++) {
+					if (s->mems[i].in_use && s->mems[i].host_visible &&
+					    s->mems[i].shm_resource_id != 0)
+						(void)rvk_sync_mem_shm(g, &s->mems[i], 0, s->mems[i].size, true);
+				}
 			}
 
 			uint64_t t0 = monotonic_ns();
@@ -1523,11 +1659,15 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 				vr = rvk_replay_cmd_stream(g, cmd_buf, stream, c.cmd_bytes);
 			if (vr == VK_SUCCESS)
 				vr = vk->EndCommandBuffer(cmd_buf);
-			if (vr == VK_SUCCESS)
-				vr = guestd_vk_submit_reusable(g);
-
-			/* Sync host-visible SHM-backed memory allocations GPU -> Host SHM */
 			if (vr == VK_SUCCESS) {
+				if (async_submit)
+					vr = guestd_vk_submit_reusable_async(g);
+				else
+					vr = guestd_vk_submit_reusable(g);
+			}
+
+			/* Sync host-visible SHM-backed allocations GPU -> Host SHM only when mapped */
+			if (vr == VK_SUCCESS && !skip_sync) {
 				for (uint32_t i = 0; i < RVK_OBJ_TABLE_CAP; i++) {
 					if (s->mems[i].in_use && s->mems[i].host_visible &&
 					    s->mems[i].shm_resource_id != 0)
@@ -1562,82 +1702,111 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 			}
 
 			uint64_t t0 = monotonic_ns();
+
+			/* Mode-B / decoupled VRAM present: keep 3D swapchain image 100%
+			 * in GPU VRAM with zero PCIe readback. */
+			if ((c.hdr.flags & RVK_PRESENT_FLAG_NO_READBACK) != 0) {
+				uint64_t t1 = monotonic_ns();
+				struct {
+					uint64_t present_time_ns;
+					uint32_t pixel_crc32;
+					uint32_t reserved;
+				} extra = { (t1 >= t0) ? (t1 - t0) : 0, 0, 0 };
+				rvk_send_rsp(g, req, VK_SUCCESS, c.hdr.obj_id,
+					&extra, sizeof(extra));
+				break;
+			}
+
 			VkDeviceSize pixel_bytes = (VkDeviceSize)c.width * (VkDeviceSize)c.height * 4ULL;
 			VkCommandBuffer cmd_buf = NULL;
 			VkResult vr = VK_SUCCESS;
+			VkBuffer dst_buf = 0;
+			bool zero_copy = false;
 
-			/* Reuse a persistent HOST_CACHED staging buffer so GPU->CPU readback
-			 * runs at cached system-RAM bandwidth instead of uncached WC (~100 MB/s). */
-			if (s->present_stg_buf == 0 || s->present_stg_cap < pixel_bytes) {
-				if (s->present_stg_ptr != NULL && s->present_stg_mem != 0) {
-					vk->UnmapMemory(g->vk_device, s->present_stg_mem);
-					s->present_stg_ptr = NULL;
-				}
-				if (s->present_stg_buf != 0) {
-					vk->DestroyBuffer(g->vk_device, s->present_stg_buf, NULL);
-					s->present_stg_buf = 0;
-				}
-				if (s->present_stg_mem != 0) {
-					vk->FreeMemory(g->vk_device, s->present_stg_mem, NULL);
-					s->present_stg_mem = 0;
-				}
-				s->present_stg_cap = 0;
+			/* Zero-copy fast path: DMA directly from VRAM into RenkuOS SHM via
+			 * VK_EXT_external_memory_host when row stride is tightly packed. */
+			if (c.stride == c.width * 4U) {
+				dst_buf = rvk_get_zero_copy_present_buf(g, s,
+					c.dst_shm_offset, pixel_bytes);
+				if (dst_buf != 0)
+					zero_copy = true;
+			}
 
-				struct VkBufferCreateInfo bci;
-				memset(&bci, 0, sizeof(bci));
-				bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-				bci.size = pixel_bytes;
-				bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-				bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-				vr = vk->CreateBuffer(g->vk_device, &bci, NULL, &s->present_stg_buf);
-				if (vr == VK_SUCCESS) {
-					struct VkMemoryRequirements mr;
-					vk->GetBufferMemoryRequirements(g->vk_device, s->present_stg_buf, &mr);
-					uint32_t mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
-						VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-						| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-						| VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-					if (mt == UINT32_MAX) {
-						mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
-							VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-							| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			/* Fallback: reuse a persistent HOST_CACHED staging buffer so GPU->CPU
+			 * readback runs at cached RAM bandwidth instead of uncached WC. */
+			if (!zero_copy) {
+				if (s->present_stg_buf == 0 || s->present_stg_cap < pixel_bytes) {
+					if (s->present_stg_ptr != NULL && s->present_stg_mem != 0) {
+						vk->UnmapMemory(g->vk_device, s->present_stg_mem);
+						s->present_stg_ptr = NULL;
 					}
-					if (mt == UINT32_MAX) {
-						vr = -1;
-					} else {
-						struct VkMemoryAllocateInfo mai;
-						memset(&mai, 0, sizeof(mai));
-						mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-						mai.allocationSize = mr.size;
-						mai.memoryTypeIndex = mt;
-						vr = vk->AllocateMemory(g->vk_device, &mai, NULL, &s->present_stg_mem);
-						if (vr == VK_SUCCESS)
-							vr = vk->BindBufferMemory(g->vk_device, s->present_stg_buf,
-								s->present_stg_mem, 0);
-						if (vr == VK_SUCCESS)
-							vr = vk->MapMemory(g->vk_device, s->present_stg_mem, 0,
-								pixel_bytes, 0, &s->present_stg_ptr);
-						if (vr == VK_SUCCESS) {
-							s->present_stg_cap = pixel_bytes;
+					if (s->present_stg_buf != 0) {
+						vk->DestroyBuffer(g->vk_device, s->present_stg_buf, NULL);
+						s->present_stg_buf = 0;
+					}
+					if (s->present_stg_mem != 0) {
+						vk->FreeMemory(g->vk_device, s->present_stg_mem, NULL);
+						s->present_stg_mem = 0;
+					}
+					s->present_stg_cap = 0;
+
+					struct VkBufferCreateInfo bci;
+					memset(&bci, 0, sizeof(bci));
+					bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+					bci.size = pixel_bytes;
+					bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+					bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+					vr = vk->CreateBuffer(g->vk_device, &bci, NULL, &s->present_stg_buf);
+					if (vr == VK_SUCCESS) {
+						struct VkMemoryRequirements mr;
+						vk->GetBufferMemoryRequirements(g->vk_device, s->present_stg_buf, &mr);
+						uint32_t mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
+							VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+							| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+							| VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+						if (mt == UINT32_MAX) {
+							mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
+								VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+								| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+						}
+						if (mt == UINT32_MAX) {
+							vr = -1;
 						} else {
-							if (s->present_stg_ptr != NULL && s->present_stg_mem != 0) {
-								vk->UnmapMemory(g->vk_device, s->present_stg_mem);
-								s->present_stg_ptr = NULL;
-							}
-							if (s->present_stg_buf != 0) {
-								vk->DestroyBuffer(g->vk_device, s->present_stg_buf, NULL);
-								s->present_stg_buf = 0;
-							}
-							if (s->present_stg_mem != 0) {
-								vk->FreeMemory(g->vk_device, s->present_stg_mem, NULL);
-								s->present_stg_mem = 0;
+							struct VkMemoryAllocateInfo mai;
+							memset(&mai, 0, sizeof(mai));
+							mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+							mai.allocationSize = mr.size;
+							mai.memoryTypeIndex = mt;
+							vr = vk->AllocateMemory(g->vk_device, &mai, NULL, &s->present_stg_mem);
+							if (vr == VK_SUCCESS)
+								vr = vk->BindBufferMemory(g->vk_device, s->present_stg_buf,
+									s->present_stg_mem, 0);
+							if (vr == VK_SUCCESS)
+								vr = vk->MapMemory(g->vk_device, s->present_stg_mem, 0,
+									pixel_bytes, 0, &s->present_stg_ptr);
+							if (vr == VK_SUCCESS) {
+								s->present_stg_cap = pixel_bytes;
+							} else {
+								if (s->present_stg_ptr != NULL && s->present_stg_mem != 0) {
+									vk->UnmapMemory(g->vk_device, s->present_stg_mem);
+									s->present_stg_ptr = NULL;
+								}
+								if (s->present_stg_buf != 0) {
+									vk->DestroyBuffer(g->vk_device, s->present_stg_buf, NULL);
+									s->present_stg_buf = 0;
+								}
+								if (s->present_stg_mem != 0) {
+									vk->FreeMemory(g->vk_device, s->present_stg_mem, NULL);
+									s->present_stg_mem = 0;
+								}
 							}
 						}
 					}
 				}
+				dst_buf = s->present_stg_buf;
 			}
-			VkBuffer stg_buf = s->present_stg_buf;
 
+			bool had_in_flight = guestd_vk_has_in_flight(g);
 			if (vr == VK_SUCCESS)
 				vr = guestd_vk_begin_reusable(g, &cmd_buf);
 			if (vr == VK_SUCCESS) {
@@ -1659,6 +1828,16 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 						0x400U | VK_PIPELINE_STAGE_TRANSFER_BIT,
 						VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
 						0, NULL, 0, NULL, 1, &imb);
+				} else if (had_in_flight) {
+					struct VkMemoryBarrier mb;
+					memset(&mb, 0, sizeof(mb));
+					mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+					mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | 0x100U;
+					mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+					vk->CmdPipelineBarrier(cmd_buf,
+						0x400U | VK_PIPELINE_STAGE_TRANSFER_BIT,
+						VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+						1, &mb, 0, NULL, 0, NULL);
 				}
 
 				struct VkBufferImageCopy reg;
@@ -1669,27 +1848,32 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 				reg.imageExtent.height = c.height;
 				reg.imageExtent.depth = 1;
 				vk->CmdCopyImageToBuffer(cmd_buf, im->handle,
-					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stg_buf, 1, &reg);
+					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_buf, 1, &reg);
 				vr = vk->EndCommandBuffer(cmd_buf);
 			}
 			if (vr == VK_SUCCESS)
 				vr = guestd_vk_submit_reusable(g);
 
 			uint32_t crc = 0;
-			if (vr == VK_SUCCESS && s->present_stg_ptr != NULL) {
+			if (vr == VK_SUCCESS) {
 				uint8_t *dst = g->shm_base + c.dst_shm_offset;
-				const uint8_t *src = (const uint8_t *)s->present_stg_ptr;
-				if (c.stride == c.width * 4U) {
+				if (zero_copy) {
 					if (c.compute_crc)
-						crc = venus_crc32(src, (size_t)pixel_bytes);
-					memcpy(dst, src, (size_t)pixel_bytes);
-				} else {
-					for (uint32_t y = 0; y < c.height; y++)
-						memcpy(dst + (size_t)y * c.stride,
-							src + (size_t)y * c.width * 4U,
-							(size_t)c.width * 4U);
-					if (c.compute_crc)
-						crc = venus_crc32(dst, (size_t)needed);
+						crc = venus_crc32(dst, (size_t)pixel_bytes);
+				} else if (s->present_stg_ptr != NULL) {
+					const uint8_t *src = (const uint8_t *)s->present_stg_ptr;
+					if (c.stride == c.width * 4U) {
+						if (c.compute_crc)
+							crc = venus_crc32(src, (size_t)pixel_bytes);
+						memcpy(dst, src, (size_t)pixel_bytes);
+					} else {
+						for (uint32_t y = 0; y < c.height; y++)
+							memcpy(dst + (size_t)y * c.stride,
+								src + (size_t)y * c.width * 4U,
+								(size_t)c.width * 4U);
+						if (c.compute_crc)
+							crc = venus_crc32(dst, (size_t)needed);
+					}
 				}
 			}
 

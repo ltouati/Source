@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Khronos ICD loader magic placed at offset 0 of every dispatchable handle */
 #define ICD_LOADER_MAGIC	0x01CDC0DEULL
@@ -61,6 +62,9 @@ struct VkInstance_T {
 	struct VkPhysicalDevice_T phys_dev;
 	bool phys_loaded;
 	bool present_crc;
+	bool mode_b_no_readback;
+	uint64_t present_min_interval_ns;
+	uint64_t last_readback_ns;
 	pthread_mutex_t lock;
 };
 
@@ -80,6 +84,9 @@ struct VkDevice_T {
 	struct rvk_mem_record mems[ICD_MAX_MEM_TRACK];
 	struct rvk_obj_reqs buf_reqs[ICD_MAX_OBJ_REQS];
 	struct rvk_obj_reqs img_reqs[ICD_MAX_OBJ_REQS];
+	struct venus_blob cmd_blob;
+	uint64_t cmd_blob_cap;
+	bool has_async_submit;
 	pthread_mutex_t lock;
 };
 
@@ -290,6 +297,15 @@ vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 	const char *crc_env = getenv("RENKU_VENUS_PRESENT_CRC");
 	inst->present_crc = (crc_env != NULL && crc_env[0] != '\0'
 		&& strcmp(crc_env, "0") != 0);
+	const char *modeb_env = getenv("RENKU_VENUS_MODE_B");
+	inst->mode_b_no_readback = (modeb_env != NULL && modeb_env[0] != '\0'
+		&& strcmp(modeb_env, "0") != 0);
+	const char *hz_env = getenv("RENKU_VENUS_PRESENT_HZ");
+	if (hz_env != NULL && hz_env[0] != '\0') {
+		unsigned long hz = strtoul(hz_env, NULL, 10);
+		if (hz >= 1 && hz <= 1000)
+			inst->present_min_interval_ns = 1000000000ULL / (uint64_t)hz;
+	}
 
 	const char *sock = getenv("RENKU_VENUS_SOCKET");
 	if (sock == NULL || sock[0] == '\0')
@@ -493,6 +509,12 @@ vkDestroyDevice(VkDevice device, const void *pAllocator)
 	if (device == NULL)
 		return;
 	/* Free any remaining tracked host SHM blobs */
+	if (device->cmd_blob.resource_id != 0) {
+		(void)venus_client_blob_destroy(device->instance->client,
+			device->instance->ctx_id, &device->cmd_blob);
+		memset(&device->cmd_blob, 0, sizeof(device->cmd_blob));
+		device->cmd_blob_cap = 0;
+	}
 	for (uint32_t i = 0; i < ICD_MAX_MEM_TRACK; i++) {
 		if (device->mems[i].in_use) {
 			if (device->mems[i].shm_blob.resource_id != 0)
@@ -650,8 +672,20 @@ vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
 		return VK_ERROR_MEMORY_MAP_FAILED;
 	}
 	rec->mapped = true;
+	bool need_sync = device->has_async_submit;
+	device->has_async_submit = false;
 	*ppData = (uint8_t *)rec->shm_blob.host_ptr + offset;
 	pthread_mutex_unlock(&device->lock);
+	if (need_sync) {
+		struct rvk_req_mem_sync req;
+		memset(&req, 0, sizeof(req));
+		req.hdr.magic = RVK_WIRE_MAGIC;
+		req.hdr.op = RVK_OP_INVALIDATE_MEM;
+		req.hdr.obj_id = (uint32_t)memory;
+		req.offset = offset;
+		req.size = size;
+		(void)icd_exec(device->instance, &req, sizeof(req), NULL, 0, NULL);
+	}
 	return VK_SUCCESS;
 }
 
@@ -1868,6 +1902,23 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits,
 	struct VkDevice_T *dev = queue->device;
 	uint64_t total_gpu_ns = 0;
 
+	/* Check whether any host-visible memory is currently mapped (e.g. persistent
+	 * compute staging buffers); if none are mapped, skip per-submit SHM sweeps
+	 * and let guestd pipeline the GPU submission asynchronously. */
+	bool any_mapped = false;
+	pthread_mutex_lock(&dev->lock);
+	for (uint32_t i = 0; i < ICD_MAX_MEM_TRACK; i++) {
+		if (dev->mems[i].in_use && dev->mems[i].host_visible
+			&& dev->mems[i].mapped) {
+			any_mapped = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&dev->lock);
+	uint32_t submit_flags = any_mapped
+		? 0U
+		: (RVK_SUBMIT_FLAG_SKIP_MEM_SYNC | RVK_SUBMIT_FLAG_ASYNC);
+
 	for (uint32_t s = 0; s < submitCount; s++) {
 		if (pSubmits[s].commandBufferCount > 0 && pSubmits[s].pCommandBuffers == NULL)
 			return VK_ERROR_INITIALIZATION_FAILED;
@@ -1889,6 +1940,7 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits,
 				memset(&req, 0, sizeof(req));
 				req.hdr.magic = RVK_WIRE_MAGIC;
 				req.hdr.op = RVK_OP_SUBMIT_CMDS;
+				req.hdr.flags = submit_flags;
 				req.cmd_bytes = cb->len;
 				memcpy(buf, &req, sizeof(req));
 				memcpy(buf + sizeof(req), cb->buf, cb->len);
@@ -1897,26 +1949,42 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits,
 				free(buf);
 			} else {
 				uint64_t aligned = (cb->len + 4095ULL) & ~4095ULL;
-				struct venus_blob blob;
-				if (venus_client_blob_create(dev->instance->client,
-				    dev->instance->ctx_id, VENUS_BLOB_MEM_GUEST,
-				    VENUS_BLOB_FLAG_MAPPABLE, 0, aligned, &blob) < 0)
-					return VK_ERROR_OUT_OF_HOST_MEMORY;
-				memcpy(blob.host_ptr, cb->buf, cb->len);
+				pthread_mutex_lock(&dev->lock);
+				if (dev->cmd_blob.resource_id == 0 || dev->cmd_blob_cap < aligned) {
+					if (dev->cmd_blob.resource_id != 0) {
+						(void)venus_client_blob_destroy(dev->instance->client,
+							dev->instance->ctx_id, &dev->cmd_blob);
+						memset(&dev->cmd_blob, 0, sizeof(dev->cmd_blob));
+						dev->cmd_blob_cap = 0;
+					}
+					if (venus_client_blob_create(dev->instance->client,
+					    dev->instance->ctx_id, VENUS_BLOB_MEM_GUEST,
+					    VENUS_BLOB_FLAG_MAPPABLE, 0, aligned, &dev->cmd_blob) < 0) {
+						pthread_mutex_unlock(&dev->lock);
+						return VK_ERROR_OUT_OF_HOST_MEMORY;
+					}
+					dev->cmd_blob_cap = aligned;
+				}
+				memcpy(dev->cmd_blob.host_ptr, cb->buf, cb->len);
 				struct rvk_req_submit_cmds req;
 				memset(&req, 0, sizeof(req));
 				req.hdr.magic = RVK_WIRE_MAGIC;
 				req.hdr.op = RVK_OP_SUBMIT_CMDS;
+				req.hdr.flags = submit_flags;
 				req.cmd_bytes = cb->len;
-				req.shm_resource_id = blob.resource_id;
-				req.shm_offset = blob.shm_offset;
+				req.shm_resource_id = dev->cmd_blob.resource_id;
+				req.shm_offset = dev->cmd_blob.shm_offset;
 				vr = icd_exec(dev->instance, &req, sizeof(req),
 					&gpu_ns, sizeof(gpu_ns), &got);
-				(void)venus_client_blob_destroy(dev->instance->client,
-					dev->instance->ctx_id, &blob);
+				pthread_mutex_unlock(&dev->lock);
 			}
 			if (vr != VK_SUCCESS)
 				return vr;
+			if ((submit_flags & RVK_SUBMIT_FLAG_ASYNC) != 0) {
+				pthread_mutex_lock(&dev->lock);
+				dev->has_async_submit = true;
+				pthread_mutex_unlock(&dev->lock);
+			}
 			total_gpu_ns += gpu_ns;
 		}
 	}
@@ -2208,6 +2276,21 @@ vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 		req.hdr.magic = RVK_WIRE_MAGIC;
 		req.hdr.op = RVK_OP_PRESENT_IMAGE;
 		req.hdr.obj_id = (uint32_t)sc->images[idx];
+		if (dev->instance->mode_b_no_readback) {
+			req.hdr.flags |= RVK_PRESENT_FLAG_NO_READBACK;
+		} else if (dev->instance->present_min_interval_ns > 0) {
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL
+				+ (uint64_t)ts.tv_nsec;
+			if (dev->instance->last_readback_ns != 0 &&
+			    now_ns - dev->instance->last_readback_ns
+			    < dev->instance->present_min_interval_ns) {
+				req.hdr.flags |= RVK_PRESENT_FLAG_NO_READBACK;
+			} else {
+				dev->instance->last_readback_ns = now_ns;
+			}
+		}
 		req.src_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 		req.dst_shm_resource_id = sc->present_blobs[idx].resource_id;
 		req.dst_shm_offset = sc->present_blobs[idx].shm_offset;
@@ -2228,6 +2311,11 @@ vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 		if (vr == VK_SUCCESS) {
 			sc->last_present_ns[idx] = out.present_time_ns;
 			sc->last_crc[idx] = out.pixel_crc32;
+			if ((req.hdr.flags & RVK_PRESENT_FLAG_NO_READBACK) == 0) {
+				pthread_mutex_lock(&dev->lock);
+				dev->has_async_submit = false;
+				pthread_mutex_unlock(&dev->lock);
+			}
 		} else {
 			overall = vr;
 		}

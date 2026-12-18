@@ -93,6 +93,11 @@ typedef uint64_t VkPipelineCache;
 #define VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO	42
 #define VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO	43
 #define VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER		45
+#define VK_STRUCTURE_TYPE_MEMORY_BARRIER		46
+#define VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO	1000072000
+#define VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT	1000178000
+#define VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT	1000178001
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT	0x00000080U
 
 #define VK_QUEUE_GRAPHICS_BIT			0x00000001U
 #define VK_QUEUE_TRANSFER_BIT			0x00000004U
@@ -698,6 +703,25 @@ struct VkMemoryBarrier {
 	VkFlags dstAccessMask;
 };
 
+struct VkExternalMemoryBufferCreateInfo {
+	int sType;
+	const void *pNext;
+	VkFlags handleTypes;
+};
+
+struct VkImportMemoryHostPointerInfoEXT {
+	int sType;
+	const void *pNext;
+	VkFlags handleType;
+	void *pHostPointer;
+};
+
+struct VkMemoryHostPointerPropertiesEXT {
+	int sType;
+	void *pNext;
+	uint32_t memoryTypeBits;
+};
+
 struct vk_funcs {
 	void *lib;
 	VkResult (*CreateInstance)(const struct VkInstanceCreateInfo *, const void *, VkInstance *);
@@ -789,6 +813,9 @@ struct vk_funcs {
 		uint32_t, const struct VkBufferImageCopy *);
 	void (*CmdBlitImage)(VkCommandBuffer, VkImage, int, VkImage, int,
 		uint32_t, const void *, int);
+	void *(*GetDeviceProcAddr)(VkDevice, const char *);
+	VkResult (*GetMemoryHostPointerPropertiesEXT)(VkDevice, VkFlags,
+		const void *, struct VkMemoryHostPointerPropertiesEXT *);
 };
 
 /* -------------------------------------------------------------------------- */
@@ -917,8 +944,11 @@ struct guestd_state {
 	VkDevice vk_device;
 	VkQueue vk_queue;
 	VkCommandPool vk_cmd_pool;
-	VkCommandBuffer vk_reusable_cmd;
-	VkFence vk_reusable_fence;
+	VkCommandBuffer vk_reusable_cmd[2];
+	VkFence vk_reusable_fence[2];
+	bool vk_slot_in_flight[2];
+	uint32_t vk_next_slot;
+	uint32_t vk_active_slot;
 	uint32_t vk_queue_family;
 	uint32_t vk_queue_flags;
 	bool vk_has_ext_mem_host;
@@ -958,7 +988,14 @@ static void
 guestd_kick_host(struct guestd_state *g)
 {
 	if (!g->loopback && g->bar0 != NULL) {
-		g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
+		/* Suppress costly nested BAR0 MMIO VM-exits while host is spinning. */
+		venus_atomic_fence_seq();
+		if (venus_atomic_load_acq(&g->hdr->host_waiting) != 0) {
+			g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
+			venus_atomic_store_rel(&g->hdr->g2h_doorbells,
+				venus_atomic_load_rlx(&g->hdr->g2h_doorbells) + 1);
+		}
+		return;
 	} else if (g->loopback) {
 		struct venus_ctrl_msg ev;
 		memset(&ev, 0, sizeof(ev));
@@ -1135,6 +1172,7 @@ guestd_init_vulkan(struct guestd_state *g)
 	LOAD_VK_OPT(CmdCopyBuffer);
 	LOAD_VK_OPT(CmdCopyBufferToImage);
 	LOAD_VK_OPT(CmdBlitImage);
+	LOAD_VK_OPT(GetDeviceProcAddr);
 #undef LOAD_VK_OPT
 
 	struct VkApplicationInfo app;
@@ -1274,14 +1312,41 @@ guestd_init_vulkan(struct guestd_state *g)
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 
+	const char *dev_exts[1];
+	uint32_t dev_ext_count = 0;
+	if (g->vk_has_ext_mem_host)
+		dev_exts[dev_ext_count++] = "VK_EXT_external_memory_host";
+
 	struct VkDeviceCreateInfo dci;
 	memset(&dci, 0, sizeof(dci));
 	dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
+	dci.enabledExtensionCount = dev_ext_count;
+	dci.ppEnabledExtensionNames = dev_ext_count ? dev_exts : NULL;
 
-	if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS)
-		goto fail;
+	if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS) {
+		if (dev_ext_count > 0) {
+			/* Retry without optional VK_EXT_external_memory_host */
+			g->vk_has_ext_mem_host = false;
+			dci.enabledExtensionCount = 0;
+			dci.ppEnabledExtensionNames = NULL;
+			if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS)
+				goto fail;
+		} else {
+			goto fail;
+		}
+	}
+
+	if (g->vk_has_ext_mem_host && vk->GetDeviceProcAddr != NULL) {
+		*(void **)(&vk->GetMemoryHostPointerPropertiesEXT) =
+			vk->GetDeviceProcAddr(g->vk_device,
+				"vkGetMemoryHostPointerPropertiesEXT");
+		if (vk->GetMemoryHostPointerPropertiesEXT == NULL)
+			g->vk_has_ext_mem_host = false;
+	} else {
+		g->vk_has_ext_mem_host = false;
+	}
 
 	vk->GetDeviceQueue(g->vk_device, g->vk_queue_family, 0, &g->vk_queue);
 
@@ -1298,15 +1363,20 @@ guestd_init_vulkan(struct guestd_state *g)
 	cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
 	cbai.commandPool = g->vk_cmd_pool;
 	cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cbai.commandBufferCount = 1;
-	if (vk->AllocateCommandBuffers(g->vk_device, &cbai, &g->vk_reusable_cmd) != VK_SUCCESS)
+	cbai.commandBufferCount = 2;
+	if (vk->AllocateCommandBuffers(g->vk_device, &cbai, g->vk_reusable_cmd) != VK_SUCCESS)
 		goto fail;
 
 	struct VkFenceCreateInfo fci;
 	memset(&fci, 0, sizeof(fci));
 	fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-	if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence) != VK_SUCCESS)
-		goto fail;
+	for (uint32_t i = 0; i < 2; i++) {
+		if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence[i]) != VK_SUCCESS)
+			goto fail;
+		g->vk_slot_in_flight[i] = false;
+	}
+	g->vk_next_slot = 0;
+	g->vk_active_slot = 0;
 
 	g->vk_ready = true;
 	fprintf(stderr, "venus_guestd: Vulkan ready on '%s' (API %u.%u.%u)\n",
@@ -1317,13 +1387,16 @@ guestd_init_vulkan(struct guestd_state *g)
 	return true;
 
 fail:
-	if (g->vk_reusable_fence != NULL) {
-		vk->DestroyFence(g->vk_device, g->vk_reusable_fence, NULL);
-		g->vk_reusable_fence = NULL;
+	for (uint32_t i = 0; i < 2; i++) {
+		if (g->vk_reusable_fence[i] != NULL) {
+			vk->DestroyFence(g->vk_device, g->vk_reusable_fence[i], NULL);
+			g->vk_reusable_fence[i] = NULL;
+		}
 	}
-	if (g->vk_reusable_cmd != NULL) {
-		vk->FreeCommandBuffers(g->vk_device, g->vk_cmd_pool, 1, &g->vk_reusable_cmd);
-		g->vk_reusable_cmd = NULL;
+	if (g->vk_reusable_cmd[0] != NULL || g->vk_reusable_cmd[1] != NULL) {
+		vk->FreeCommandBuffers(g->vk_device, g->vk_cmd_pool, 2, g->vk_reusable_cmd);
+		g->vk_reusable_cmd[0] = NULL;
+		g->vk_reusable_cmd[1] = NULL;
 	}
 	if (g->vk_cmd_pool != NULL)
 		vk->DestroyCommandPool(g->vk_device, g->vk_cmd_pool, NULL);
@@ -1339,29 +1412,85 @@ fail:
 }
 
 
+static VkResult
+guestd_vk_wait_slot(struct guestd_state *g, uint32_t slot)
+{
+	struct vk_funcs *vk = &g->vk;
+	if (!g->vk_slot_in_flight[slot])
+		return VK_SUCCESS;
+	VkResult vr = vk->WaitForFences(g->vk_device, 1,
+		&g->vk_reusable_fence[slot], 1, 10000000000ULL);
+	if (vr != VK_SUCCESS && vk->DeviceWaitIdle != NULL)
+		(void)vk->DeviceWaitIdle(g->vk_device);
+	g->vk_slot_in_flight[slot] = false;
+	return vr;
+}
+
+
+static VkResult
+guestd_vk_drain_in_flight(struct guestd_state *g)
+{
+	VkResult vr0 = guestd_vk_wait_slot(g, 0);
+	VkResult vr1 = guestd_vk_wait_slot(g, 1);
+	return (vr0 != VK_SUCCESS) ? vr0 : vr1;
+}
+
+
+static bool
+guestd_vk_has_in_flight(const struct guestd_state *g)
+{
+	return g->vk_slot_in_flight[0] || g->vk_slot_in_flight[1];
+}
+
+
 /*
- * Reset and begin the persistent single-threaded command buffer & fence.
- * Avoids per-frame vkAllocateCommandBuffers/vkCreateFence/vkDestroyFence churn.
+ * Reset and begin the next persistent command buffer & fence slot (2-slot pool).
+ * Allows async RVK_OP_SUBMIT_CMDS to pipeline with RVK_OP_PRESENT_IMAGE.
  */
 static VkResult
 guestd_vk_begin_reusable(struct guestd_state *g, VkCommandBuffer *out_cb)
 {
 	struct vk_funcs *vk = &g->vk;
-	if (g->vk_reusable_cmd == NULL || g->vk_reusable_fence == NULL)
+	uint32_t slot = g->vk_next_slot & 1U;
+	if (g->vk_reusable_cmd[slot] == NULL || g->vk_reusable_fence[slot] == NULL)
 		return -1;
-	VkResult vr = vk->ResetCommandBuffer(g->vk_reusable_cmd, 0);
+	VkResult vr = guestd_vk_wait_slot(g, slot);
 	if (vr != VK_SUCCESS)
 		return vr;
-	vr = vk->ResetFences(g->vk_device, 1, &g->vk_reusable_fence);
+	vr = vk->ResetCommandBuffer(g->vk_reusable_cmd[slot], 0);
+	if (vr != VK_SUCCESS)
+		return vr;
+	vr = vk->ResetFences(g->vk_device, 1, &g->vk_reusable_fence[slot]);
 	if (vr != VK_SUCCESS)
 		return vr;
 	struct VkCommandBufferBeginInfo cbbi;
 	memset(&cbbi, 0, sizeof(cbbi));
 	cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	vr = vk->BeginCommandBuffer(g->vk_reusable_cmd, &cbbi);
+	vr = vk->BeginCommandBuffer(g->vk_reusable_cmd[slot], &cbbi);
+	if (vr == VK_SUCCESS) {
+		g->vk_active_slot = slot;
+		g->vk_next_slot = slot ^ 1U;
+		*out_cb = g->vk_reusable_cmd[slot];
+	}
+	return vr;
+}
+
+
+static VkResult
+guestd_vk_submit_reusable_async(struct guestd_state *g)
+{
+	struct vk_funcs *vk = &g->vk;
+	uint32_t slot = g->vk_active_slot & 1U;
+	struct VkSubmitInfo si;
+	memset(&si, 0, sizeof(si));
+	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &g->vk_reusable_cmd[slot];
+	VkResult vr = vk->QueueSubmit(g->vk_queue, 1, &si,
+		g->vk_reusable_fence[slot]);
 	if (vr == VK_SUCCESS)
-		*out_cb = g->vk_reusable_cmd;
+		g->vk_slot_in_flight[slot] = true;
 	return vr;
 }
 
@@ -1369,19 +1498,9 @@ guestd_vk_begin_reusable(struct guestd_state *g, VkCommandBuffer *out_cb)
 static VkResult
 guestd_vk_submit_reusable(struct guestd_state *g)
 {
-	struct vk_funcs *vk = &g->vk;
-	struct VkSubmitInfo si;
-	memset(&si, 0, sizeof(si));
-	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	si.commandBufferCount = 1;
-	si.pCommandBuffers = &g->vk_reusable_cmd;
-	VkResult vr = vk->QueueSubmit(g->vk_queue, 1, &si, g->vk_reusable_fence);
-	if (vr == VK_SUCCESS) {
-		vr = vk->WaitForFences(g->vk_device, 1, &g->vk_reusable_fence, 1,
-			10000000000ULL);
-		if (vr != VK_SUCCESS && vk->DeviceWaitIdle != NULL)
-			(void)vk->DeviceWaitIdle(g->vk_device);
-	}
+	VkResult vr = guestd_vk_submit_reusable_async(g);
+	if (vr == VK_SUCCESS)
+		vr = guestd_vk_drain_in_flight(g);
 	return vr;
 }
 
@@ -2704,37 +2823,70 @@ open_pci_transport(struct guestd_state *g, const char *explicit_bdf)
 		| (uint64_t)g->bar0[VENUS_REG_SHM_SIZE_LO / 4U];
 	const char *map_mode = "UC-";
 
-	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2_wc", bdf);
-	g->bar2_fd = open(path, O_RDWR);
-	if (g->bar2_fd >= 0) {
-		map_mode = "WC";
-	} else {
-		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2", bdf);
+	/*
+	 * Fast path: when renku_venus.ko is loaded inside the microVM, it exposes
+	 * BAR2 via /dev/renku_venus_shm with Write-Back (WB) caching matching
+	 * NVMM's WB EPT/NPT mapping (>20 GB/s vs ~100 MB/s WC under nested NPT).
+	 */
+	const char *no_wb = getenv("RENKU_VENUS_NO_WB_SHM");
+	bool try_wb = (no_wb == NULL || no_wb[0] == '\0' || strcmp(no_wb, "0") == 0);
+	if (try_wb && shm_size >= VENUS_SHM_HEADER_SIZE && shm_size <= (512ULL << 20)) {
+		int kfd = open("/dev/renku_venus_shm", O_RDWR);
+		if (kfd >= 0) {
+			void *map = mmap(NULL, (size_t)shm_size,
+				PROT_READ | PROT_WRITE, MAP_SHARED, kfd, 0);
+			if (map != MAP_FAILED) {
+				struct venus_shm_header *hdr = (struct venus_shm_header *)map;
+				if (venus_shm_validate_layout(hdr, shm_size,
+						&g->shm_layout) == 0) {
+					g->bar2_fd = kfd;
+					g->shm_base = (uint8_t *)map;
+					g->shm_size = shm_size;
+					g->hdr = hdr;
+					map_mode = "WB";
+				} else {
+					munmap(map, (size_t)shm_size);
+					close(kfd);
+				}
+			} else {
+				close(kfd);
+			}
+		}
+	}
+
+	if (g->shm_base == NULL) {
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2_wc", bdf);
 		g->bar2_fd = open(path, O_RDWR);
-		map_mode = "UC-";
+		if (g->bar2_fd >= 0) {
+			map_mode = "WC";
+		} else {
+			snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2", bdf);
+			g->bar2_fd = open(path, O_RDWR);
+			map_mode = "UC-";
+		}
+		if (g->bar2_fd < 0)
+			return venus_from_errno(errno);
+
+		struct stat st;
+		if (fstat(g->bar2_fd, &st) == 0 && st.st_size > 0)
+			shm_size = (uint64_t)st.st_size;
+
+		if (shm_size < VENUS_SHM_HEADER_SIZE || shm_size > (512ULL << 20))
+			return VENUS_ERR_INVALID;
+
+		g->shm_base = (uint8_t *)mmap(NULL, (size_t)shm_size,
+			PROT_READ | PROT_WRITE, MAP_SHARED, g->bar2_fd, 0);
+		if (g->shm_base == MAP_FAILED) {
+			g->shm_base = NULL;
+			return venus_from_errno(errno);
+		}
+		g->shm_size = shm_size;
+		g->hdr = (struct venus_shm_header *)g->shm_base;
+
+		int rc = venus_shm_validate_layout(g->hdr, g->shm_size, &g->shm_layout);
+		if (rc < 0)
+			return rc;
 	}
-	if (g->bar2_fd < 0)
-		return venus_from_errno(errno);
-
-	struct stat st;
-	if (fstat(g->bar2_fd, &st) == 0 && st.st_size > 0)
-		shm_size = (uint64_t)st.st_size;
-
-	if (shm_size < VENUS_SHM_HEADER_SIZE || shm_size > (512ULL << 20))
-		return VENUS_ERR_INVALID;
-
-	g->shm_base = (uint8_t *)mmap(NULL, (size_t)shm_size,
-		PROT_READ | PROT_WRITE, MAP_SHARED, g->bar2_fd, 0);
-	if (g->shm_base == MAP_FAILED) {
-		g->shm_base = NULL;
-		return venus_from_errno(errno);
-	}
-	g->shm_size = shm_size;
-	g->hdr = (struct venus_shm_header *)g->shm_base;
-
-	int rc = venus_shm_validate_layout(g->hdr, g->shm_size, &g->shm_layout);
-	if (rc < 0)
-		return rc;
 
 	venus_ring_bind_h2g_layout(g->hdr, &g->shm_layout, false, &g->h2g);
 	venus_ring_bind_g2h_layout(g->hdr, &g->shm_layout, false, &g->g2h);
@@ -3065,10 +3217,12 @@ main(int argc, char **argv)
 		guestd_vk_exec_destroy(&g);
 		if (g.vk_device != NULL && g.vk.DeviceWaitIdle != NULL)
 			(void)g.vk.DeviceWaitIdle(g.vk_device);
-		if (g.vk_reusable_fence != NULL)
-			g.vk.DestroyFence(g.vk_device, g.vk_reusable_fence, NULL);
-		if (g.vk_reusable_cmd != NULL)
-			g.vk.FreeCommandBuffers(g.vk_device, g.vk_cmd_pool, 1, &g.vk_reusable_cmd);
+		for (uint32_t i = 0; i < 2; i++) {
+			if (g.vk_reusable_fence[i] != NULL)
+				g.vk.DestroyFence(g.vk_device, g.vk_reusable_fence[i], NULL);
+		}
+		if (g.vk_reusable_cmd[0] != NULL || g.vk_reusable_cmd[1] != NULL)
+			g.vk.FreeCommandBuffers(g.vk_device, g.vk_cmd_pool, 2, g.vk_reusable_cmd);
 		if (g.vk_cmd_pool != NULL)
 			g.vk.DestroyCommandPool(g.vk_device, g.vk_cmd_pool, NULL);
 		if (g.vk_device != NULL)

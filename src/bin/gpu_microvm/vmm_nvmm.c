@@ -987,7 +987,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 			case NVMM_VCPU_EXIT_HALTED: {
 				struct timespec ts;
 				clock_gettime(CLOCK_REALTIME, &ts);
-				ts.tv_nsec += 5000000L; /* 5 ms */
+				ts.tv_nsec += 1000000L; /* 1 ms */
 				if (ts.tv_nsec >= 1000000000L) {
 					ts.tv_sec++;
 					ts.tv_nsec -= 1000000000L;
