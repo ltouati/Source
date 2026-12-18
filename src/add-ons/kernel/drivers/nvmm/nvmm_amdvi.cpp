@@ -519,6 +519,19 @@ nvmm_amdvi_fini(void)
 }
 
 
+extern "C" void
+nvmm_amdvi_quiesce_all(void)
+{
+	for (uint32_t i = 0; i < AMDVI_IVRS_MAX_IVHD; i++) {
+		struct amdvi_unit *u = &sUnits[i];
+		if (!u->present || u->regs == NULL || !u->translation_enabled)
+			continue;
+		amdvi_mmio_write64(u, AMDVI_REG_CONTROL, 0);
+		u->translation_enabled = false;
+	}
+}
+
+
 extern "C" bool
 nvmm_amdvi_is_available(void)
 {

@@ -623,6 +623,27 @@ nvmm_vtd_fini(void)
 
 
 extern "C" void
+nvmm_vtd_quiesce_all(void)
+{
+	/* Called during kernel shutdown right before hardware reset/power-off. */
+	if (sUseAmdvi) {
+		nvmm_amdvi_quiesce_all();
+		return;
+	}
+	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
+		struct vtd_unit *u = &sUnits[i];
+		if (!u->present || u->regs == NULL || !u->translation_enabled)
+			continue;
+		uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS)
+			& VTD_GSTS_PRESERVE_MASK;
+		vtd_mmio_write32(u, VTD_REG_GCMD, gsts & ~VTD_GCMD_TE);
+		(void)vtd_wait_gsts(u, VTD_GCMD_TE, 0);
+		u->translation_enabled = false;
+	}
+}
+
+
+extern "C" void
 nvmm_vtd_get_info(struct nvmm_ioc_iommu_info *info)
 {
 	memset(info, 0, sizeof(*info));

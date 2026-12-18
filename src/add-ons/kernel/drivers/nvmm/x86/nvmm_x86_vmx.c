@@ -1701,6 +1701,17 @@ vmx_exit_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->reason = NVMM_VCPU_EXIT_NONE;
 }
 
+#ifdef __HAIKU__
+static bool
+vmx_hlt_has_work(struct nvmm_cpu *vcpu, void *arg)
+{
+	struct vmx_cpudata *cpudata = (struct vmx_cpudata *)arg;
+	if (cpudata->intr_deferred || cpudata->evt_pending)
+		return true;
+	return nvmm_vlapic_has_deliverable_irq(vcpu);
+}
+#endif
+
 static void
 vmx_exit_hlt(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
     struct nvmm_vcpu_exit *exit)
@@ -2676,6 +2687,54 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			vmx_exit_invalid(exit, exitcode);
 			break;
 		}
+
+#ifdef __HAIKU__
+		/*
+		 * In-kernel HLT wait: when in-kernel IRQCHIP is active and
+		 * guest IF=1, park directly on the vCPU's HLT semaphore until
+		 * an in-kernel interrupt (vLAPIC timer, PCI MSI ISR, host MSI
+		 * doorbell, vIOAPIC, vPIC, or IPI) or a POSIX signal arrives.
+		 * Eliminates periodic userspace HLT polling (~0% idle CPU).
+		 */
+		if (exit->reason == NVMM_VCPU_EXIT_HALTED &&
+		    vcpu->vlapic != NULL && vcpu->vlapic->present &&
+		    (vmx_vmread(VMCS_GUEST_RFLAGS) & PSL_I) != 0) {
+			cpudata->vmcs_launched = launched;
+			vmx_vcpu_guest_misc_leave(vcpu);
+			vmx_vcpu_guest_dbregs_leave(vcpu);
+			vmx_vmcs_leave(vcpu);
+
+			if (haiku_vcpu_wait_hlt(vcpu, vmx_hlt_has_work,
+			    cpudata) == EINTR) {
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+				return EINTR;
+			}
+
+			vmx_vmcs_enter(vcpu);
+			hcpu = os_curcpu_number();
+			launched = cpudata->vmcs_launched;
+			vmx_gtlb_catchup(vcpu, hcpu);
+			vmx_htlb_catchup(vcpu, hcpu);
+			if (vcpu->hcpu_last != hcpu) {
+				vmx_vmwrite(VMCS_HOST_TR_SELECTOR,
+				    os_curcpu_tss_sel());
+				vmx_vmwrite(VMCS_HOST_TR_BASE,
+				    (uint64_t)os_curcpu_tss());
+				vmx_vmwrite(VMCS_HOST_GDTR_BASE,
+				    (uint64_t)os_curcpu_gdt());
+				vmx_vmwrite(VMCS_HOST_GS_BASE,
+				    rdmsr(MSR_GSBASE));
+				cpudata->gtsc_want_update = true;
+				__atomic_store_n(&vcpu->hcpu_last, hcpu,
+				    __ATOMIC_SEQ_CST);
+			}
+			vmx_vcpu_guest_dbregs_enter(vcpu);
+			vmx_vcpu_guest_misc_enter(vcpu);
+
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			continue;
+		}
+#endif
 
 		/* If no reason to return to userland, keep rolling. */
 		if (os_return_needed()) {
