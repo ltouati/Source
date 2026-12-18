@@ -3331,10 +3331,10 @@ main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
-	/* Initialize Vulkan (lavapipe/hardware), virglrenderer, and Mode-B KMS. */
+	/* Probe KMS before Vulkan so DRM is ready before GPU allocations */
+	guestd_kms_init(&g);
 	(void)guestd_init_vulkan(&g);
 	(void)guestd_init_virgl(&g);
-	guestd_kms_init(&g);
 
 	int rc;
 	if (g.loopback)
