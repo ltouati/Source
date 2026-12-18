@@ -60,6 +60,7 @@ struct VkInstance_T {
 	uint32_t ctx_id;
 	struct VkPhysicalDevice_T phys_dev;
 	bool phys_loaded;
+	bool present_crc;
 	pthread_mutex_t lock;
 };
 
@@ -285,6 +286,10 @@ vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 		return VK_ERROR_OUT_OF_HOST_MEMORY;
 	inst->loader_magic = ICD_LOADER_MAGIC;
 	pthread_mutex_init(&inst->lock, NULL);
+
+	const char *crc_env = getenv("RENKU_VENUS_PRESENT_CRC");
+	inst->present_crc = (crc_env != NULL && crc_env[0] != '\0'
+		&& strcmp(crc_env, "0") != 0);
 
 	const char *sock = getenv("RENKU_VENUS_SOCKET");
 	if (sock == NULL || sock[0] == '\0')
@@ -2209,7 +2214,7 @@ vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pPresentInfo)
 		req.width = sc->width;
 		req.height = sc->height;
 		req.stride = sc->stride;
-		req.compute_crc = 1;
+		req.compute_crc = dev->instance->present_crc ? 1U : 0U;
 
 		struct {
 			uint64_t present_time_ns;

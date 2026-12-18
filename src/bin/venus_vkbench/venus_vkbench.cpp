@@ -702,6 +702,10 @@ main(int argc, char **argv)
 		return 1;
 	}
 	uint32_t first_crc = 0, last_crc = 0;
+	bool pixels_ok = true;
+	const char *crc_env = getenv("RENKU_VENUS_PRESENT_CRC");
+	bool verify_crc = (crc_env != NULL && crc_env[0] != '\0'
+		&& strcmp(crc_env, "0") != 0);
 
 #ifdef __HAIKU__
 	BApplication *haiku_app = NULL;
@@ -781,6 +785,8 @@ main(int argc, char **argv)
 
 		VkRenkuSwapchainFrameEXT frame_info = {};
 		vkGetRenkuSwapchainFrameEXT(dev, swapchain, img_idx, &frame_info);
+		if (frame_info.pixels == NULL)
+			pixels_ok = false;
 		if (f == 0)
 			first_crc = frame_info.pixel_crc32;
 		last_crc = frame_info.pixel_crc32;
@@ -855,5 +861,8 @@ main(int argc, char **argv)
 	vkDestroyCommandPool(dev, pool, NULL);
 	vkDestroyDevice(dev, NULL);
 	vkDestroyInstance(inst, NULL);
-	return (first_crc != 0 && (frames == 1 || first_crc != last_crc)) ? 0 : 1;
+	if (verify_crc)
+		return (pixels_ok && first_crc != 0
+			&& (frames == 1 || first_crc != last_crc)) ? 0 : 1;
+	return pixels_ok ? 0 : 1;
 }
