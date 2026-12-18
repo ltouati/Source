@@ -15,6 +15,7 @@
 #define _VENUS_GUESTD_KMS_H_
 
 #include <graphics/venus/venus_kms_wire.h>
+#include <dirent.h>
 #include <sys/ioctl.h>
 
 #ifndef VK_BUFFER_USAGE_TRANSFER_SRC_BIT
@@ -167,6 +168,9 @@ struct kms_state {
 	uint32_t drm_cur_pitch;
 	uint64_t drm_cur_size;
 	uint8_t *drm_cur_ptr;
+
+	char backlight_path[300];
+	uint32_t backlight_max;
 
 	struct venus_rsp_kms_get_config cfg;
 
@@ -407,6 +411,36 @@ guestd_kms_init(struct guestd_state *g)
 		}
 		if (!k->drm_active)
 			dlclose(lib);
+	}
+
+	/* Probe Linux sysfs hardware backlight (e.g. intel_backlight on eDP) */
+	if (k->drm_active) {
+		DIR *bdir = opendir("/sys/class/backlight");
+		if (bdir != NULL) {
+			struct dirent *de;
+			while ((de = readdir(bdir)) != NULL) {
+				if (de->d_name[0] == '.')
+					continue;
+				char mpath[300];
+				snprintf(mpath, sizeof(mpath),
+					"/sys/class/backlight/%s/max_brightness", de->d_name);
+				FILE *mf = fopen(mpath, "r");
+				if (mf != NULL) {
+					unsigned int maxb = 0;
+					if (fscanf(mf, "%u", &maxb) == 1 && maxb > 0) {
+						snprintf(k->backlight_path, sizeof(k->backlight_path),
+							"/sys/class/backlight/%s/brightness", de->d_name);
+						k->backlight_max = (uint32_t)maxb;
+						fprintf(stderr, "venus_guestd: backlight ready '%s' (max=%u)\n",
+							de->d_name, maxb);
+						fclose(mf);
+						break;
+					}
+					fclose(mf);
+				}
+			}
+			closedir(bdir);
+		}
 	}
 
 	g->kms = k;
@@ -860,6 +894,19 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 		o->flags |= VENUS_KMS_OUT_VRR_ENABLED;
 	else if (cmd.vrr_enable == 0U)
 		o->flags &= ~VENUS_KMS_OUT_VRR_ENABLED;
+
+	if (cmd.brightness_milli >= 1U && cmd.brightness_milli <= 1001U &&
+	    g->kms->backlight_max > 0 && g->kms->backlight_path[0] != '\0') {
+		uint32_t permille = cmd.brightness_milli - 1U;
+		uint32_t level = (uint32_t)(((uint64_t)permille * g->kms->backlight_max + 500ULL) / 1000ULL);
+		if (level > g->kms->backlight_max)
+			level = g->kms->backlight_max;
+		FILE *bf = fopen(g->kms->backlight_path, "w");
+		if (bf != NULL) {
+			fprintf(bf, "%u\n", level);
+			fclose(bf);
+		}
+	}
 
 	send_generic_reply(g, req, VENUS_OK);
 }
