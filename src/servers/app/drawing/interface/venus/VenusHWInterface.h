@@ -120,6 +120,7 @@ private:
 			float				fBrightness;
 			uint64_t			fFrameSeq;
 			bool				fPageFlipping;
+			int32				fPresentPaced;
 			bool				fCursorUploaded;
 			int32				fClientDead;
 			bigtime_t			fRefreshIntervalUs;
