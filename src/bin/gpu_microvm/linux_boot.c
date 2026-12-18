@@ -318,16 +318,21 @@ linux_boot_prepare(uint8_t *guest_ram, uint64_t ram_size,
 	memcpy(guest_ram + MICROVM_KERNEL_GPA,
 		bzimage + kernel_file_off, kernel_payload_size);
 
-	/* Place optional initrd near the top of guest RAM (4 KiB aligned). */
+	/* Place optional initrd near the top of low guest RAM (below 896 MiB,
+	 * 4 KiB aligned) so kernels with initrd_addr_max=0x37FFFFFF do not
+	 * reserve memory above the ramdisk on >1 GiB microVMs. */
 	uint64_t initrd_gpa = 0;
 	if (initrd != NULL && initrd_size > 0) {
 		if (initrd_size > UINT32_MAX)
 			return VENUS_ERR_NOMEM;
 		uint64_t aligned_sz = ((uint64_t)initrd_size + 4095ULL) & ~4095ULL;
+		uint64_t initrd_top = ram_size;
+		if (initrd_top > 0x38000000ULL)
+			initrd_top = 0x38000000ULL;
 		if (MICROVM_KERNEL_GPA + kernel_payload_size + aligned_sz + 0x100000ULL
-		    > ram_size)
+		    > initrd_top)
 			return VENUS_ERR_NOMEM;
-		initrd_gpa = (ram_size - aligned_sz) & ~4095ULL;
+		initrd_gpa = (initrd_top - aligned_sz) & ~4095ULL;
 		if (initrd_gpa > UINT32_MAX)
 			return VENUS_ERR_NOMEM;
 		memcpy(guest_ram + initrd_gpa, initrd, initrd_size);

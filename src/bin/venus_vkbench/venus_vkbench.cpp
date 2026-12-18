@@ -431,10 +431,12 @@ main(int argc, char **argv)
 		{ "dump-ppm", required_argument, NULL, 'o' },
 		{ "x", required_argument, NULL, 'x' },
 		{ "y", required_argument, NULL, 'y' },
+		{ "mode-b", no_argument, NULL, 'B' },
+		{ "present-hz", required_argument, NULL, 'P' },
 		{ NULL, 0, NULL, 0 }
 	};
 	int opt;
-	while ((opt = getopt_long(argc, argv, "s:w:h:f:d:Ho:x:y:", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "s:w:h:f:d:Ho:x:y:BP:", opts, NULL)) != -1) {
 		switch (opt) {
 			case 's': setenv("RENKU_VENUS_SOCKET", optarg, 1); break;
 			case 'w': width = (uint32_t)strtoul(optarg, NULL, 10); break;
@@ -445,6 +447,8 @@ main(int argc, char **argv)
 			case 'o': dump_ppm = optarg; break;
 			case 'x': win_x = (int)strtol(optarg, NULL, 10); break;
 			case 'y': win_y = (int)strtol(optarg, NULL, 10); break;
+			case 'B': setenv("RENKU_VENUS_MODE_B", "1", 1); break;
+			case 'P': setenv("RENKU_VENUS_PRESENT_HZ", optarg, 1); break;
 			default: return 1;
 		}
 	}
