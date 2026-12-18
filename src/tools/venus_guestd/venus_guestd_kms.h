@@ -366,7 +366,7 @@ guestd_kms_init(struct guestd_state *g)
 									if (enc->crtc_id != 0)
 										k->drm_crtc_id = enc->crtc_id;
 									else if (enc->possible_crtcs != 0 && res->count_crtcs > 0) {
-										for (int ci = 0; ci < res->count_crtcs; ci++) {
+										for (int ci = 0; ci < res->count_crtcs && ci < 32; ci++) {
 											if ((enc->possible_crtcs & (1U << ci)) != 0) {
 												k->drm_crtc_id = res->crtcs[ci];
 												break;
@@ -419,22 +419,28 @@ guestd_kms_init(struct guestd_state *g)
 		if (bdir != NULL) {
 			struct dirent *de;
 			while ((de = readdir(bdir)) != NULL) {
-				if (de->d_name[0] == '.')
+				if (de->d_name[0] == '.' || strchr(de->d_name, '/') != NULL)
 					continue;
 				char mpath[300];
-				snprintf(mpath, sizeof(mpath),
+				int mn = snprintf(mpath, sizeof(mpath),
 					"/sys/class/backlight/%s/max_brightness", de->d_name);
+				if (mn <= 0 || (size_t)mn >= sizeof(mpath))
+					continue;
 				FILE *mf = fopen(mpath, "r");
 				if (mf != NULL) {
 					unsigned int maxb = 0;
 					if (fscanf(mf, "%u", &maxb) == 1 && maxb > 0) {
-						snprintf(k->backlight_path, sizeof(k->backlight_path),
+						int bn = snprintf(k->backlight_path,
+							sizeof(k->backlight_path),
 							"/sys/class/backlight/%s/brightness", de->d_name);
-						k->backlight_max = (uint32_t)maxb;
-						fprintf(stderr, "venus_guestd: backlight ready '%s' (max=%u)\n",
-							de->d_name, maxb);
-						fclose(mf);
-						break;
+						if (bn > 0 && (size_t)bn < sizeof(k->backlight_path)) {
+							k->backlight_max = (uint32_t)maxb;
+							fprintf(stderr, "venus_guestd: backlight ready '%s' (max=%u)\n",
+								de->d_name, maxb);
+							fclose(mf);
+							break;
+						}
+						k->backlight_path[0] = '\0';
 					}
 					fclose(mf);
 				}
@@ -507,22 +513,30 @@ kms_destroy_vk_resources(struct guestd_state *g, struct kms_state *k)
 }
 
 static inline void
-kms_clflush_rect(uint8_t *base, uint32_t pitch, uint32_t x, uint32_t y,
-	uint32_t w, uint32_t h)
+kms_clflush_rect(uint8_t *base, size_t buf_size, uint32_t pitch,
+	uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
 #if defined(__x86_64__)
-	if (base == NULL || w == 0 || h == 0)
+	if (base == NULL || buf_size == 0 || w == 0 || h == 0)
 		return;
+	uintptr_t buf_end = (uintptr_t)base + buf_size;
 	for (uint32_t row = 0; row < h; row++) {
-		uintptr_t p = (uintptr_t)(base + (size_t)(y + row) * pitch + (size_t)x * 4U);
-		uintptr_t end = p + (size_t)w * 4U;
+		uint64_t row_off = (uint64_t)(y + row) * (uint64_t)pitch
+			+ (uint64_t)x * 4ULL;
+		uint64_t row_len = (uint64_t)w * 4ULL;
+		if (row_off >= buf_size || row_len > buf_size - row_off)
+			break;
+		uintptr_t p = (uintptr_t)base + (uintptr_t)row_off;
+		uintptr_t end = p + (uintptr_t)row_len;
 		p &= ~(uintptr_t)63U;
-		for (; p < end; p += 64U)
+		if (p < (uintptr_t)base)
+			p = (uintptr_t)base;
+		for (; p < end && p < buf_end; p += 64U)
 			__asm__ __volatile__("clflush (%0)" :: "r"(p) : "memory");
 	}
 	__asm__ __volatile__("mfence" ::: "memory");
 #else
-	(void)base; (void)pitch; (void)x; (void)y; (void)w; (void)h;
+	(void)base; (void)buf_size; (void)pitch; (void)x; (void)y; (void)w; (void)h;
 #endif
 }
 
@@ -600,6 +614,13 @@ kms_ensure_drm_scanout(struct kms_state *k)
 	creq.bpp = 32;
 	if (ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0)
 		return false;
+	if ((uint64_t)creq.pitch < (uint64_t)w * 4ULL ||
+	    creq.size < (uint64_t)creq.pitch * (uint64_t)h ||
+	    creq.size > (256ULL << 20)) {
+		struct kms_drm_destroy_dumb dd = { creq.handle };
+		(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+		return false;
+	}
 
 	uint32_t fb_id = 0;
 	if (k->fn_add_fb(k->drm_fd, w, h, 24, 32, creq.pitch,
@@ -630,7 +651,7 @@ kms_ensure_drm_scanout(struct kms_state *k)
 		return false;
 	}
 	memset(ptr, 0, (size_t)creq.size);
-	kms_clflush_rect((uint8_t *)ptr, creq.pitch, 0, 0, w, h);
+	kms_clflush_rect((uint8_t *)ptr, (size_t)creq.size, creq.pitch, 0, 0, w, h);
 
 	uint32_t conn_id = k->drm_connector_id;
 	if (k->fn_set_crtc(k->drm_fd, k->drm_crtc_id, fb_id, 0, 0,
@@ -681,6 +702,13 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 		creq.bpp = 32;
 		if (ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0)
 			return;
+		if ((uint64_t)creq.pitch < (uint64_t)VENUS_KMS_MAX_CURSOR_DIM * 4ULL ||
+		    creq.size < (uint64_t)creq.pitch * (uint64_t)VENUS_KMS_MAX_CURSOR_DIM ||
+		    creq.size > (4ULL << 20)) {
+			struct kms_drm_destroy_dumb dd = { creq.handle };
+			(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+			return;
+		}
 		struct kms_drm_map_dumb mreq;
 		memset(&mreq, 0, sizeof(mreq));
 		mreq.handle = creq.handle;
@@ -712,7 +740,8 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 				k->cursor_pixels + (size_t)y * k->cursor_w * 4U,
 				(size_t)cw * 4U);
 		}
-		kms_clflush_rect(k->drm_cur_ptr, k->drm_cur_pitch, 0, 0,
+		kms_clflush_rect(k->drm_cur_ptr, (size_t)k->drm_cur_size,
+			k->drm_cur_pitch, 0, 0,
 			VENUS_KMS_MAX_CURSOR_DIM, VENUS_KMS_MAX_CURSOR_DIM);
 		int crc_rc = k->fn_set_cursor(k->drm_fd, k->drm_crtc_id,
 			k->drm_cur_handle, VENUS_KMS_MAX_CURSOR_DIM,
@@ -927,10 +956,15 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 		uint32_t level = (uint32_t)(((uint64_t)permille * g->kms->backlight_max + 500ULL) / 1000ULL);
 		if (level > g->kms->backlight_max)
 			level = g->kms->backlight_max;
-		FILE *bf = fopen(g->kms->backlight_path, "w");
-		if (bf != NULL) {
-			fprintf(bf, "%u\n", level);
-			fclose(bf);
+		int bfd = open(g->kms->backlight_path, O_WRONLY | O_CLOEXEC);
+		if (bfd >= 0) {
+			char lbuf[32];
+			int ln = snprintf(lbuf, sizeof(lbuf), "%u\n", level);
+			if (ln > 0 && (size_t)ln < sizeof(lbuf)) {
+				ssize_t wn = write(bfd, lbuf, (size_t)ln);
+				(void)wn;
+			}
+			close(bfd);
 		}
 	}
 
@@ -1056,13 +1090,16 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 					shm_src + (size_t)(dy + y) * cmd.desktop_stride + (size_t)dx * 4U,
 					(size_t)copy_w * 4U);
 			}
-			kms_clflush_rect(k->drm_fb_ptr, k->drm_fb_pitch, dx, dy, copy_w, copy_h);
+			kms_clflush_rect(k->drm_fb_ptr, (size_t)k->drm_fb_size,
+				k->drm_fb_pitch, dx, dy, copy_w, copy_h);
 			if (k->fn_dirty_fb != NULL) {
+				uint32_t cx2 = dx + copy_w;
+				uint32_t cy2 = dy + copy_h;
 				struct kms_drm_clip_rect clip;
-				clip.x1 = (uint16_t)dx;
-				clip.y1 = (uint16_t)dy;
-				clip.x2 = (uint16_t)(dx + copy_w);
-				clip.y2 = (uint16_t)(dy + copy_h);
+				clip.x1 = (uint16_t)(dx <= 65535U ? dx : 65535U);
+				clip.y1 = (uint16_t)(dy <= 65535U ? dy : 65535U);
+				clip.x2 = (uint16_t)(cx2 <= 65535U ? cx2 : 65535U);
+				clip.y2 = (uint16_t)(cy2 <= 65535U ? cy2 : 65535U);
 				(void)k->fn_dirty_fb(k->drm_fd, k->drm_fb_id, &clip, 1);
 			}
 			drm_flipped = true;
@@ -1232,9 +1269,14 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 						src + (size_t)y * cmd.desktop_width * 4U,
 						(size_t)copy_w * 4U);
 				}
-				kms_clflush_rect(k->drm_fb_ptr, k->drm_fb_pitch, 0, 0, copy_w, copy_h);
+				kms_clflush_rect(k->drm_fb_ptr, (size_t)k->drm_fb_size,
+					k->drm_fb_pitch, 0, 0, copy_w, copy_h);
 				if (k->fn_dirty_fb != NULL) {
-					struct kms_drm_clip_rect clip = { 0, 0, (uint16_t)copy_w, (uint16_t)copy_h };
+					struct kms_drm_clip_rect clip = {
+						0, 0,
+						(uint16_t)(copy_w <= 65535U ? copy_w : 65535U),
+						(uint16_t)(copy_h <= 65535U ? copy_h : 65535U)
+					};
 					(void)k->fn_dirty_fb(k->drm_fd, k->drm_fb_id, &clip, 1);
 				}
 				drm_flipped = true;

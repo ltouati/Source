@@ -115,10 +115,21 @@ private:
 			uint64_t			fFrameSeq;
 			bool				fPageFlipping;
 			bool				fCursorUploaded;
-			bool				fClientDead;
+			int32				fClientDead;
 			bigtime_t			fRefreshIntervalUs;
 			bigtime_t			fLastPresentTime;
 			BLocker				fOverlayLock;
+
+	inline	bool				_IsClientDead() const
+								{
+									return __atomic_load_n(&fClientDead,
+										__ATOMIC_ACQUIRE) != 0;
+								}
+	inline	void				_MarkClientDead()
+								{
+									__atomic_store_n(&fClientDead, 1,
+										__ATOMIC_RELEASE);
+								}
 			bool				fOverlayActive[VENUS_KMS_MAX_OVERLAYS];
 			struct venus_kms_overlay_rect fOverlays[VENUS_KMS_MAX_OVERLAYS];
 };

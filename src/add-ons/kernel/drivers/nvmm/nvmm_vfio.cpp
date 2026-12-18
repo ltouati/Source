@@ -345,9 +345,9 @@ nvmm_pt_machine_destroy(struct nvmm_machine *mach)
 	if (have_pci)
 		put_module(B_PCI_MODULE_NAME);
 
+	__atomic_store_n(&mach->pt, NULL, __ATOMIC_RELEASE);
 	mutex_destroy(&pt->lock);
 	free(pt);
-	mach->pt = NULL;
 }
 
 
@@ -359,7 +359,8 @@ nvmm_pt_machine_quiesce(struct nvmm_machine *mach)
 	 * before hardware reset/power-off. Avoid blocking on locks or freeing
 	 * memory in case a killed VMM thread was mid-operation.
 	 */
-	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
+	struct nvmm_pt_state *pt =
+		(struct nvmm_pt_state *)__atomic_load_n(&mach->pt, __ATOMIC_ACQUIRE);
 	if (pt == NULL)
 		return;
 
@@ -380,6 +381,9 @@ nvmm_pt_machine_quiesce(struct nvmm_machine *mach)
 		cmd |= (uint16_t)PCI_command_int_disable;
 		pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
 			PCI_command, 2, cmd);
+		/* Flush posted PCIe config write before IOMMU translation disable */
+		(void)pci->read_pci_config(ptd->bus, ptd->dev, ptd->func,
+			PCI_command, 2);
 	}
 
 	put_module(B_PCI_MODULE_NAME);
@@ -535,7 +539,8 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 
 	/* Bind device into VM's isolated Intel VT-d domain */
 	uint32_t attach_flags = 0;
-	if (pinfo.vendor_id == 0x8086U && pinfo.class_base == PCI_display)
+	if (args->segment == 0 && args->bus == 0 && args->dev == 2 && args->func == 0
+	    && pinfo.vendor_id == 0x8086U && pinfo.class_base == PCI_display)
 		attach_flags |= NVMM_VTD_ATTACH_IGD_RMRR_OK;
 	int vtd_err = nvmm_vtd_attach_device(pt->vtd_domain, args->segment,
 		args->bus, args->dev, args->func, attach_flags);

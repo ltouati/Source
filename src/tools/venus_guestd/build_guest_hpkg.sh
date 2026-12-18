@@ -7,7 +7,7 @@
 # package (.hpkg) that installs /boot/system/data/venus/{bzImage,initramfs.cpio.gz}
 # without embedding GPLv2 binaries into any RenkuOS kernel module.
 
-set -e
+set -eu
 
 VENDOR="intel"
 VERSION="1.0.0-1"
@@ -37,19 +37,29 @@ EOF
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--vendor)      VENDOR="$2"; shift 2 ;;
-		--version)     VERSION="$2"; shift 2 ;;
-		--arch)        ARCH="$2"; shift 2 ;;
-		--kernel)      KERNEL="$2"; shift 2 ;;
-		--initrd)      INITRD="$2"; shift 2 ;;
-		--outdir)      OUT_DIR="$2"; shift 2 ;;
-		--package-bin) PACKAGE_BIN="$2"; shift 2 ;;
-		--kernel-desc) KERNEL_DESC="$2"; shift 2 ;;
-		--driver-desc) DRIVER_DESC="$2"; shift 2 ;;
+		--vendor)      [ $# -ge 2 ] || usage; VENDOR="$2"; shift 2 ;;
+		--version)     [ $# -ge 2 ] || usage; VERSION="$2"; shift 2 ;;
+		--arch)        [ $# -ge 2 ] || usage; ARCH="$2"; shift 2 ;;
+		--kernel)      [ $# -ge 2 ] || usage; KERNEL="$2"; shift 2 ;;
+		--initrd)      [ $# -ge 2 ] || usage; INITRD="$2"; shift 2 ;;
+		--outdir)      [ $# -ge 2 ] || usage; OUT_DIR="$2"; shift 2 ;;
+		--package-bin) [ $# -ge 2 ] || usage; PACKAGE_BIN="$2"; shift 2 ;;
+		--kernel-desc) [ $# -ge 2 ] || usage; KERNEL_DESC="$2"; shift 2 ;;
+		--driver-desc) [ $# -ge 2 ] || usage; DRIVER_DESC="$2"; shift 2 ;;
 		-h|--help)     usage ;;
 		*)             echo "Unknown option: $1" >&2; usage ;;
 	esac
 done
+
+case "$VENDOR" in
+	*[!a-z0-9_-]*|"") echo "Error: invalid --vendor '$VENDOR'" >&2; exit 1 ;;
+esac
+case "$VERSION" in
+	*[!A-Za-z0-9._~-]*|"") echo "Error: invalid --version '$VERSION'" >&2; exit 1 ;;
+esac
+case "$ARCH" in
+	*[!a-z0-9_]*|"") echo "Error: invalid --arch '$ARCH'" >&2; exit 1 ;;
+esac
 
 [ -f "$KERNEL" ] || { echo "Error: --kernel '$KERNEL' not found" >&2; usage; }
 [ -f "$INITRD" ] || { echo "Error: --initrd '$INITRD' not found" >&2; usage; }

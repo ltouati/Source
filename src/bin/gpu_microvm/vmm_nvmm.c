@@ -300,8 +300,9 @@ vm_setup_intel_igd(struct microvm_state *vm, struct microvm_pt_slot *slot,
 	} else if (nvmm_pci_config_read(&vm->mach, slot->pt_handle, 0xFCU, 4,
 	    &host_asls) == 0) {
 		fprintf(stderr, "gpu_microvm: Intel IGD host ASLS=0x%08x\n", host_asls);
-		if (host_asls >= 0x10000U && host_asls != 0xFFFFFFFFU) {
-			int mem_fd = open("/dev/misc/mem", O_RDONLY);
+		if (host_asls >= 0x10000U &&
+		    host_asls <= 0xFFFFFFFFU - MICROVM_IGD_OPREGION_SIZE) {
+			int mem_fd = open("/dev/misc/mem", O_RDONLY | O_CLOEXEC);
 			if (mem_fd >= 0) {
 				opregion_buf = (uint8_t *)malloc(MICROVM_IGD_OPREGION_SIZE);
 				if (opregion_buf != NULL) {
@@ -1195,72 +1196,83 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	    vm.shm_hva != NULL) {
 		struct venus_shm_header *hdr =
 			(struct venus_shm_header *)vm.shm_hva;
-		uint32_t hst = venus_atomic_load_rlx(&hdr->host_status);
-		venus_atomic_store_rel(&hdr->host_status,
-			hst | VENUS_STATUS_HOST_SHUTDOWN);
-		venus_pci_dev_kick_guest(&vm.venus_dev);
+		if ((venus_atomic_load_acq(&hdr->guest_status)
+		    & VENUS_STATUS_GUEST_READY) != 0) {
+			uint32_t hst = venus_atomic_load_rlx(&hdr->host_status);
+			venus_atomic_store_rel(&hdr->host_status,
+				hst | VENUS_STATUS_HOST_SHUTDOWN);
+			venus_pci_dev_kick_guest(&vm.venus_dev);
 
-		struct timespec start_ts, now_ts;
-		clock_gettime(CLOCK_MONOTONIC, &start_ts);
-		uint64_t start_ms = (uint64_t)start_ts.tv_sec * 1000ULL
-			+ (uint64_t)start_ts.tv_nsec / 1000000ULL;
+			struct timespec start_ts, now_ts;
+			clock_gettime(CLOCK_MONOTONIC, &start_ts);
+			uint64_t start_ms = (uint64_t)start_ts.tv_sec * 1000ULL
+				+ (uint64_t)start_ts.tv_nsec / 1000000ULL;
+			unsigned int eintr_streak = 0;
 
-		while ((venus_atomic_load_acq(&hdr->guest_status)
-		    & VENUS_STATUS_GUEST_BLANKED) == 0) {
-			clock_gettime(CLOCK_MONOTONIC, &now_ts);
-			uint64_t now_ms = (uint64_t)now_ts.tv_sec * 1000ULL
-				+ (uint64_t)now_ts.tv_nsec / 1000000ULL;
-			if (now_ms - start_ms >= 150ULL)
-				break;
-			if (nvmm_vcpu_run(&vm.mach, &vm.vcpu) == -1) {
-				if (errno == EINTR)
-					continue;
-				break;
-			}
-			switch (vm.vcpu.exit->reason) {
-				case NVMM_VCPU_EXIT_IO:
-					if (nvmm_assist_io(&vm.mach, &vm.vcpu) == -1)
-						goto out;
+			while ((venus_atomic_load_acq(&hdr->guest_status)
+			    & VENUS_STATUS_GUEST_BLANKED) == 0) {
+				clock_gettime(CLOCK_MONOTONIC, &now_ts);
+				uint64_t now_ms = (uint64_t)now_ts.tv_sec * 1000ULL
+					+ (uint64_t)now_ts.tv_nsec / 1000000ULL;
+				if (now_ms - start_ms >= 150ULL)
 					break;
-				case NVMM_VCPU_EXIT_MEMORY:
-					if (nvmm_assist_mem(&vm.mach, &vm.vcpu) == -1)
-						goto out;
-					break;
-				case NVMM_VCPU_EXIT_RDMSR:
-					handle_rdmsr(&vm);
-					break;
-				case NVMM_VCPU_EXIT_WRMSR:
-					handle_wrmsr(&vm);
-					break;
-				case NVMM_VCPU_EXIT_HALTED: {
-					struct timespec ts;
-					clock_gettime(CLOCK_REALTIME, &ts);
-					ts.tv_nsec += 5000000L;
-					if (ts.tv_nsec >= 1000000000L) {
-						ts.tv_sec++;
-						ts.tv_nsec -= 1000000000L;
-					}
-					pthread_mutex_lock(&vm.halt_lock);
-					if (!vm.wakeup_pending)
-						pthread_cond_timedwait(&vm.halt_cond, &vm.halt_lock, &ts);
-					vm.wakeup_pending = false;
-					pthread_mutex_unlock(&vm.halt_lock);
+				if (nvmm_vcpu_run(&vm.mach, &vm.vcpu) == -1) {
+					if (errno == EINTR && ++eintr_streak < 8U)
+						continue;
 					break;
 				}
-				case NVMM_VCPU_EXIT_NONE:
-				case NVMM_VCPU_EXIT_INT_READY:
-				case NVMM_VCPU_EXIT_NMI_READY:
-				case NVMM_VCPU_EXIT_TPR_CHANGED:
-					break;
-				default:
-					goto out;
+				eintr_streak = 0;
+				switch (vm.vcpu.exit->reason) {
+					case NVMM_VCPU_EXIT_IO:
+						if (nvmm_assist_io(&vm.mach, &vm.vcpu) == -1)
+							goto out;
+						break;
+					case NVMM_VCPU_EXIT_MEMORY:
+						if (nvmm_assist_mem(&vm.mach, &vm.vcpu) == -1)
+							goto out;
+						break;
+					case NVMM_VCPU_EXIT_RDMSR:
+						handle_rdmsr(&vm);
+						break;
+					case NVMM_VCPU_EXIT_WRMSR:
+						handle_wrmsr(&vm);
+						break;
+					case NVMM_VCPU_EXIT_HALTED: {
+						struct timespec ts;
+						clock_gettime(CLOCK_REALTIME, &ts);
+						ts.tv_nsec += 5000000L;
+						if (ts.tv_nsec >= 1000000000L) {
+							ts.tv_sec++;
+							ts.tv_nsec -= 1000000000L;
+						}
+						pthread_mutex_lock(&vm.halt_lock);
+						if (!vm.wakeup_pending)
+							pthread_cond_timedwait(&vm.halt_cond, &vm.halt_lock, &ts);
+						vm.wakeup_pending = false;
+						pthread_mutex_unlock(&vm.halt_lock);
+						break;
+					}
+					case NVMM_VCPU_EXIT_NONE:
+					case NVMM_VCPU_EXIT_INT_READY:
+					case NVMM_VCPU_EXIT_NMI_READY:
+					case NVMM_VCPU_EXIT_TPR_CHANGED:
+						break;
+					default:
+						goto out;
+				}
 			}
 		}
 	}
 
 out:
 	g_vm = NULL;
-	unlink("/tmp/renku-venus.booting");
+	{
+		struct stat mst;
+		if (lstat("/tmp/renku-venus.booting", &mst) == 0 &&
+		    S_ISREG(mst.st_mode) && mst.st_uid == geteuid()) {
+			unlink("/tmp/renku-venus.booting");
+		}
+	}
 	if (vm.power_thread_started) {
 		pthread_mutex_lock(&vm.power_lock);
 		vm.power_stop = true;

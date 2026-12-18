@@ -350,6 +350,11 @@ venus_ctrl_server_thread(void *arg)
 				tv.tv_usec = 0;
 				(void)setsockopt(nfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 				pthread_mutex_lock(&dev->lock);
+				if (!dev->ctrl_running) {
+					pthread_mutex_unlock(&dev->lock);
+					close(nfd);
+					break;
+				}
 				if (dev->client_fd >= 0)
 					close(dev->client_fd);
 				dev->client_fd = nfd;
@@ -482,16 +487,18 @@ venus_pci_dev_stop_ctrl_server(struct venus_pci_dev *dev)
 	if (dev->ctrl_started) {
 		pthread_mutex_lock(&dev->lock);
 		dev->ctrl_running = false;
-		int cfd = dev->client_fd;
-		int lfd = dev->listen_fd;
+		/*
+		 * Immediately signal EOF to host clients and unblock poll/recv.
+		 * Perform shutdown() under dev->lock so ctrl_thread cannot close
+		 * and recycle client_fd concurrently.
+		 */
+		if (dev->client_fd >= 0)
+			(void)shutdown(dev->client_fd, SHUT_RDWR);
+		if (dev->listen_fd >= 0)
+			(void)shutdown(dev->listen_fd, SHUT_RDWR);
 		int wfd = dev->wake_pipe[1];
 		pthread_mutex_unlock(&dev->lock);
 
-		/* Immediately signal EOF to host clients and unblock poll/recv */
-		if (cfd >= 0)
-			(void)shutdown(cfd, SHUT_RDWR);
-		if (lfd >= 0)
-			(void)shutdown(lfd, SHUT_RDWR);
 		if (wfd >= 0) {
 			char b = 1;
 			ssize_t wn = write(wfd, &b, 1);
