@@ -620,6 +620,44 @@ venus_ring_push(struct venus_ring_view *ring,
 }
 
 /*
+ * Peek the header of the next framed message without consuming it.
+ * Returns 0 on success, VENUS_ERR_AGAIN if empty, VENUS_ERR_PROTO if corrupted.
+ */
+static inline int
+venus_ring_peek_header(const struct venus_ring_view *ring,
+	struct venus_msg_header *msg_out)
+{
+	uint32_t head, tail, avail;
+	uint32_t raw_size, framed_size;
+	struct venus_msg_header hdr;
+
+	if (ring == NULL || msg_out == NULL || !venus_is_power_of_two(ring->capacity))
+		return VENUS_ERR_INVALID;
+
+	tail = venus_atomic_load_rlx(ring->tail);
+	head = venus_atomic_load_acq(ring->head);
+	avail = head - tail;
+
+	if (avail == 0)
+		return VENUS_ERR_AGAIN;
+	if (avail > ring->capacity || avail < sizeof(struct venus_msg_header))
+		return VENUS_ERR_PROTO;
+
+	venus_ring_copy_out(ring->buf, ring->capacity, tail,
+		&hdr, (uint32_t)sizeof(hdr));
+	if (hdr.magic != VENUS_MSG_MAGIC || hdr.payload_size > VENUS_MAX_MSG_PAYLOAD)
+		return VENUS_ERR_PROTO;
+
+	raw_size = (uint32_t)sizeof(struct venus_msg_header) + hdr.payload_size;
+	framed_size = venus_align8(raw_size);
+	if (framed_size > avail || framed_size > ring->capacity)
+		return VENUS_ERR_PROTO;
+
+	*msg_out = hdr;
+	return 0;
+}
+
+/*
  * Pop one framed message from the ring.
  * Returns 0 on success, -EAGAIN if empty, -EPROTO if corrupted,
  * -ENOBUFS if payload exceeds dst_cap (does not consume the message).

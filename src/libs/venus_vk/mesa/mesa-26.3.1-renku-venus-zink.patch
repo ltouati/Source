@@ -51,18 +51,35 @@
     uint32_t newWidth, newHeight;
     ((BitmapHook *)buffer->winsysContext)->GetSize(newWidth, newHeight);
     if (buffer->newWidth != newWidth || buffer->newHeight != newHeight) {
-@@ -231,8 +246,70 @@
+@@ -220,19 +235,80 @@
+ 
+    _mesa_glthread_finish(st->ctx);
+ 
+-   struct pipe_fence_handle *new_fence = NULL;
+-   st_context_flush(st, ST_FLUSH_FRONT, &new_fence, NULL, NULL);
+-   if (hgl_surf->throttle_fence) {
+-      screen->fence_finish(screen, NULL, hgl_surf->throttle_fence,
+-                           OS_TIMEOUT_INFINITE);
+-      screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
++   // For Zink, pipe_texture_map(PIPE_MAP_READ) below implicitly flushes pending
++   // rendering and executes the readback copy in a single Vulkan submit+wait.
++   if (!(hgl_dpy->is_zink && backBuffer != NULL && buffer->winsysContext != NULL)) {
++      struct pipe_fence_handle *new_fence = NULL;
++      st_context_flush(st, ST_FLUSH_FRONT, &new_fence, NULL, NULL);
++      if (hgl_surf->throttle_fence) {
++         screen->fence_finish(screen, NULL, hgl_surf->throttle_fence,
++                              OS_TIMEOUT_INFINITE);
++         screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
++      }
++      hgl_surf->throttle_fence = new_fence;
+    }
+-   hgl_surf->throttle_fence = new_fence;
  
     // flush back buffer and swap buffers if double buffering is used
     if (backBuffer != NULL) {
 -      screen->flush_frontbuffer(screen, st->pipe, backBuffer, 0, 0,
 -                                buffer->winsysContext, 1, NULL);
 +      if (hgl_dpy->is_zink && buffer->winsysContext != NULL) {
-+         if (hgl_surf->throttle_fence) {
-+            screen->fence_finish(screen, NULL, hgl_surf->throttle_fence,
-+                                 OS_TIMEOUT_INFINITE);
-+            screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
-+         }
 +         uint32_t w = backBuffer->width0;
 +         uint32_t h = backBuffer->height0;
 +         BitmapHook *hook = (BitmapHook *)buffer->winsysContext;
@@ -124,7 +141,7 @@
        std::swap(frontBuffer, backBuffer);
        p_atomic_inc(&buffer->base.stamp);
     }
-@@ -343,7 +420,24 @@
+@@ -343,7 +419,24 @@
     disp->DriverData = (void *)hgl_dpy;
  
     struct sw_winsys *winsys = hgl_create_sw_winsys();

@@ -316,6 +316,7 @@ struct kms_state {
 	uint32_t drm_mode_blob_id;
 	bool drm_atomic_modeset_done;
 	bool drm_flip_pending;
+	uint64_t drm_flip_submit_ns;
 	uint64_t last_vblank_ns;
 	uint64_t vblank_seq;
 
@@ -811,10 +812,23 @@ guestd_kms_init(struct guestd_state *g)
 	g->kms = k;
 }
 
+static void kms_drain_drm_events(struct kms_state *k, int timeout_ms);
+
 static inline bool
-kms_drm_flip_pending(const struct kms_state *k)
+kms_drm_flip_pending(struct kms_state *k)
 {
-	return k != NULL && k->drm_flip_pending;
+	if (k == NULL || !k->drm_flip_pending)
+		return false;
+	if (k->drm_flip_submit_ns != 0) {
+		uint64_t now = monotonic_ns();
+		if (now >= k->drm_flip_submit_ns &&
+		    now - k->drm_flip_submit_ns >= 50ULL * 1000000ULL) {
+			kms_drain_drm_events(k, 0);
+			k->drm_flip_pending = false;
+			return false;
+		}
+	}
+	return true;
 }
 
 static inline int
@@ -1229,6 +1243,7 @@ kms_drm_flip_fb(struct kms_state *k, uint32_t fb_id, bool want_vsync)
 				 * hardware VSync paced, zero tearing, zero stalls).
 				 */
 				k->drm_flip_pending = true;
+				k->drm_flip_submit_ns = monotonic_ns();
 				(void)want_vsync;
 			}
 			if (was_initial && k->cursor_visible && k->cursor_w > 0 && k->cursor_h > 0)
@@ -1262,6 +1277,7 @@ legacy_flip:
 			KMS_DRM_MODE_PAGE_FLIP_EVENT, NULL);
 		if (rc == 0) {
 			k->drm_flip_pending = true;
+			k->drm_flip_submit_ns = monotonic_ns();
 			(void)want_vsync;
 			return true;
 		}

@@ -7,7 +7,7 @@
  *
  * Bridges upstream Mesa's Venus Vulkan ICD directly onto RenkuOS's
  * libvenus_transport.so BAR4 isolated shared-memory transport (zero-copy
- * shmem rings/replies/feedback + coherent HOST3D BO synchronization +
+ * shmem rings/replies/feedback + dirty-page coherent HOST3D BO sync +
  * timeline fence waits) without requiring Linux libdrm or virtio-gpu.
  */
 
@@ -46,7 +46,9 @@ struct renku_bo {
 	struct vn_renderer_bo base;
 	struct renku_vn_bo rbo;
 	uint32_t blob_flags;
+	VkMemoryPropertyFlags mem_flags;
 	bool mapped;
+	uint8_t *shadow;
 	struct list_head mapped_head;
 };
 
@@ -67,6 +69,8 @@ struct renku_renderer {
 	struct vn_renderer_shmem_cache shmem_cache;
 
 	struct list_head mapped_bos;
+	uint64_t gpu_submit_seq;
+	uint64_t gpu_synced_seq;
 
 	/* Reusable scratch shmem for oversized (> inline) submit_cs batches */
 	struct renku_vn_shmem scratch_cs;
@@ -84,7 +88,7 @@ static uint32_t
 renku_timeout_ns_to_ms(uint64_t timeout_ns)
 {
 	if (timeout_ns == 0)
-		return 0;
+		return 1; /* Avoid venus_client_wait_fence(0) -> 10s default */
 	if (timeout_ns == UINT64_MAX)
 		return RENKU_DEFAULT_TIMEOUT_MS;
 	uint64_t ms = (timeout_ns + 999999ULL) / 1000000ULL;
@@ -96,15 +100,70 @@ renku_timeout_ns_to_ms(uint64_t timeout_ns)
 }
 
 static void
+renku_sync_bo_to_device_dirty_locked(struct renku_renderer *renku,
+	struct renku_bo *bo)
+{
+	const size_t total = bo->base.mmap_size;
+	const uint8_t *src = (const uint8_t *)bo->base.mmap_ptr;
+	if (total == 0 || src == NULL)
+		return;
+
+	if (bo->shadow == NULL) {
+		(void)renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+			VENUS_BLOB_SYNC_TO_DEVICE, 0, total);
+		return;
+	}
+
+	size_t off = 0;
+	while (off < total) {
+		size_t chunk = total - off;
+		if (chunk > RENKU_PAGE_SIZE)
+			chunk = RENKU_PAGE_SIZE;
+		if (memcmp(src + off, bo->shadow + off, chunk) == 0) {
+			off += chunk;
+			continue;
+		}
+		size_t run_start = off;
+		off += chunk;
+		while (off < total) {
+			size_t c2 = total - off;
+			if (c2 > RENKU_PAGE_SIZE)
+				c2 = RENKU_PAGE_SIZE;
+			if (memcmp(src + off, bo->shadow + off, c2) == 0)
+				break;
+			off += c2;
+		}
+		size_t run_len = off - run_start;
+		if (renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+				VENUS_BLOB_SYNC_TO_DEVICE, run_start, run_len) == 0) {
+			memcpy(bo->shadow + run_start, src + run_start, run_len);
+		}
+	}
+}
+
+static void
 renku_sync_mapped_bos_locked(struct renku_renderer *renku, bool to_device)
 {
-	const uint32_t dir = to_device
-		? VENUS_BLOB_SYNC_TO_DEVICE : VENUS_BLOB_SYNC_FROM_DEVICE;
-	list_for_each_entry(struct renku_bo, bo, &renku->mapped_bos, mapped_head) {
-		if (bo->base.mmap_size > 0) {
-			(void)renku_vn_winsys_bo_sync(renku->ws, &bo->rbo, dir,
-				0, bo->base.mmap_size);
+	if (to_device) {
+		renku->gpu_submit_seq++;
+		list_for_each_entry(struct renku_bo, bo, &renku->mapped_bos,
+				mapped_head) {
+			renku_sync_bo_to_device_dirty_locked(renku, bo);
 		}
+	} else {
+		list_for_each_entry(struct renku_bo, bo, &renku->mapped_bos,
+				mapped_head) {
+			if (bo->base.mmap_size > 0 && bo->base.mmap_ptr != NULL) {
+				if (renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+						VENUS_BLOB_SYNC_FROM_DEVICE, 0,
+						bo->base.mmap_size) == 0 &&
+				    bo->shadow != NULL) {
+					memcpy(bo->shadow, bo->base.mmap_ptr,
+						bo->base.mmap_size);
+				}
+			}
+		}
+		renku->gpu_synced_seq = renku->gpu_submit_seq;
 	}
 }
 
@@ -126,8 +185,13 @@ renku_submit_batch_locked(struct renku_renderer *renku,
 	if (batch == NULL)
 		return VK_SUCCESS;
 
-	renku_sync_mapped_bos_locked(renku, true);
-
+	/*
+	 * Do NOT sync mapped BOs TO_DEVICE here: ring_idx==0 protocol notifies
+	 * and vn_ring_submit_roundtrip() run *after* GPU work has already been
+	 * submitted, so pushing host BO copies here would clobber GPU-written
+	 * readback/staging buffers. Host->device coherency is flushed right
+	 * before GPU execution in vn_QueueSubmit / vn_QueueSubmit2.
+	 */
 	const bool want_fence = (batch->sync_count > 0);
 	const bool wait_reply = (!want_fence && batch->ring_idx == 0);
 	uint64_t fence_id = 0;
@@ -234,7 +298,7 @@ renku_sync_read(struct vn_renderer *renderer,
 	struct renku_sync *sync = (struct renku_sync *)_sync;
 	mtx_lock(&renku->lock);
 	if (sync->pending_fence != 0) {
-		int rc = renku_vn_winsys_wait_fence(renku->ws, sync->pending_fence, 0);
+		int rc = renku_vn_winsys_wait_fence(renku->ws, sync->pending_fence, 1);
 		if (rc == 0) {
 			if (sync->pending_value > sync->value)
 				sync->value = sync->pending_value;
@@ -320,7 +384,9 @@ renku_bo_create_from_device_memory(struct vn_renderer *renderer,
 	bo->base.mmap_size = (size_t)size;
 	bo->base.mmap_ptr = NULL;
 	bo->blob_flags = blob_flags;
+	bo->mem_flags = flags;
 	bo->mapped = false;
+	bo->shadow = NULL;
 	list_inithead(&bo->mapped_head);
 
 	*out_bo = &bo->base;
@@ -338,6 +404,8 @@ renku_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
 		list_del(&bo->mapped_head);
 		bo->mapped = false;
 	}
+	free(bo->shadow);
+	bo->shadow = NULL;
 	renku_vn_winsys_bo_destroy(renku->ws, &bo->rbo);
 	mtx_unlock(&renku->lock);
 
@@ -374,6 +442,11 @@ renku_bo_map(struct vn_renderer *renderer, struct vn_renderer_bo *_bo,
 		if (bo->base.mmap_size > 0) {
 			(void)renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
 				VENUS_BLOB_SYNC_FROM_DEVICE, 0, bo->base.mmap_size);
+			bo->shadow = malloc(bo->base.mmap_size);
+			if (bo->shadow != NULL) {
+				memcpy(bo->shadow, bo->base.mmap_ptr,
+					bo->base.mmap_size);
+			}
 		}
 	}
 	mtx_unlock(&renku->lock);
@@ -395,8 +468,12 @@ renku_bo_flush(struct vn_renderer *renderer, struct vn_renderer_bo *_bo,
 		return;
 
 	mtx_lock(&renku->lock);
-	(void)renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
-		VENUS_BLOB_SYNC_TO_DEVICE, offset, size);
+	if (renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+			VENUS_BLOB_SYNC_TO_DEVICE, offset, size) == 0 &&
+	    bo->shadow != NULL && bo->base.mmap_ptr != NULL) {
+		memcpy(bo->shadow + offset,
+			(const uint8_t *)bo->base.mmap_ptr + offset, (size_t)size);
+	}
 	mtx_unlock(&renku->lock);
 }
 
@@ -414,8 +491,12 @@ renku_bo_invalidate(struct vn_renderer *renderer, struct vn_renderer_bo *_bo,
 		return;
 
 	mtx_lock(&renku->lock);
-	(void)renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
-		VENUS_BLOB_SYNC_FROM_DEVICE, offset, size);
+	if (renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+			VENUS_BLOB_SYNC_FROM_DEVICE, offset, size) == 0 &&
+	    bo->shadow != NULL && bo->base.mmap_ptr != NULL) {
+		memcpy(bo->shadow + offset,
+			(const uint8_t *)bo->base.mmap_ptr + offset, (size_t)size);
+	}
 	mtx_unlock(&renku->lock);
 }
 
@@ -563,7 +644,8 @@ renku_wait(struct vn_renderer *renderer, const struct vn_renderer_wait *wait)
 		return VK_TIMEOUT;
 	}
 
-	renku_sync_mapped_bos_locked(renku, false);
+	if (renku->gpu_synced_seq < renku->gpu_submit_seq)
+		renku_sync_mapped_bos_locked(renku, false);
 	mtx_unlock(&renku->lock);
 	return VK_SUCCESS;
 }
