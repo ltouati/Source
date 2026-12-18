@@ -1852,6 +1852,7 @@ guestd_handle_kms_get_config(struct guestd_state *g, const struct venus_msg_head
 
 	struct venus_msg_header rsp_hdr;
 	memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+	g->kms->cfg.vram_composite_active = g->vk_ready ? 1U : 0U;
 	rsp_hdr.opcode = VENUS_RSP_KMS_GET_CONFIG;
 	rsp_hdr.request_id = req->request_id;
 	rsp_hdr.ctx_id = req->ctx_id;
@@ -2232,8 +2233,9 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 				vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 
-				if (flip_slot->border_dirty &&
-				    (vp_x > 0 || vp_y > 0 || vp_w < k->dmabuf_w || vp_h < k->dmabuf_h) &&
+				if ((!flip_slot->initialized ||
+				     (flip_slot->border_dirty &&
+				      (vp_x > 0 || vp_y > 0 || vp_w < k->dmabuf_w || vp_h < k->dmabuf_h))) &&
 				    vk->CmdClearColorImage != NULL) {
 					union VkClearColorValue black;
 					memset(&black, 0, sizeof(black));
