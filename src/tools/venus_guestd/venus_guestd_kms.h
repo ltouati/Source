@@ -447,6 +447,32 @@ guestd_kms_init(struct guestd_state *g)
 }
 
 static void
+kms_blank_for_shutdown(struct kms_state *k)
+{
+	if (k == NULL)
+		return;
+	/* Turn off panel backlight first so display goes cleanly black */
+	if (k->backlight_path[0] != '\0') {
+		int bfd = open(k->backlight_path, O_WRONLY | O_CLOEXEC);
+		if (bfd >= 0) {
+			ssize_t wn = write(bfd, "0\n", 2);
+			(void)wn;
+			close(bfd);
+		}
+	}
+	/* Disable hardware cursor and CRTC scanout so GPU stops display DMA */
+	if (k->drm_active && k->drm_fd >= 0 && k->drm_crtc_id != 0) {
+		if (k->fn_set_cursor != NULL)
+			(void)k->fn_set_cursor(k->drm_fd, k->drm_crtc_id, 0, 0, 0);
+		if (k->fn_set_crtc != NULL) {
+			(void)k->fn_set_crtc(k->drm_fd, k->drm_crtc_id, 0, 0, 0,
+				NULL, 0, NULL);
+			k->drm_crtc_set = false;
+		}
+	}
+}
+
+static void
 kms_destroy_vk_resources(struct guestd_state *g, struct kms_state *k)
 {
 	struct vk_funcs *vk = &g->vk;

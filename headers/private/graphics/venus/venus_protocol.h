@@ -111,6 +111,8 @@ venus_strerror(int status)
 #define VENUS_STATUS_GUEST_READY	(1U << 1)
 #define VENUS_STATUS_ERROR		(1U << 2)
 #define VENUS_STATUS_RESET		(1U << 3)
+#define VENUS_STATUS_HOST_SHUTDOWN	(1U << 4)
+#define VENUS_STATUS_GUEST_BLANKED	(1U << 5)
 
 #define VENUS_IRQ_H2G_RING		(1U << 0)
 

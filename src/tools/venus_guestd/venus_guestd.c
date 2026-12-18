@@ -3079,6 +3079,17 @@ run_event_loop(struct guestd_state *g)
 		bool did_work = false;
 		struct venus_msg_header req;
 
+		if ((venus_atomic_load_acq(&g->hdr->host_status)
+		    & VENUS_STATUS_HOST_SHUTDOWN) != 0) {
+			kms_blank_for_shutdown(g->kms);
+			venus_atomic_store_rel(&g->hdr->guest_status,
+				venus_atomic_load_rlx(&g->hdr->guest_status)
+				| VENUS_STATUS_GUEST_BLANKED);
+			if (!g->loopback && g->bar0 != NULL)
+				g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
+			break;
+		}
+
 		while (venus_ring_pop(&g->h2g, &req, payload, sizeof(payload)) == 0) {
 			handle_command(g, &req, payload);
 			did_work = true;
