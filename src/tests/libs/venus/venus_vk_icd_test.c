@@ -683,26 +683,65 @@ test_mesa_winsys_bridge(const char *sock_path)
 		"renku_vn_winsys_open failed");
 	CHECK(ws->vulkan_device_name[0] != '\0', "winsys vulkan_device_name empty");
 
-	uint8_t capset[256];
+	uint32_t capset[64];
+	memset(capset, 0, sizeof(capset));
 	size_t cap_size = 0;
 	CHECK(renku_vn_winsys_get_capset(ws, 0, capset, sizeof(capset), &cap_size) == 0,
 		"renku_vn_winsys_get_capset failed");
+	CHECK(cap_size >= 32 && capset[0] == 1U, "invalid Venus wire_format_version in capset");
+	if (renku_vn_winsys_has_virgl_venus(ws)) {
+		CHECK(cap_size >= 160, "expected real virglrenderer Venus capset (>=160 bytes)");
+		CHECK(capset[4] == 1U, "expected supports_blob_id_0 == 1");
+	}
 
 	struct renku_vn_shmem shmem;
 	CHECK(renku_vn_winsys_shmem_create(ws, 16384, &shmem) == 0 && shmem.mmap_ptr != NULL,
 		"renku_vn_winsys_shmem_create failed");
 	memset(shmem.mmap_ptr, 0xA5, 4096);
 
+	/* blob_id=0 GUEST shmem BO + map_info + sync */
 	struct renku_vn_bo bo;
-	CHECK(renku_vn_winsys_bo_create(ws, 1, 65536, VENUS_BLOB_FLAG_MAPPABLE, &bo) == 0
-		&& bo.mmap_ptr != NULL, "renku_vn_winsys_bo_create failed");
+	CHECK(renku_vn_winsys_bo_create(ws, 0, 65536,
+		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE, &bo) == 0
+		&& bo.mmap_ptr != NULL, "renku_vn_winsys_bo_create(blob_id=0) failed");
 	memset(bo.mmap_ptr, 0x5A, 4096);
 
+	struct venus_rsp_blob_map_info minfo;
+	memset(&minfo, 0, sizeof(minfo));
+	CHECK(renku_vn_winsys_bo_get_map_info(ws, &bo, &minfo) == 0,
+		"renku_vn_winsys_bo_get_map_info failed");
+	CHECK(minfo.resource_id == bo.res_id && minfo.mapped_size >= 65536,
+		"unexpected blob map info");
+	CHECK(renku_vn_winsys_bo_sync(ws, &bo, VENUS_BLOB_SYNC_TO_DEVICE, 0, 4096) == 0,
+		"renku_vn_winsys_bo_sync(TO_DEVICE) failed");
+	CHECK(renku_vn_winsys_bo_sync(ws, &bo, VENUS_BLOB_SYNC_FROM_DEVICE, 0, 4096) == 0,
+		"renku_vn_winsys_bo_sync(FROM_DEVICE) failed");
+
+	/* When real virglrenderer Venus is active, unknown HOST3D blob_id must be rejected */
+	if (renku_vn_winsys_has_virgl_venus(ws)) {
+		struct renku_vn_bo bad_bo;
+		CHECK(renku_vn_winsys_bo_create(ws, 999999ULL, 4096,
+			VENUS_BLOB_FLAG_MAPPABLE, &bad_bo) < 0,
+			"virglrenderer Venus must reject unallocated HOST3D blob_id");
+	}
+
+	/* Concurrent second virglrenderer Venus winsys client (isolated channel) */
+	struct renku_vn_winsys *ws2 = NULL;
+	CHECK(renku_vn_winsys_open(sock_path, "zink-test-2", &ws2) == 0 && ws2 != NULL,
+		"second concurrent renku_vn_winsys_open failed");
+	struct renku_vn_shmem shmem2;
+	CHECK(renku_vn_winsys_shmem_create(ws2, 8192, &shmem2) == 0 && shmem2.mmap_ptr != NULL,
+		"second concurrent renku_vn_winsys_shmem_create failed");
+	renku_vn_winsys_shmem_destroy(ws2, &shmem2);
+	renku_vn_winsys_close(ws2);
+
+	uint32_t has_virgl = renku_vn_winsys_has_virgl_venus(ws) ? 1U : 0U;
+	uint32_t has_video = renku_vn_winsys_has_video_decode(ws) ? 1U : 0U;
 	renku_vn_winsys_bo_destroy(ws, &bo);
 	renku_vn_winsys_shmem_destroy(ws, &shmem);
 	renku_vn_winsys_close(ws);
-	printf("  [PASS] Mesa winsys adapter (capset=%zu bytes, shmem+BO zero-copy OK)\n",
-		cap_size);
+	printf("  [PASS] Mesa winsys adapter (virgl_venus=%u, video=%u, capset=%zu bytes, 2x isolated ctx OK)\n",
+		has_virgl, has_video, cap_size);
 	return 0;
 }
 

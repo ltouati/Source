@@ -134,6 +134,7 @@ venus_strerror(int status)
 #define VENUS_FEAT_VRAM_COMPOSITE	(1U << 10) /* Mode-B zero-readback VRAM composite */
 #define VENUS_FEAT_SUSPEND_RESUME	(1U << 11) /* Host S3/S0ix quiesce/resume */
 #define VENUS_FEAT_MULTI_CLIENT		(1U << 12) /* Per-client isolated SHM channels */
+#define VENUS_FEAT_VIDEO_DECODE		(1U << 13) /* VK_KHR_video_decode_queue */
 
 /* Multi-Client Channel & BAR4 Aperture Constants */
 #define VENUS_MAX_CHANNELS		16U	/* ch 0 = KMS_REALTIME, 1..15 = clients */
@@ -190,6 +191,9 @@ enum venus_opcode {
 	VENUS_CMD_KMS_PRESENT_FRAME	= 0x0010,
 	VENUS_CMD_KMS_SET_CURSOR	= 0x0011,
 	VENUS_CMD_POWER_STATE		= 0x0012,
+	VENUS_CMD_BLOB_SYNC		= 0x0013,
+	VENUS_CMD_BLOB_GET_MAP_INFO	= 0x0014,
+	VENUS_CMD_BLOB_EXPORT_SCANOUT	= 0x0015,
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -202,6 +206,8 @@ enum venus_opcode {
 	VENUS_RSP_KMS_GET_CONFIG	= 0x800E,
 	VENUS_RSP_KMS_PRESENT_FRAME	= 0x8010,
 	VENUS_RSP_POWER_STATE		= 0x8012,
+	VENUS_RSP_BLOB_GET_MAP_INFO	= 0x8014,
+	VENUS_RSP_BLOB_EXPORT_SCANOUT	= 0x8015,
 
 	VENUS_EVT_FENCE_SIGNAL		= 0x9001,
 	VENUS_EVT_GUEST_SHUTDOWN	= 0x9002,
@@ -290,6 +296,9 @@ struct venus_rsp_get_capset {
 VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_get_capset) == 1040,
 	"venus_rsp_get_capset size mismatch");
 
+/* Context Creation Flags (venus_cmd_ctx_create.flags) */
+#define VENUS_CTX_FLAG_VIRGL_VENUS	(1U << 0) /* Route ctx/blobs/CS to virglrenderer Venus */
+
 struct venus_cmd_ctx_create {
 	uint32_t ctx_id;
 	uint32_t capset_id;
@@ -325,6 +334,51 @@ struct venus_cmd_blob_op {
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_op) == 8,
 	"venus_cmd_blob_op size mismatch");
+
+#define VENUS_BLOB_SYNC_TO_DEVICE	1U
+#define VENUS_BLOB_SYNC_FROM_DEVICE	2U
+
+#define VENUS_MAP_CACHE_NONE		0U
+#define VENUS_MAP_CACHE_CACHED		1U
+#define VENUS_MAP_CACHE_UNCACHED	2U
+#define VENUS_MAP_CACHE_WC		3U
+
+struct venus_cmd_blob_sync {
+	uint32_t resource_id;
+	uint32_t direction;	/* VENUS_BLOB_SYNC_{TO,FROM}_DEVICE */
+	uint64_t offset;	/* Byte offset inside blob */
+	uint64_t size;		/* Byte length to sync */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_sync) == 24,
+	"venus_cmd_blob_sync size mismatch");
+
+struct venus_rsp_blob_map_info {
+	uint32_t resource_id;
+	uint32_t map_info;	/* VENUS_MAP_CACHE_* */
+	uint64_t mapped_size;	/* 0 if unmapped */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_blob_map_info) == 16,
+	"venus_rsp_blob_map_info size mismatch");
+
+struct venus_cmd_blob_export_scanout {
+	uint32_t resource_id;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t drm_format;
+	uint32_t flags;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_export_scanout) == 24,
+	"venus_cmd_blob_export_scanout size mismatch");
+
+struct venus_rsp_blob_export_scanout {
+	uint32_t resource_id;
+	uint32_t scanout_token;
+	uint32_t fd_type;	/* 1=DMABUF, 2=OPAQUE, 3=SHM */
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_blob_export_scanout) == 16,
+	"venus_rsp_blob_export_scanout size mismatch");
 
 /*
  * Submit a Venus command stream.
