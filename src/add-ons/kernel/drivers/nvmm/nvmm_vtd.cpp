@@ -55,6 +55,8 @@ struct vtd_unit {
 };
 
 struct nvmm_vtd_domain {
+	bool is_amdvi;
+	struct nvmm_amdvi_domain *amdvi_dom;
 	uint16_t domain_id;
 	mutex lock;
 	struct vtd_page_pool pool;
@@ -64,6 +66,7 @@ struct nvmm_vtd_domain {
 static mutex sVtdLock = MUTEX_INITIALIZER("nvmm_vtd");
 static bool sVtdInitialized = false;
 static bool sVtdAvailable = false;
+static bool sUseAmdvi = false;
 static struct vtd_dmar_info sDmarInfo;
 static struct vtd_unit sUnits[VTD_DMAR_MAX_DRHD];
 static uint32_t sUnitCount = 0;
@@ -441,7 +444,11 @@ nvmm_vtd_init(void)
 	status_t st = acpi->get_table("DMAR", 0, &dmarTable);
 	put_module(B_ACPI_MODULE_NAME);
 	if (st != B_OK || dmarTable == NULL) {
-		dprintf("nvmm_vtd: no ACPI DMAR table found; VT-d disabled\n");
+		dprintf("nvmm_vtd: no ACPI DMAR table found; probing AMD-Vi IVRS\n");
+		mutex_unlock(&sVtdLock);
+		nvmm_amdvi_init();
+		mutex_lock(&sVtdLock);
+		sUseAmdvi = nvmm_amdvi_is_available();
 		mutex_unlock(&sVtdLock);
 		return 0;
 	}
@@ -450,7 +457,11 @@ nvmm_vtd_init(void)
 	uint32_t tableLen = vtd_rd32((const uint8_t *)dmarTable + 4);
 	if (tableLen < 48 || tableLen > 65536 ||
 	    vtd_parse_dmar(dmarTable, tableLen, &sDmarInfo) != 0) {
-		dprintf("nvmm_vtd: invalid ACPI DMAR table\n");
+		dprintf("nvmm_vtd: invalid ACPI DMAR table; probing AMD-Vi IVRS\n");
+		mutex_unlock(&sVtdLock);
+		nvmm_amdvi_init();
+		mutex_lock(&sVtdLock);
+		sUseAmdvi = nvmm_amdvi_is_available();
 		mutex_unlock(&sVtdLock);
 		return 0;
 	}
@@ -530,9 +541,17 @@ nvmm_vtd_init(void)
 	}
 
 	sVtdAvailable = (sUnitCount > 0);
-	dprintf("nvmm_vtd: discovered %u Intel VT-d DRHD unit(s) (HAW=%u bits)\n",
-		sUnitCount, sDmarInfo.host_addr_width);
-	mutex_unlock(&sVtdLock);
+	if (sVtdAvailable) {
+		dprintf("nvmm_vtd: discovered %u Intel VT-d DRHD unit(s) (HAW=%u bits)\n",
+			sUnitCount, sDmarInfo.host_addr_width);
+		mutex_unlock(&sVtdLock);
+	} else {
+		mutex_unlock(&sVtdLock);
+		nvmm_amdvi_init();
+		mutex_lock(&sVtdLock);
+		sUseAmdvi = nvmm_amdvi_is_available();
+		mutex_unlock(&sVtdLock);
+	}
 	return 0;
 }
 
@@ -541,6 +560,8 @@ extern "C" void
 nvmm_vtd_fini(void)
 {
 	mutex_lock(&sVtdLock);
+	bool useAmdvi = sUseAmdvi;
+	sUseAmdvi = false;
 	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
 		struct vtd_unit *u = &sUnits[i];
 		if (!u->present)
@@ -573,6 +594,9 @@ nvmm_vtd_fini(void)
 	sVtdAvailable = false;
 	sVtdInitialized = false;
 	mutex_unlock(&sVtdLock);
+
+	if (useAmdvi)
+		nvmm_amdvi_fini();
 }
 
 
@@ -581,7 +605,12 @@ nvmm_vtd_get_info(struct nvmm_ioc_iommu_info *info)
 {
 	memset(info, 0, sizeof(*info));
 	mutex_lock(&sVtdLock);
-	info->available = sVtdAvailable ? 1U : 0U;
+	if (sUseAmdvi) {
+		mutex_unlock(&sVtdLock);
+		nvmm_amdvi_get_info(info);
+		return;
+	}
+	info->available = sVtdAvailable ? NVMM_IOMMU_INTEL_VTD : NVMM_IOMMU_NONE;
 	info->drhd_count = sUnitCount;
 	info->host_addr_width = sDmarInfo.host_addr_width;
 	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
@@ -606,6 +635,22 @@ extern "C" struct nvmm_vtd_domain *
 nvmm_vtd_domain_create(uint16_t domain_id)
 {
 	mutex_lock(&sVtdLock);
+	if (sUseAmdvi) {
+		mutex_unlock(&sVtdLock);
+		struct nvmm_amdvi_domain *adom = nvmm_amdvi_domain_create(domain_id);
+		if (adom == NULL)
+			return NULL;
+		struct nvmm_vtd_domain *dom = (struct nvmm_vtd_domain *)calloc(1,
+			sizeof(*dom));
+		if (dom == NULL) {
+			nvmm_amdvi_domain_destroy(adom);
+			return NULL;
+		}
+		dom->is_amdvi = true;
+		dom->amdvi_dom = adom;
+		dom->domain_id = domain_id;
+		return dom;
+	}
 	if (!sVtdAvailable) {
 		mutex_unlock(&sVtdLock);
 		return NULL;
@@ -665,6 +710,11 @@ nvmm_vtd_domain_destroy(struct nvmm_vtd_domain *dom)
 {
 	if (dom == NULL)
 		return;
+	if (dom->is_amdvi) {
+		nvmm_amdvi_domain_destroy(dom->amdvi_dom);
+		free(dom);
+		return;
+	}
 	mutex_lock(&dom->lock);
 	vtd_slpt_destroy(&dom->slpt);
 	free(dom->pool.slots);
@@ -681,6 +731,10 @@ nvmm_vtd_domain_map_page(struct nvmm_vtd_domain *dom, gpaddr_t gpa,
 {
 	if (dom == NULL)
 		return EINVAL;
+	if (dom->is_amdvi) {
+		return nvmm_amdvi_domain_map_page(dom->amdvi_dom, gpa, hpa,
+			read_ok, write_ok);
+	}
 	mutex_lock(&dom->lock);
 	int rc = vtd_slpt_map_page(&dom->slpt, (uint64_t)gpa, (uint64_t)hpa,
 		read_ok, write_ok);
@@ -694,6 +748,8 @@ nvmm_vtd_domain_unmap_page(struct nvmm_vtd_domain *dom, gpaddr_t gpa)
 {
 	if (dom == NULL)
 		return EINVAL;
+	if (dom->is_amdvi)
+		return nvmm_amdvi_domain_unmap_page(dom->amdvi_dom, gpa);
 	mutex_lock(&dom->lock);
 	int rc = vtd_slpt_unmap_page(&dom->slpt, (uint64_t)gpa);
 	mutex_unlock(&dom->lock);
@@ -706,6 +762,10 @@ nvmm_vtd_domain_flush(struct nvmm_vtd_domain *dom)
 {
 	if (dom == NULL)
 		return;
+	if (dom->is_amdvi) {
+		nvmm_amdvi_domain_flush(dom->amdvi_dom);
+		return;
+	}
 	mutex_lock(&sVtdLock);
 	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
 		if (sUnits[i].present && sUnits[i].translation_enabled) {
@@ -723,6 +783,8 @@ nvmm_vtd_attach_device(struct nvmm_vtd_domain *dom, uint16_t segment,
 {
 	if (dom == NULL)
 		return EINVAL;
+	if (dom->is_amdvi)
+		return nvmm_amdvi_attach_device(dom->amdvi_dom, segment, bus, dev, func);
 
 	mutex_lock(&sVtdLock);
 	if (!sVtdAvailable) {
@@ -802,6 +864,8 @@ nvmm_vtd_detach_device(struct nvmm_vtd_domain *dom, uint16_t segment,
 {
 	if (dom == NULL)
 		return EINVAL;
+	if (dom->is_amdvi)
+		return nvmm_amdvi_detach_device(dom->amdvi_dom, segment, bus, dev, func);
 
 	mutex_lock(&sVtdLock);
 	int unitIdx = vtd_find_drhd_for_device(&sDmarInfo, segment, bus, dev, func);

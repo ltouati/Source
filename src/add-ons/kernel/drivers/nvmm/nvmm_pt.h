@@ -20,9 +20,10 @@ extern "C" {
 #endif
 
 struct nvmm_vtd_domain;
+struct nvmm_amdvi_domain;
 struct nvmm_pt_state;
 
-/* Intel VT-d IOMMU subsystem hooks (nvmm_vtd.cpp) */
+/* Intel VT-d / unified IOMMU subsystem hooks (nvmm_vtd.cpp) */
 int nvmm_vtd_init(void);
 void nvmm_vtd_fini(void);
 void nvmm_vtd_get_info(struct nvmm_ioc_iommu_info *info);
@@ -38,6 +39,25 @@ void nvmm_vtd_domain_flush(struct nvmm_vtd_domain *domain);
 int nvmm_vtd_attach_device(struct nvmm_vtd_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
 int nvmm_vtd_detach_device(struct nvmm_vtd_domain *domain,
+	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
+
+/* AMD-Vi (IVRS) IOMMU subsystem hooks (nvmm_amdvi.cpp) */
+int nvmm_amdvi_init(void);
+void nvmm_amdvi_fini(void);
+bool nvmm_amdvi_is_available(void);
+void nvmm_amdvi_get_info(struct nvmm_ioc_iommu_info *info);
+
+struct nvmm_amdvi_domain *nvmm_amdvi_domain_create(uint16_t domain_id);
+void nvmm_amdvi_domain_destroy(struct nvmm_amdvi_domain *domain);
+
+int nvmm_amdvi_domain_map_page(struct nvmm_amdvi_domain *domain,
+	gpaddr_t gpa, paddr_t hpa, bool read_ok, bool write_ok);
+int nvmm_amdvi_domain_unmap_page(struct nvmm_amdvi_domain *domain, gpaddr_t gpa);
+void nvmm_amdvi_domain_flush(struct nvmm_amdvi_domain *domain);
+
+int nvmm_amdvi_attach_device(struct nvmm_amdvi_domain *domain,
+	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
+int nvmm_amdvi_detach_device(struct nvmm_amdvi_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
 
 /* Direct physical MMIO BAR mapping & crash-safe page pinning (nvmm_haiku.cpp) */
