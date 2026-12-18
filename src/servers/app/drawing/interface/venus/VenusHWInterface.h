@@ -13,6 +13,7 @@
 
 
 #include "HWInterface.h"
+#include "MallocBuffer.h"
 #include "VenusBuffer.h"
 
 #include <AutoDeleter.h>
@@ -34,6 +35,7 @@ public:
 	virtual	status_t			SetMode(const display_mode& mode);
 	virtual	void				GetMode(display_mode* mode);
 	virtual	status_t			GetPreferredMode(display_mode* mode);
+	virtual	status_t			SetRotation(int32 degrees);
 
 	virtual	status_t			GetDeviceInfo(accelerant_device_info* info);
 	virtual	status_t			GetModeList(display_mode** _modeList,
@@ -91,6 +93,9 @@ private:
 			status_t			_AllocateDesktopSurface(uint32 width,
 									uint32 height);
 			void				_FreeDesktopSurface();
+			status_t			_UpdateBackBuffer();
+			status_t			_PresentRotatedFrame(const BRect& frame,
+									bool vsync);
 			status_t			_PresentDirtyRect(int32 x, int32 y,
 									uint32 w, uint32 h, bool vsync);
 			status_t			_PresentWithOptionalCursor(int32 x, int32 y,
@@ -109,6 +114,7 @@ private:
 			struct venus_blob	fDesktopBlob;
 			struct venus_blob	fCursorBlob;
 			VenusBuffer			fFrontBuffer;
+			ObjectDeleter<MallocBuffer> fBackBuffer;
 			display_mode		fDisplayMode;
 			uint32				fDPMSState;
 			float				fBrightness;
