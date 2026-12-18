@@ -124,6 +124,14 @@ test_ring_basic_and_wraparound(void)
 		assert(venus_ring_push(&host_h2g, &msg, tx, plen, &need_notify) == VENUS_OK);
 		assert(need_notify == ((i & 1U) != 0));
 
+		/* Peek must inspect header without consuming */
+		struct venus_msg_header peek_hdr;
+		memset(&peek_hdr, 0, sizeof(peek_hdr));
+		assert(venus_ring_peek_header(&guest_h2g, &peek_hdr) == VENUS_OK);
+		assert(peek_hdr.opcode == VENUS_CMD_PING);
+		assert(peek_hdr.request_id == i + 1ULL);
+		assert(peek_hdr.payload_size == plen);
+
 		/* Undersized dst_cap must fail with VENUS_ERR_NOBUFS without consuming */
 		if (plen > 1) {
 			assert(venus_ring_pop(&guest_h2g, &out_hdr, rx_buf, plen - 1)
@@ -135,6 +143,12 @@ test_ring_basic_and_wraparound(void)
 		assert(out_hdr.request_id == i + 1ULL);
 		assert(out_hdr.payload_size == plen);
 		assert(memcmp(tx, rx_buf, plen) == 0);
+	}
+
+	/* Empty ring peek must return VENUS_ERR_AGAIN */
+	{
+		struct venus_msg_header empty_hdr;
+		assert(venus_ring_peek_header(&guest_h2g, &empty_hdr) == VENUS_ERR_AGAIN);
 	}
 
 	/* Fill ring until VENUS_ERR_AGAIN */

@@ -4103,6 +4103,26 @@ poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 
 
 static bool
+guestd_ch0_deferred_for_vblank(struct guestd_state *g)
+{
+	if (g->kms == NULL || !kms_drm_flip_pending(g->kms))
+		return false;
+	if (!g->channels[0].active)
+		return false;
+
+	/* Reap completed flip without blocking first. */
+	kms_drain_drm_events(g->kms, 0);
+	if (!kms_drm_flip_pending(g->kms))
+		return false;
+
+	struct venus_msg_header next_hdr;
+	if (venus_ring_peek_header(&g->channels[0].h2g, &next_hdr) != 0)
+		return false;
+	return next_hdr.opcode == VENUS_CMD_KMS_PRESENT_FRAME;
+}
+
+
+static bool
 guestd_drain_channel(struct guestd_state *g, uint32_t ch, uint32_t max_cmds,
 	uint8_t *payload, size_t payload_cap)
 {
@@ -4115,8 +4135,11 @@ guestd_drain_channel(struct guestd_state *g, uint32_t ch, uint32_t max_cmds,
 	struct venus_msg_header req;
 
 	guestd_select_channel(g, ch);
-	while ((max_cmds == 0 || count < max_cmds) &&
-	       venus_ring_pop(&g->h2g, &req, payload, payload_cap) == 0) {
+	while (max_cmds == 0 || count < max_cmds) {
+		if (ch == 0 && guestd_ch0_deferred_for_vblank(g))
+			break;
+		if (venus_ring_pop(&g->h2g, &req, payload, payload_cap) != 0)
+			break;
 		handle_command(g, &req, payload);
 		did_work = true;
 		count++;
@@ -4144,9 +4167,12 @@ static bool
 guestd_any_channel_has_work(struct guestd_state *g)
 {
 	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++) {
-		if (g->channels[ch].active &&
-		    venus_ring_used(&g->channels[ch].h2g) > 0)
-			return true;
+		if (!g->channels[ch].active ||
+		    venus_ring_used(&g->channels[ch].h2g) == 0)
+			continue;
+		if (ch == 0 && guestd_ch0_deferred_for_vblank(g))
+			continue;
+		return true;
 	}
 	if (!g->loopback && g->ch0_hdr != NULL &&
 	    g->ch0_hdr->channel_dir.magic == VENUS_CHAN_DIR_MAGIC) {
@@ -4207,8 +4233,9 @@ run_event_loop(struct guestd_state *g)
 			if (guestd_drain_channel(g, ch, GUESTD_CLIENT_BURST_LIMIT,
 			    payload, sizeof(payload))) {
 				did_work = true;
-				/* Preempt between 3D clients if KMS queued a frame/cursor */
-				if (venus_ring_used(&g->channels[0].h2g) > 0)
+				/* Preempt between 3D clients if KMS queued a runnable command */
+				if (venus_ring_used(&g->channels[0].h2g) > 0 &&
+				    !guestd_ch0_deferred_for_vblank(g))
 					(void)guestd_drain_channel(g, 0, 0, payload, sizeof(payload));
 			}
 		}
@@ -4287,7 +4314,7 @@ run_event_loop(struct guestd_state *g)
 					}
 				}
 			}
-			int prc = poll(pfds, nfds, 250);
+			int prc = poll(pfds, nfds, (drm_idx >= 0) ? 20 : 250);
 			if (prc > 0) {
 				if ((pfds[0].revents & POLLIN) != 0) {
 					uint32_t seq = 0;
