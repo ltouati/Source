@@ -118,6 +118,7 @@ typedef uint64_t VkPipelineCache;
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT	0x00000002U
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT	0x00000004U
 #define VK_MEMORY_PROPERTY_HOST_CACHED_BIT	0x00000008U
+#define VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT 0x00000002U
 #define VK_COMMAND_BUFFER_LEVEL_PRIMARY		0
 #define VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT 0x00000001U
 #define VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT	0x00000001U
@@ -739,7 +740,9 @@ struct vk_funcs {
 	void (*UnmapMemory)(VkDevice, VkDeviceMemory);
 	VkResult (*CreateFence)(VkDevice, const struct VkFenceCreateInfo *, const void *, VkFence *);
 	void (*DestroyFence)(VkDevice, VkFence, const void *);
+	VkResult (*ResetFences)(VkDevice, uint32_t, const VkFence *);
 	VkResult (*WaitForFences)(VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t);
+	VkResult (*ResetCommandBuffer)(VkCommandBuffer, VkFlags);
 	VkResult (*BeginCommandBuffer)(VkCommandBuffer, const struct VkCommandBufferBeginInfo *);
 	VkResult (*EndCommandBuffer)(VkCommandBuffer);
 	void (*CmdBeginRenderPass)(VkCommandBuffer, const struct VkRenderPassBeginInfo *, int);
@@ -914,6 +917,8 @@ struct guestd_state {
 	VkDevice vk_device;
 	VkQueue vk_queue;
 	VkCommandPool vk_cmd_pool;
+	VkCommandBuffer vk_reusable_cmd;
+	VkFence vk_reusable_fence;
 	uint32_t vk_queue_family;
 	uint32_t vk_queue_flags;
 	bool vk_has_ext_mem_host;
@@ -1092,7 +1097,9 @@ guestd_init_vulkan(struct guestd_state *g)
 	LOAD_VK(UnmapMemory);
 	LOAD_VK(CreateFence);
 	LOAD_VK(DestroyFence);
+	LOAD_VK(ResetFences);
 	LOAD_VK(WaitForFences);
+	LOAD_VK(ResetCommandBuffer);
 	LOAD_VK(BeginCommandBuffer);
 	LOAD_VK(EndCommandBuffer);
 	LOAD_VK(CmdBeginRenderPass);
@@ -1281,8 +1288,24 @@ guestd_init_vulkan(struct guestd_state *g)
 	struct VkCommandPoolCreateInfo cpci;
 	memset(&cpci, 0, sizeof(cpci));
 	cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
 	cpci.queueFamilyIndex = g->vk_queue_family;
 	if (vk->CreateCommandPool(g->vk_device, &cpci, NULL, &g->vk_cmd_pool) != VK_SUCCESS)
+		goto fail;
+
+	struct VkCommandBufferAllocateInfo cbai;
+	memset(&cbai, 0, sizeof(cbai));
+	cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cbai.commandPool = g->vk_cmd_pool;
+	cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cbai.commandBufferCount = 1;
+	if (vk->AllocateCommandBuffers(g->vk_device, &cbai, &g->vk_reusable_cmd) != VK_SUCCESS)
+		goto fail;
+
+	struct VkFenceCreateInfo fci;
+	memset(&fci, 0, sizeof(fci));
+	fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	if (vk->CreateFence(g->vk_device, &fci, NULL, &g->vk_reusable_fence) != VK_SUCCESS)
 		goto fail;
 
 	g->vk_ready = true;
@@ -1294,6 +1317,14 @@ guestd_init_vulkan(struct guestd_state *g)
 	return true;
 
 fail:
+	if (g->vk_reusable_fence != NULL) {
+		vk->DestroyFence(g->vk_device, g->vk_reusable_fence, NULL);
+		g->vk_reusable_fence = NULL;
+	}
+	if (g->vk_reusable_cmd != NULL) {
+		vk->FreeCommandBuffers(g->vk_device, g->vk_cmd_pool, 1, &g->vk_reusable_cmd);
+		g->vk_reusable_cmd = NULL;
+	}
 	if (g->vk_cmd_pool != NULL)
 		vk->DestroyCommandPool(g->vk_device, g->vk_cmd_pool, NULL);
 	if (g->vk_device != NULL)
@@ -1305,6 +1336,53 @@ fail:
 	memset(vk, 0, sizeof(*vk));
 	g->vk_ready = false;
 	return false;
+}
+
+
+/*
+ * Reset and begin the persistent single-threaded command buffer & fence.
+ * Avoids per-frame vkAllocateCommandBuffers/vkCreateFence/vkDestroyFence churn.
+ */
+static VkResult
+guestd_vk_begin_reusable(struct guestd_state *g, VkCommandBuffer *out_cb)
+{
+	struct vk_funcs *vk = &g->vk;
+	if (g->vk_reusable_cmd == NULL || g->vk_reusable_fence == NULL)
+		return -1;
+	VkResult vr = vk->ResetCommandBuffer(g->vk_reusable_cmd, 0);
+	if (vr != VK_SUCCESS)
+		return vr;
+	vr = vk->ResetFences(g->vk_device, 1, &g->vk_reusable_fence);
+	if (vr != VK_SUCCESS)
+		return vr;
+	struct VkCommandBufferBeginInfo cbbi;
+	memset(&cbbi, 0, sizeof(cbbi));
+	cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vr = vk->BeginCommandBuffer(g->vk_reusable_cmd, &cbbi);
+	if (vr == VK_SUCCESS)
+		*out_cb = g->vk_reusable_cmd;
+	return vr;
+}
+
+
+static VkResult
+guestd_vk_submit_reusable(struct guestd_state *g)
+{
+	struct vk_funcs *vk = &g->vk;
+	struct VkSubmitInfo si;
+	memset(&si, 0, sizeof(si));
+	si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &g->vk_reusable_cmd;
+	VkResult vr = vk->QueueSubmit(g->vk_queue, 1, &si, g->vk_reusable_fence);
+	if (vr == VK_SUCCESS) {
+		vr = vk->WaitForFences(g->vk_device, 1, &g->vk_reusable_fence, 1,
+			10000000000ULL);
+		if (vr != VK_SUCCESS && vk->DeviceWaitIdle != NULL)
+			(void)vk->DeviceWaitIdle(g->vk_device);
+	}
+	return vr;
 }
 
 
@@ -2624,11 +2702,16 @@ open_pci_transport(struct guestd_state *g, const char *explicit_bdf)
 
 	uint64_t shm_size = ((uint64_t)g->bar0[VENUS_REG_SHM_SIZE_HI / 4U] << 32)
 		| (uint64_t)g->bar0[VENUS_REG_SHM_SIZE_LO / 4U];
+	const char *map_mode = "UC-";
+
 	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2_wc", bdf);
 	g->bar2_fd = open(path, O_RDWR);
-	if (g->bar2_fd < 0) {
+	if (g->bar2_fd >= 0) {
+		map_mode = "WC";
+	} else {
 		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource2", bdf);
 		g->bar2_fd = open(path, O_RDWR);
+		map_mode = "UC-";
 	}
 	if (g->bar2_fd < 0)
 		return venus_from_errno(errno);
@@ -2658,8 +2741,8 @@ open_pci_transport(struct guestd_state *g, const char *explicit_bdf)
 	g->bar0[VENUS_REG_STATUS / 4U] = VENUS_STATUS_GUEST_READY;
 	venus_atomic_store_rel(&g->hdr->guest_status, VENUS_STATUS_GUEST_READY);
 
-	fprintf(stderr, "venus_guestd: attached PCI %s (BAR2 SHM %llu MiB)\n",
-		bdf, (unsigned long long)(shm_size >> 20));
+	fprintf(stderr, "venus_guestd: attached PCI %s (BAR2 SHM %llu MiB %s)\n",
+		bdf, (unsigned long long)(shm_size >> 20), map_mode);
 	return 0;
 }
 
@@ -2980,6 +3063,12 @@ main(int argc, char **argv)
 	guestd_kms_destroy(&g);
 	if (g.vk_ready) {
 		guestd_vk_exec_destroy(&g);
+		if (g.vk_device != NULL && g.vk.DeviceWaitIdle != NULL)
+			(void)g.vk.DeviceWaitIdle(g.vk_device);
+		if (g.vk_reusable_fence != NULL)
+			g.vk.DestroyFence(g.vk_device, g.vk_reusable_fence, NULL);
+		if (g.vk_reusable_cmd != NULL)
+			g.vk.FreeCommandBuffers(g.vk_device, g.vk_cmd_pool, 1, &g.vk_reusable_cmd);
 		if (g.vk_cmd_pool != NULL)
 			g.vk.DestroyCommandPool(g.vk_device, g.vk_cmd_pool, NULL);
 		if (g.vk_device != NULL)

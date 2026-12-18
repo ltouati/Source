@@ -854,6 +854,7 @@ main(int argc, char **argv)
 	}
 
 	setenv("RENKU_VENUS_SOCKET", sock_arg, 1);
+	setenv("RENKU_VENUS_PRESENT_CRC", "1", 1);
 
 	(void)test_icd_loader_negotiation();
 	(void)test_vulkan_compute_and_graphics();

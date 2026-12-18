@@ -632,21 +632,7 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 		}
 
 		VkCommandBuffer cb = NULL;
-		VkFence fence = NULL;
-		struct VkCommandBufferAllocateInfo cbai;
-		memset(&cbai, 0, sizeof(cbai));
-		cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-		cbai.commandPool = g->vk_cmd_pool;
-		cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-		cbai.commandBufferCount = 1;
-		VkResult vr = vk->AllocateCommandBuffers(g->vk_device, &cbai, &cb);
-		if (vr == VK_SUCCESS) {
-			struct VkCommandBufferBeginInfo cbbi;
-			memset(&cbbi, 0, sizeof(cbbi));
-			cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-			cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-			vr = vk->BeginCommandBuffer(cb, &cbbi);
-		}
+		VkResult vr = guestd_vk_begin_reusable(g, &cb);
 		if (vr == VK_SUCCESS) {
 			/* Transition scanout VRAM image -> TRANSFER_DST_OPTIMAL */
 			struct VkImageMemoryBarrier imb;
@@ -763,26 +749,8 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 			}
 			vr = vk->EndCommandBuffer(cb);
 		}
-		if (vr == VK_SUCCESS) {
-			struct VkFenceCreateInfo fci;
-			memset(&fci, 0, sizeof(fci));
-			fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-			vr = vk->CreateFence(g->vk_device, &fci, NULL, &fence);
-		}
-		if (vr == VK_SUCCESS) {
-			struct VkSubmitInfo si;
-			memset(&si, 0, sizeof(si));
-			si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-			si.commandBufferCount = 1;
-			si.pCommandBuffers = &cb;
-			vr = vk->QueueSubmit(g->vk_queue, 1, &si, fence);
-		}
 		if (vr == VK_SUCCESS)
-			vr = vk->WaitForFences(g->vk_device, 1, &fence, 1, 10000000000ULL);
-		if (fence != NULL)
-			vk->DestroyFence(g->vk_device, fence, NULL);
-		if (cb != NULL)
-			vk->FreeCommandBuffers(g->vk_device, g->vk_cmd_pool, 1, &cb);
+			vr = guestd_vk_submit_reusable(g);
 
 		if (vr == VK_SUCCESS) {
 			k->scanout_initialized = true;

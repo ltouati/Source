@@ -1518,48 +1518,13 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 
 			uint64_t t0 = monotonic_ns();
 			VkCommandBuffer cmd_buf = NULL;
-			VkFence fence = NULL;
-			VkResult vr = VK_SUCCESS;
-
-			struct VkCommandBufferAllocateInfo cbai;
-			memset(&cbai, 0, sizeof(cbai));
-			cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-			cbai.commandPool = g->vk_cmd_pool;
-			cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-			cbai.commandBufferCount = 1;
-			vr = vk->AllocateCommandBuffers(g->vk_device, &cbai, &cmd_buf);
-			if (vr == VK_SUCCESS) {
-				struct VkCommandBufferBeginInfo cbbi;
-				memset(&cbbi, 0, sizeof(cbbi));
-				cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-				cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-				vr = vk->BeginCommandBuffer(cmd_buf, &cbbi);
-			}
+			VkResult vr = guestd_vk_begin_reusable(g, &cmd_buf);
 			if (vr == VK_SUCCESS)
 				vr = rvk_replay_cmd_stream(g, cmd_buf, stream, c.cmd_bytes);
 			if (vr == VK_SUCCESS)
 				vr = vk->EndCommandBuffer(cmd_buf);
-			if (vr == VK_SUCCESS) {
-				struct VkFenceCreateInfo fci;
-				memset(&fci, 0, sizeof(fci));
-				fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-				vr = vk->CreateFence(g->vk_device, &fci, NULL, &fence);
-			}
-			if (vr == VK_SUCCESS) {
-				struct VkSubmitInfo si;
-				memset(&si, 0, sizeof(si));
-				si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-				si.commandBufferCount = 1;
-				si.pCommandBuffers = &cmd_buf;
-				vr = vk->QueueSubmit(g->vk_queue, 1, &si, fence);
-			}
 			if (vr == VK_SUCCESS)
-				vr = vk->WaitForFences(g->vk_device, 1, &fence, 1, 10000000000ULL);
-
-			if (fence != NULL)
-				vk->DestroyFence(g->vk_device, fence, NULL);
-			if (cmd_buf != NULL)
-				vk->FreeCommandBuffers(g->vk_device, g->vk_cmd_pool, 1, &cmd_buf);
+				vr = guestd_vk_submit_reusable(g);
 
 			/* Sync host-visible SHM-backed memory allocations GPU -> Host SHM */
 			if (vr == VK_SUCCESS) {
@@ -1599,7 +1564,6 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 			uint64_t t0 = monotonic_ns();
 			VkDeviceSize pixel_bytes = (VkDeviceSize)c.width * (VkDeviceSize)c.height * 4ULL;
 			VkCommandBuffer cmd_buf = NULL;
-			VkFence fence = NULL;
 			VkResult vr = VK_SUCCESS;
 
 			/* Reuse a persistent HOST_CACHED staging buffer so GPU->CPU readback
@@ -1674,22 +1638,8 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 			}
 			VkBuffer stg_buf = s->present_stg_buf;
 
-			if (vr == VK_SUCCESS) {
-				struct VkCommandBufferAllocateInfo cbai;
-				memset(&cbai, 0, sizeof(cbai));
-				cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-				cbai.commandPool = g->vk_cmd_pool;
-				cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-				cbai.commandBufferCount = 1;
-				vr = vk->AllocateCommandBuffers(g->vk_device, &cbai, &cmd_buf);
-			}
-			if (vr == VK_SUCCESS) {
-				struct VkCommandBufferBeginInfo cbbi;
-				memset(&cbbi, 0, sizeof(cbbi));
-				cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-				cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-				vr = vk->BeginCommandBuffer(cmd_buf, &cbbi);
-			}
+			if (vr == VK_SUCCESS)
+				vr = guestd_vk_begin_reusable(g, &cmd_buf);
 			if (vr == VK_SUCCESS) {
 				if (c.src_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
 					struct VkImageMemoryBarrier imb;
@@ -1722,22 +1672,8 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stg_buf, 1, &reg);
 				vr = vk->EndCommandBuffer(cmd_buf);
 			}
-			if (vr == VK_SUCCESS) {
-				struct VkFenceCreateInfo fci;
-				memset(&fci, 0, sizeof(fci));
-				fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-				vr = vk->CreateFence(g->vk_device, &fci, NULL, &fence);
-			}
-			if (vr == VK_SUCCESS) {
-				struct VkSubmitInfo si;
-				memset(&si, 0, sizeof(si));
-				si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-				si.commandBufferCount = 1;
-				si.pCommandBuffers = &cmd_buf;
-				vr = vk->QueueSubmit(g->vk_queue, 1, &si, fence);
-			}
 			if (vr == VK_SUCCESS)
-				vr = vk->WaitForFences(g->vk_device, 1, &fence, 1, 10000000000ULL);
+				vr = guestd_vk_submit_reusable(g);
 
 			uint32_t crc = 0;
 			if (vr == VK_SUCCESS && s->present_stg_ptr != NULL) {
@@ -1756,11 +1692,6 @@ guestd_handle_vk_exec(struct guestd_state *g, const struct venus_msg_header *req
 						crc = venus_crc32(dst, (size_t)needed);
 				}
 			}
-
-			if (fence != NULL)
-				vk->DestroyFence(g->vk_device, fence, NULL);
-			if (cmd_buf != NULL)
-				vk->FreeCommandBuffers(g->vk_device, g->vk_cmd_pool, 1, &cmd_buf);
 
 			uint64_t t1 = monotonic_ns();
 			struct {
