@@ -43,7 +43,11 @@ struct mock_mmio {
 	int			pwPollsUntilOn;
 	bool		pwNeverOn;
 	bool		bufNeverActive;
+<<<<<<< HEAD
 	bool		edpNeverStops;
+=======
+	bool		edpStateStuck;
+>>>>>>> 9700ed9ebc (intel_extreme: sync Haswell hotplug and backlight fixes)
 	uint32		totalDelayUs;
 };
 
@@ -110,6 +114,7 @@ mock_write32(void* ctx, addr_t reg, uint32 value)
 	mock_mmio& mmio = *(mock_mmio*)ctx;
 	addr_t flat = decode_hsw_reg(reg);
 	uint32& slot = reg_slot(mmio, flat);
+	uint32 previous = slot;
 	slot = value;
 	if ((flat & ~0x700u) == decode_hsw_reg(DDI_BUF_CTL_A)) {
 		if ((value & (uint32)DDI_BUF_CTL_ENABLE) != 0 && !mmio.bufNeverActive)
@@ -119,12 +124,13 @@ mock_write32(void* ctx, addr_t reg, uint32 value)
 	}
 	if ((flat & ~0x3000u) == decode_hsw_reg(INTEL_DISPLAY_A_PIPE_CONTROL)
 		|| flat == decode_hsw_reg(DDI_SKL_TRANS_CONF_EDP)) {
-		if ((value & (uint32)INTEL_PIPE_ENABLED) != 0)
+		if (flat == decode_hsw_reg(DDI_SKL_TRANS_CONF_EDP)
+			&& (mmio.edpNeverStops || mmio.edpStateStuck)) {
+			slot = (value & ~(uint32)INTEL_PIPE_STATE)
+				| (previous & (uint32)INTEL_PIPE_STATE);
+		} else if ((value & (uint32)INTEL_PIPE_ENABLED) != 0)
 			slot |= (uint32)INTEL_PIPE_STATE;
-		else if (flat == decode_hsw_reg(DDI_SKL_TRANS_CONF_EDP)
-			&& mmio.edpNeverStops) {
-			slot |= (uint32)INTEL_PIPE_STATE;
-		} else
+		else
 			slot &= ~(uint32)INTEL_PIPE_STATE;
 	}
 	if (mmio.writeCount < 128) {
@@ -344,6 +350,16 @@ test_full_hdmi_bringup_and_teardown_sequence()
 		&& reg_slot(mmio, 0x4610c) == HSW_PORT_CLK_SEL_NONE
 		&& (reg_slot(mmio, 0x46040) & (uint32)WRPLL_PLL_ENABLE) == 0);
 
+	// Reprogramming an enabled PLL requires disabling it first.
+	reg_slot(mmio, 0x46040) = (uint32)WRPLL_PLL_ENABLE;
+	mmio.writeCount = 0;
+	mmio.totalDelayUs = 0;
+	CHECK(hsw_pre_enable_hdmi(&ops, 3, 1, 2200, 148500, 0, 0) == B_OK);
+	int wPllOff = find_write(mmio, 0x46040, (uint32)WRPLL_PLL_ENABLE, 0);
+	int wPllOn = find_write(mmio, 0x46040, (uint32)WRPLL_PLL_ENABLE,
+		(uint32)WRPLL_PLL_ENABLE);
+	CHECK(wPllOff >= 0 && wPllOn > wPllOff && mmio.totalDelayUs >= 40);
+
 	// Teardown must keep WRPLL1 enabled if another DDI port still uses it.
 	reg_slot(mmio, 0x46040) = (uint32)WRPLL_PLL_ENABLE;
 	reg_slot(mmio, 0x46104) = HSW_PORT_CLK_SEL_WRPLL1;
@@ -514,6 +530,30 @@ test_edp_panel_fitter_input_routing()
 	} while (0)
 
 static void
+test_edp_panel_fitter_stop_timeout()
+{
+	mock_mmio mmio;
+	hsw_mmio_ops ops;
+	init_mock_mmio(mmio, ops);
+	mmio.edpStateStuck = true;
+	reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) = 0x82010006u;
+	reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP) = (uint32)INTEL_PIPE_ENABLED
+		| (uint32)INTEL_PIPE_STATE;
+	reg_slot(mmio, INTEL_DISPLAY_A_CONTROL) = (uint32)DISPLAY_CONTROL_ENABLED;
+
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_TIMED_OUT);
+	CHECK(find_write(mmio, INTEL_DISPLAY_A_PIPE_SIZE) < 0
+		&& find_write(mmio, kPfCtlA) < 0
+		&& find_write(mmio, PIPE_DDI_FUNC_CTL_EDP) < 0);
+	CHECK((reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP)
+			& (uint32)INTEL_PIPE_ENABLED) != 0
+		&& (reg_slot(mmio, INTEL_DISPLAY_A_CONTROL)
+			& (uint32)DISPLAY_CONTROL_ENABLED) != 0);
+}
+
+
+static void
 test_hdmi_hpd_live_detection()
 {
 	CHECK(hsw_hpd_enable_bit(0) == 0 && hsw_hpd_enable_bit(1) == (1u << 4)
@@ -530,21 +570,26 @@ test_hdmi_hpd_live_detection()
 	reg_slot(mmio, SHOTPLUG_CTL_DDI) = (1u << 4) | 0x00010101u;
 	reg_slot(mmio, SDEISR) = (1u << 23);
 
-	CHECK(hsw_hdmi_hpd_connected(NULL, 3) == false);
-	CHECK(hsw_hdmi_hpd_connected(&ops, 0) == false);
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	CHECK(hsw_hdmi_hpd_state(NULL, 3) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 0) == HSW_HPD_UNKNOWN);
+	// First call enables DDI D HPD and reports UNKNOWN so caller falls back
+	// rather than reading an unsettled SDEISR bit
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_UNKNOWN);
 	// Must enable DDI D (1<<20), preserve DDI B (1<<4), and NOT write W1C status bits
 	CHECK(reg_slot(mmio, SHOTPLUG_CTL_DDI) == ((1u << 20) | (1u << 4)));
-	CHECK(hsw_hdmi_hpd_connected(&ops, 2) == false);
 
 	// Steady-state poll when enable bit is already set performs 0 MMIO writes
 	mmio.writeCount = 0;
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_CONNECTED);
 	CHECK(mmio.writeCount == 0);
 
-	// Unplug clears live bit -> returns false
+	// DDI C first call also enables HPD and returns UNKNOWN; next call sees DISCONNECTED
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_DISCONNECTED);
+
+	// Unplug clears live bit -> returns DISCONNECTED
 	reg_slot(mmio, SDEISR) = 0;
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == false);
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_DISCONNECTED);
 }
 
 static uint32
@@ -766,6 +811,7 @@ main()
 	RUN(test_power_well_enable_and_timeout);
 	RUN(test_full_hdmi_bringup_and_teardown_sequence);
 	RUN(test_edp_panel_fitter_input_routing);
+	RUN(test_edp_panel_fitter_stop_timeout);
 	RUN(test_hdmi_hpd_live_detection);
 	RUN(test_hpd_irq_enable_handle_disable);
 	RUN(test_select_preferred_hotplug_mode);
