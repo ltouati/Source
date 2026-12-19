@@ -345,7 +345,7 @@ AppleTouchpadProtocolHandler::_ReadMovement(touchpad_movement* movement,
 		if (fTracker.PopPendingMovement(movement))
 			return B_OK;
 
-		bool contactsDown = fTracker.HasActiveContacts();
+		bool contactsDown = fTracker.HasActiveContacts() || fRawContactCount != 0;
 		if (!contactsDown)
 			fStaleWaitElapsed = 0;
 
