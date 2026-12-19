@@ -4,52 +4,98 @@
  * All rights reserved.
  */
 
+#include "boot_probe.h"
 #include "vmm_nvmm.h"
 
 #include <graphics/venus/venus_protocol.h>
+#include <graphics/venus/venus_safemode.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef __HAIKU__
-#include <syscalls.h>
-#include <safemode_defs.h>
-#endif
+#include <sys/stat.h>
+#include <unistd.h>
 
 
 static bool
-is_disabled_by_safemode(void)
+has_guest_profile(const char* vendor)
 {
-	const char *env = getenv("RENKU_DISABLE_GPU_MICROVM");
-	if (env != NULL && env[0] != '\0')
-		return strcmp(env, "0") != 0;
+	struct stat kernel, initrd;
+	if (stat(MICROVM_GUEST_DIR "/bzImage", &kernel) < 0
+		|| stat(MICROVM_GUEST_DIR "/initramfs.cpio.gz", &initrd) < 0
+		|| !S_ISREG(kernel.st_mode) || kernel.st_size == 0
+		|| !S_ISREG(initrd.st_mode) || initrd.st_size == 0) {
+		return false;
+	}
 
-#ifdef __HAIKU__
-	char buf[16];
-	size_t sz = sizeof(buf);
-	if (_kern_get_safemode_option(B_SAFEMODE_FAIL_SAFE_VIDEO_MODE, buf, &sz) == B_OK &&
-	    (strcmp(buf, "true") == 0 || strcmp(buf, "1") == 0))
-		return true;
-
-	sz = sizeof(buf);
-	if (_kern_get_safemode_option("disable_gpu_microvm", buf, &sz) == B_OK &&
-	    (strcmp(buf, "true") == 0 || strcmp(buf, "1") == 0))
-		return true;
-#endif
-	return false;
+	int fd = open(MICROVM_GUEST_DIR "/profile", O_RDONLY | O_NONBLOCK
+		| O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return false;
+	struct stat st;
+	char value[16];
+	ssize_t size = -1;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+		size = read(fd, value, sizeof(value));
+	close(fd);
+	size_t length = strlen(vendor);
+	return size == (ssize_t)(length + 1) && value[length] == '\n'
+		&& memcmp(value, vendor, length) == 0;
 }
 
+
+static bool
+print_boot_probe(void)
+{
+	struct microvm_probe_state probe;
+	enum microvm_iommu_status iommu;
+	if (microvm_probe_host(&probe, &iommu) != 0) {
+		fprintf(stderr, "gpu_microvm: PCI enumeration unavailable\n");
+		return false;
+	}
+
+	const char* iommu_text = "unknown (NVMM query failed)";
+	if (iommu == MICROVM_IOMMU_AVAILABLE)
+		iommu_text = "available";
+	else if (iommu == MICROVM_IOMMU_UNAVAILABLE)
+		iommu_text = "unavailable";
+	printf("PCI display controllers: %u; NVMM IOMMU: %s\n",
+		probe.display_count, iommu_text);
+
+	if (probe.display_count == 1) {
+		const struct microvm_pci_function* gpu = &probe.display;
+		printf("Display %04x:%02x:%02x.%u (%04x:%04x)\n",
+			gpu->address.segment, gpu->address.bus, gpu->address.dev,
+			gpu->address.func, gpu->vendor_id, gpu->device_id);
+	}
+
+	// Report a candidate independently of IOMMU availability.
+	enum microvm_gpu_profile profile = microvm_probe_select(&probe, true);
+	const char* vendor = microvm_profile_name(profile);
+	if (vendor == NULL) {
+		puts("No supported single-GPU candidate");
+		return false;
+	}
+	printf("GPU profile: %s; guest vendor marker: %s\n", vendor,
+		has_guest_profile(vendor) ? "matched" : "not matched");
+	if (profile == MICROVM_GPU_INTEL) {
+		printf("Intel bridges: host 8086:%04x, LPC 8086:%04x\n",
+			probe.intel_host_id, probe.intel_lpc_id);
+	}
+	return iommu == MICROVM_IOMMU_AVAILABLE;
+}
 
 static void
 print_usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s --kernel <bzImage> [options]\n"
+		"Usage: %s (--kernel <bzImage> | --probe) [options]\n"
 		"Options:\n"
-		"  -k, --kernel <path>     Linux x86_64 bzImage path (required)\n"
+		"      --probe            Report discovery without creating a VM or claiming PCI\n"
+		"  -k, --kernel <path>     Linux x86_64 bzImage path\n"
 		"  -i, --initrd <path>     Initial ramdisk (cpio/cpio.gz) path\n"
 		"  -c, --cmdline <str>     Linux kernel command line\n"
 		"  -m, --mem <MiB>         Guest RAM in MiB (default: 512)\n"
@@ -81,15 +127,18 @@ main(int argc, char **argv)
 	cfg.socket_path = VENUS_CTRL_DEFAULT_SOCKET;
 	cfg.num_vcpus = 1;
 	cfg.watchdog_sec = 15;
+	bool probe_only = false;
 
 	enum {
 		OPT_VFCT_BDF = 256,
 		OPT_IGD_HOST_ID,
 		OPT_IGD_LPC_ID,
 		OPT_IGD_OPREGION,
+		OPT_PROBE,
 	};
 
 	static const struct option long_opts[] = {
+		{ "probe", no_argument, NULL, OPT_PROBE },
 		{ "kernel", required_argument, NULL, 'k' },
 		{ "initrd", required_argument, NULL, 'i' },
 		{ "cmdline", required_argument, NULL, 'c' },
@@ -111,6 +160,9 @@ main(int argc, char **argv)
 	int opt;
 	while ((opt = getopt_long(argc, argv, "k:i:c:m:s:u:p:a:w:vh", long_opts, NULL)) != -1) {
 		switch (opt) {
+			case OPT_PROBE:
+				probe_only = true;
+				break;
 			case 'k':
 				cfg.kernel_path = optarg;
 				break;
@@ -239,16 +291,21 @@ main(int argc, char **argv)
 		}
 	}
 
-	if (cfg.kernel_path == NULL) {
+	if (optind != argc || (!probe_only && cfg.kernel_path == NULL)
+		|| (probe_only && (cfg.kernel_path != NULL || cfg.initrd_path != NULL
+			|| cfg.pt_count != 0 || cfg.acpi_table_count != 0 || cfg.has_vfct_bdf
+			|| cfg.has_igd_host_id || cfg.has_igd_lpc_id || cfg.igd_opregion_path != NULL))) {
 		print_usage(argv[0]);
 		return 1;
 	}
 
-	if (is_disabled_by_safemode()) {
-		fprintf(stderr,
-			"gpu_microvm: disabled by safe-mode / disable_gpu_microvm setting\n");
-		return 0;
+	if (venus_disabled_by_safe_mode()) {
+		fprintf(stderr, "gpu_microvm: disabled by safe mode or driver setting\n");
+		return probe_only ? 2 : 0;
 	}
+
+	if (probe_only)
+		return print_boot_probe() ? 0 : 2;
 
 	int rc = microvm_run_nvmm(&cfg);
 	return (rc >= 0 && rc <= 125) ? rc : MICROVM_EXIT_ERROR;

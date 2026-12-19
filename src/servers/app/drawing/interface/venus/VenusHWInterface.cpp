@@ -18,10 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifdef __HAIKU__
-#include <safemode_defs.h>
-#include <syscalls.h>
-#endif
+#include <graphics/venus/venus_safemode.h>
 
 
 VenusHWInterface::VenusHWInterface(uint32 outputIndex)
@@ -68,42 +65,7 @@ VenusHWInterface::~VenusHWInterface()
 bool
 VenusHWInterface::IsDisabledBySafeMode()
 {
-	const char* env = getenv("RENKU_DISABLE_GPU_MICROVM");
-	if (env != NULL && env[0] != '\0')
-		return strcmp(env, "0") != 0;
-
-#ifdef __HAIKU__
-	char buf[16];
-	size_t bufSize = sizeof(buf);
-	if (_kern_get_safemode_option(B_SAFEMODE_FAIL_SAFE_VIDEO_MODE, buf, &bufSize) == B_OK
-		&& (strcmp(buf, "true") == 0 || strcmp(buf, "on") == 0
-			|| strcmp(buf, "1") == 0)) {
-		return true;
-	}
-	bufSize = sizeof(buf);
-	if (_kern_get_safemode_option("disable_gpu_microvm", buf, &bufSize) == B_OK
-		&& (strcmp(buf, "true") == 0 || strcmp(buf, "on") == 0
-			|| strcmp(buf, "1") == 0)) {
-		return true;
-	}
-#endif
-
-	FILE* f = fopen("/boot/system/settings/kernel/drivers/venus", "r");
-	if (f != NULL) {
-		char line[128];
-		bool disabled = false;
-		while (fgets(line, sizeof(line), f) != NULL) {
-			if (strstr(line, "disable_gpu_microvm") != NULL
-				&& (strstr(line, "true") != NULL || strstr(line, "1") != NULL)) {
-				disabled = true;
-				break;
-			}
-		}
-		fclose(f);
-		if (disabled)
-			return true;
-	}
-	return false;
+	return venus_disabled_by_safe_mode();
 }
 
 

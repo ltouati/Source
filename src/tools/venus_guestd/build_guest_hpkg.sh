@@ -81,7 +81,9 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/data/venus" "$OUT_DIR"
 cp "$KERNEL" "$STAGE/data/venus/bzImage"
 cp "$INITRD" "$STAGE/data/venus/initramfs.cpio.gz"
-chmod 0644 "$STAGE/data/venus/bzImage" "$STAGE/data/venus/initramfs.cpio.gz"
+printf '%s\n' "$VENDOR" > "$STAGE/data/venus/profile"
+chmod 0644 "$STAGE/data/venus/bzImage" "$STAGE/data/venus/initramfs.cpio.gz" \
+	"$STAGE/data/venus/profile"
 
 K_SHA="$(sha256sum "$KERNEL" | awk '{print $1}')"
 I_SHA="$(sha256sum "$INITRD" | awk '{print $1}')"

@@ -291,11 +291,30 @@ gpu_microvm --kernel /boot/home/bzImage \
             --acpi-table /boot/home/raphael_vfct.bin
 ```
 
+### Single-GPU Boot Probe
+
+Run `gpu_microvm --probe` to report the PCI GPU and whether NVMM has an
+IOMMU available. The probe does not create a VM, reserve devices, or
+change the display. For Intel IGD it also reports the detected host and
+LPC bridge IDs. Multiple display controllers are deliberately not
+selected until hybrid GPU routing is supported.
+
+The guest package builder writes a vendor marker to `data/venus/profile`
+alongside the existing kernel and initramfs paths. The probe reports a
+match only if both image files and the corresponding marker are present.
+Older guest packages without the marker still work with manual configuration.
+
+The probe is informational only. `gpu_microvm` still requires an explicit
+boot configuration to take over a PCI GPU. Do not enable automatic takeover
+until startup ordering and restoration of the native display on a failed
+attach have been validated.
+
+
 ### Safe-Mode Recovery
 
-If Mode-B KMS display handoff ever fails on a machine, reboot with **Fail-safe
-video mode** (`fail_safe_video_mode`), pass `disable_gpu_microvm=true` in
-kernel safe-mode options, or set `disable_gpu_microvm true` in
+If Mode-B KMS handoff fails, reboot and select **Disable GPU microVM**
+in the x86_64 boot loader’s **Safe Mode Options**. The general **Safe
+mode** and **Fail-safe video mode** options also disable Venus. To opt out
+persistently, set `disable_gpu_microvm true` in
 `/boot/system/settings/kernel/drivers/venus`. Both `gpu_microvm` and
-`app_server`'s `VenusHWInterface` will skip Mode-B and boot directly onto the
-UEFI GOP framebuffer.
+`app_server` honor these settings and leave the display to native drivers.

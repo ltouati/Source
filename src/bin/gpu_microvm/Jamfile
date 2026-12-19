@@ -9,6 +9,7 @@ if $(TARGET_ARCH) = x86_64 {
 	UsePrivateSystemHeaders ;
 
 	Application gpu_microvm :
+		boot_probe.c
 		linux_boot.c
 		main.c
 		pci_bus.c
