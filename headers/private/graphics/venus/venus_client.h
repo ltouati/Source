@@ -139,6 +139,8 @@ int venus_client_power_state(struct venus_client *client, uint32_t command,
 
 uint64_t venus_client_kms_hotplug_seq(const struct venus_client *client);
 
+uint64_t venus_client_guest_heartbeat(const struct venus_client *client);
+
 int venus_client_kms_wait_hotplug(struct venus_client *client,
 	uint64_t after_seq, uint32_t timeout_ms, uint64_t *out_seq);
 

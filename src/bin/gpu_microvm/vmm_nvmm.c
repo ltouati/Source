@@ -49,6 +49,7 @@
 
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_power_req = 0; /* 1=suspend, 2=resume */
+static volatile sig_atomic_t g_watchdog_stop = 0;
 
 struct microvm_pt_slot {
 	bool active;
@@ -86,16 +87,21 @@ struct microvm_state {
 	bool verbose;
 
 	pthread_t power_thread;
+	pthread_t vcpu_thread;
 	bool power_thread_started;
 	pthread_mutex_t power_lock;
 	pthread_cond_t power_cond;
 	int power_pending;
 	bool power_stop;
+	bool suspended;
+	bool watchdog_tripped;
+	uint32_t watchdog_sec;
 };
 
 static struct microvm_state *g_vm = NULL;
 
 static uint8_t *read_entire_file(const char *path, size_t *out_size);
+static void vm_wake_vcpu(struct microvm_state *vm);
 
 
 static void
@@ -106,8 +112,20 @@ handle_signal(int sig)
 		g_power_req = 1;
 	else if (sig == SIGUSR2)
 		g_power_req = 2;
+	else if (sig == SIGALRM)
+		; /* Watchdog wakeup: break out of nvmm_vcpu_run with EINTR */
 	else
 		g_stop_requested = 1;
+}
+
+
+static uint64_t
+vm_monotonic_sec(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (uint64_t)ts.tv_sec;
 }
 
 
@@ -119,12 +137,29 @@ vm_power_thread(void *opaque)
 	sigemptyset(&sigmask);
 	sigaddset(&sigmask, SIGINT);
 	sigaddset(&sigmask, SIGTERM);
+	sigaddset(&sigmask, SIGALRM);
 	(void)pthread_sigmask(SIG_BLOCK, &sigmask, NULL);
+
+	bool hb_armed = false;
+	uint64_t last_hb = 0;
+	uint64_t boot_sec = vm_monotonic_sec();
+	uint64_t last_hb_sec = boot_sec;
+	uint32_t boot_timeout_sec = (vm->watchdog_sec * 3U > 45U)
+		? (vm->watchdog_sec * 3U) : 45U;
 
 	for (;;) {
 		pthread_mutex_lock(&vm->power_lock);
-		while (vm->power_pending == 0 && !vm->power_stop)
-			pthread_cond_wait(&vm->power_cond, &vm->power_lock);
+		if (vm->power_pending == 0 && !vm->power_stop) {
+			if (vm->watchdog_sec > 0) {
+				struct timespec ts;
+				clock_gettime(CLOCK_REALTIME, &ts);
+				ts.tv_sec += 1;
+				(void)pthread_cond_timedwait(&vm->power_cond,
+					&vm->power_lock, &ts);
+			} else {
+				pthread_cond_wait(&vm->power_cond, &vm->power_lock);
+			}
+		}
 		int req = vm->power_pending;
 		vm->power_pending = 0;
 		bool stop = vm->power_stop;
@@ -132,26 +167,96 @@ vm_power_thread(void *opaque)
 
 		if (stop)
 			break;
-		if (req != 1 && req != 2)
-			continue;
 
-		uint32_t target = (req == 1) ? VENUS_POWER_CMD_SUSPEND
-			: VENUS_POWER_CMD_RESUME;
-		struct venus_client *vc = NULL;
-		int err = venus_client_connect_ex(vm->venus_dev.socket_path,
-			"gpu_microvm_power", VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
-		if (err == 0 && vc != NULL) {
-			struct venus_rsp_power_state rsp;
-			memset(&rsp, 0, sizeof(rsp));
-			err = venus_client_power_state(vc, target, &rsp);
-			venus_client_disconnect(vc);
-			fprintf(stderr, "gpu_microvm: host power %s -> %s (suspended=%u)\n",
-				(target == VENUS_POWER_CMD_SUSPEND) ? "SUSPEND" : "RESUME",
-				(err == 0) ? "ok" : venus_strerror(err), rsp.suspended);
-		} else {
-			fprintf(stderr, "gpu_microvm: host power %s connect failed: %s\n",
-				(target == VENUS_POWER_CMD_SUSPEND) ? "SUSPEND" : "RESUME",
-				venus_strerror(err));
+		if (req == 1 || req == 2) {
+			uint32_t target = (req == 1) ? VENUS_POWER_CMD_SUSPEND
+				: VENUS_POWER_CMD_RESUME;
+			struct venus_client *vc = NULL;
+			int err = venus_client_connect_ex(vm->venus_dev.socket_path,
+				"gpu_microvm_power", VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
+			if (err == 0 && vc != NULL) {
+				struct venus_rsp_power_state rsp;
+				memset(&rsp, 0, sizeof(rsp));
+				err = venus_client_power_state(vc, target, &rsp);
+				venus_client_disconnect(vc);
+				if (err == 0) {
+					vm->suspended = (rsp.suspended != 0);
+					if (!vm->suspended)
+						last_hb_sec = vm_monotonic_sec();
+				}
+				fprintf(stderr, "gpu_microvm: host power %s -> %s (suspended=%u)\n",
+					(target == VENUS_POWER_CMD_SUSPEND) ? "SUSPEND" : "RESUME",
+					(err == 0) ? "ok" : venus_strerror(err), rsp.suspended);
+			} else {
+				fprintf(stderr, "gpu_microvm: host power %s connect failed: %s\n",
+					(target == VENUS_POWER_CMD_SUSPEND) ? "SUSPEND" : "RESUME",
+					venus_strerror(err));
+			}
+		}
+
+		/* Guest heartbeat watchdog: detects guest kernel hang or venus_guestd freeze */
+		if (vm->watchdog_sec > 0 && !vm->suspended && !vm->watchdog_tripped &&
+		    vm->shm_hva != NULL && !g_stop_requested) {
+			const struct venus_shm_header *hdr =
+				(const struct venus_shm_header *)vm->shm_hva;
+			uint32_t gstat = venus_atomic_load_acq(&hdr->guest_status);
+			uint64_t hb = venus_atomic_load_acq(&hdr->guest_heartbeat);
+			uint64_t now_sec = vm_monotonic_sec();
+
+			if ((gstat & VENUS_STATUS_GUEST_READY) != 0) {
+				if (!hb_armed || hb != last_hb) {
+					hb_armed = true;
+					last_hb = hb;
+					last_hb_sec = now_sec;
+				} else if (now_sec >= last_hb_sec
+					&& (now_sec - last_hb_sec) >= vm->watchdog_sec) {
+					fprintf(stderr,
+						"gpu_microvm: watchdog: venus_guestd heartbeat stalled "
+						"for %us (hb=%llu); triggering recovery\n",
+						vm->watchdog_sec, (unsigned long long)hb);
+					fflush(stderr);
+					vm->watchdog_tripped = true;
+					g_watchdog_stop = 1;
+				}
+			} else if (now_sec >= boot_sec
+				&& (now_sec - boot_sec) >= boot_timeout_sec) {
+				fprintf(stderr,
+					"gpu_microvm: watchdog: guest did not reach READY within %us; "
+					"triggering recovery\n",
+					boot_timeout_sec);
+				fflush(stderr);
+				vm->watchdog_tripped = true;
+				g_watchdog_stop = 1;
+			}
+		}
+
+		/*
+		 * Once tripped, keep waking the vCPU thread every 100 ms until the
+		 * main loop exits and sets power_stop so a SIGALRM racing with
+		 * nvmm_vcpu_run() entry can never leave a hung vCPU stranded.
+		 */
+		if (vm->watchdog_tripped) {
+			for (;;) {
+				vm_wake_vcpu(vm);
+				(void)pthread_kill(vm->vcpu_thread, SIGALRM);
+				pthread_mutex_lock(&vm->power_lock);
+				if (!vm->power_stop) {
+					struct timespec ts;
+					clock_gettime(CLOCK_REALTIME, &ts);
+					ts.tv_nsec += 100000000L;
+					if (ts.tv_nsec >= 1000000000L) {
+						ts.tv_sec++;
+						ts.tv_nsec -= 1000000000L;
+					}
+					(void)pthread_cond_timedwait(&vm->power_cond,
+						&vm->power_lock, &ts);
+				}
+				bool done = vm->power_stop;
+				pthread_mutex_unlock(&vm->power_lock);
+				if (done)
+					break;
+			}
+			break;
 		}
 	}
 	return NULL;
@@ -1113,29 +1218,37 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 		goto out;
 	}
 
+	g_stop_requested = 0;
+	g_power_req = 0;
+	g_watchdog_stop = 0;
+	vm.vcpu_thread = pthread_self();
+	vm.watchdog_sec = cfg->watchdog_sec;
 	g_vm = &vm;
-	if (pthread_create(&vm.power_thread, NULL, vm_power_thread, &vm) == 0)
-		vm.power_thread_started = true;
 
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = handle_signal;
-	/* Omit SA_RESTART so SIGTERM/SIGINT break out of nvmm_vcpu_run cleanly */
+	/* Omit SA_RESTART so SIGTERM/SIGINT/SIGALRM break out of nvmm_vcpu_run cleanly */
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGUSR1, &sa, NULL);
 	sigaction(SIGUSR2, &sa, NULL);
+	sigaction(SIGALRM, &sa, NULL);
+
+	if (pthread_create(&vm.power_thread, NULL, vm_power_thread, &vm) == 0)
+		vm.power_thread_started = true;
 
 	fprintf(stderr, "gpu_microvm: booting Linux (proto 0x%04x, RAM %llu MiB, "
-		"BAR2 SHM %llu MiB area_id=%d, socket=%s)\n",
+		"BAR2 SHM %llu MiB area_id=%d, socket=%s, watchdog=%us)\n",
 		boot_info.boot_protocol_version,
 		(unsigned long long)(vm.ram_size >> 20),
 		(unsigned long long)(vm.shm_size >> 20),
 		(int)vm.shm_area,
-		vm.venus_dev.socket_path);
+		vm.venus_dev.socket_path,
+		vm.watchdog_sec);
 
 	uint64_t exit_count = 0;
-	while (vm.running && !g_stop_requested) {
+	while (vm.running && !g_stop_requested && !g_watchdog_stop) {
 		if (g_power_req != 0) {
 			int preq = (int)g_power_req;
 			g_power_req = 0;
@@ -1154,7 +1267,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 			rc = venus_from_errno(errno);
 			break;
 		}
-		if (g_stop_requested)
+		if (g_stop_requested || g_watchdog_stop)
 			break;
 		exit_count++;
 		if (vm.verbose && (exit_count <= 20 || (exit_count % 50000) == 0)) {
@@ -1197,7 +1310,8 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 					ts.tv_nsec -= 1000000000L;
 				}
 				pthread_mutex_lock(&vm.halt_lock);
-				if (!vm.wakeup_pending && vm.running && !g_stop_requested)
+				if (!vm.wakeup_pending && vm.running
+				    && !g_stop_requested && !g_watchdog_stop)
 					pthread_cond_timedwait(&vm.halt_cond, &vm.halt_lock, &ts);
 				vm.wakeup_pending = false;
 				pthread_mutex_unlock(&vm.halt_lock);
@@ -1403,7 +1517,15 @@ out:
 	pthread_mutex_destroy(&vm.power_lock);
 	pthread_cond_destroy(&vm.halt_cond);
 	pthread_mutex_destroy(&vm.halt_lock);
-	return rc;
+	if (g_stop_requested)
+		return MICROVM_EXIT_OK;
+	if (vm.watchdog_tripped || g_watchdog_stop)
+		return MICROVM_EXIT_WATCHDOG;
+	if (rc != 0)
+		return MICROVM_EXIT_ERROR;
+	if (!vm.running)
+		return MICROVM_EXIT_GUEST_CRASH;
+	return MICROVM_EXIT_OK;
 }
 
 #else

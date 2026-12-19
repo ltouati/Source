@@ -8,6 +8,7 @@
 
 #include <graphics/venus/venus_protocol.h>
 
+#include <errno.h>
 #include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +61,7 @@ print_usage(const char *prog)
 		"      --igd-host-id V:D   Override 00:00.0 host bridge PCI ID for Intel IGD\n"
 		"      --igd-lpc-id V:D    Add 00:1f.0 ISA/LPC bridge PCI ID for Intel IGD PCH\n"
 		"      --igd-opregion <p>  Load Intel IGD ACPI OpRegion from file (default: /dev/misc/mem)\n"
+		"  -w, --watchdog-sec <N>  Guest heartbeat hang timeout in seconds (default: 15, 0 = off)\n"
 		"  -v, --verbose           Verbose exit logging\n"
 		"  -h, --help              Show this message\n"
 		"Signals:\n"
@@ -78,6 +80,7 @@ main(int argc, char **argv)
 	cfg.shm_size = VENUS_DEFAULT_SHM_SIZE;
 	cfg.socket_path = VENUS_CTRL_DEFAULT_SOCKET;
 	cfg.num_vcpus = 1;
+	cfg.watchdog_sec = 15;
 
 	enum {
 		OPT_VFCT_BDF = 256,
@@ -99,13 +102,14 @@ main(int argc, char **argv)
 		{ "igd-host-id", required_argument, NULL, OPT_IGD_HOST_ID },
 		{ "igd-lpc-id", required_argument, NULL, OPT_IGD_LPC_ID },
 		{ "igd-opregion", required_argument, NULL, OPT_IGD_OPREGION },
+		{ "watchdog-sec", required_argument, NULL, 'w' },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "k:i:c:m:s:u:p:a:vh", long_opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "k:i:c:m:s:u:p:a:w:vh", long_opts, NULL)) != -1) {
 		switch (opt) {
 			case 'k':
 				cfg.kernel_path = optarg;
@@ -212,6 +216,17 @@ main(int argc, char **argv)
 			case OPT_IGD_OPREGION:
 				cfg.igd_opregion_path = optarg;
 				break;
+			case 'w': {
+				char *end = NULL;
+				errno = 0;
+				unsigned long sec = strtoul(optarg, &end, 10);
+				if (errno != 0 || end == optarg || *end != '\0' || sec > 3600) {
+					fprintf(stderr, "gpu_microvm: --watchdog-sec must be 0..3600\n");
+					return 1;
+				}
+				cfg.watchdog_sec = (uint32_t)sec;
+				break;
+			}
 			case 'v':
 				cfg.verbose = true;
 				break;
@@ -236,5 +251,5 @@ main(int argc, char **argv)
 	}
 
 	int rc = microvm_run_nvmm(&cfg);
-	return (rc == 0) ? 0 : 1;
+	return (rc >= 0 && rc <= 125) ? rc : MICROVM_EXIT_ERROR;
 }

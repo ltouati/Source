@@ -1,0 +1,133 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 RenkuOS Contributors
+# All rights reserved.
+#
+# Lightweight crash-recovery supervisor for RenkuOS Reverse Venus gpu_microvm.
+# Automatically restarts gpu_microvm on unexpected crash (e.g. SIGKILL/SIGSEGV),
+# guest kernel panic (exit 3), or guest heartbeat watchdog stall (exit 2) while
+# exiting cleanly without restart on host shutdown (SIGTERM/SIGINT or exit 0).
+
+CONF="${1:-/boot/system/settings/venus/microvm.conf}"
+
+[ -f "$CONF" ] || exit 0
+. "$CONF"
+[ "${ENABLED:-0}" = "1" ] || exit 0
+[ -f "$KERNEL" ] && [ -f "$INITRD" ] || exit 0
+
+BOOT_MARKER="${BOOT_MARKER:-/tmp/renku-venus.booting}"
+SOCK="${SOCK:-/tmp/renku-venus.sock}"
+LOG="${LOG:-/var/log/venus-microvm.log}"
+PREV_LOG="${PREV_LOG:-/var/log/venus-microvm.prev.log}"
+
+if [ -n "${VMM_BIN:-}" ] && [ -x "$VMM_BIN" ]; then
+	:
+elif [ -x /boot/system/non-packaged/bin/gpu_microvm ]; then
+	VMM_BIN="/boot/system/non-packaged/bin/gpu_microvm"
+elif [ -x /boot/system/bin/gpu_microvm ]; then
+	VMM_BIN="/boot/system/bin/gpu_microvm"
+else
+	exit 1
+fi
+
+SHUTDOWN_REQUESTED=0
+CHILD_PID=""
+
+on_shutdown() {
+	SHUTDOWN_REQUESTED=1
+	if [ -n "$CHILD_PID" ]; then
+		kill -TERM "$CHILD_PID" 2>/dev/null || true
+	fi
+}
+
+trap on_shutdown TERM INT HUP
+
+WATCHDOG_SEC="${WATCHDOG_SEC:-15}"
+MAX_CRASHES="${MAX_CRASHES:-5}"
+WINDOW_SEC="${WINDOW_SEC:-60}"
+UPTIME_RESET_SEC="${UPTIME_RESET_SEC:-30}"
+BACKOFF_INIT="${BACKOFF_INIT:-1}"
+BACKOFF_MAX="${BACKOFF_MAX:-4}"
+CRASH_COUNT=0
+WINDOW_START="$(date +%s)"
+BACKOFF_SEC="$BACKOFF_INIT"
+
+while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
+	rm -f "$SOCK" "$BOOT_MARKER"
+	( umask 022; set -C; : > "$BOOT_MARKER" ) 2>/dev/null || true
+
+	START_TS="$(date +%s)"
+
+	# Rotate previous log on restart so crash diagnostics are preserved
+	if [ "$CRASH_COUNT" -gt 0 ] && [ -f "$LOG" ]; then
+		mv -f "$LOG" "$PREV_LOG" 2>/dev/null || true
+	fi
+
+	# Build argv safely without eval
+	set -- --kernel "$KERNEL" --initrd "$INITRD" \
+		--mem "${MEM_MB:-768}" --shm "${SHM_MB:-256}" \
+		--watchdog-sec "$WATCHDOG_SEC"
+	[ -n "${PASSTHROUGH_BDF:-}" ] && set -- "$@" --passthrough "$PASSTHROUGH_BDF"
+	[ -n "${IGD_HOST_ID:-}" ] && set -- "$@" --igd-host-id "$IGD_HOST_ID"
+	[ -n "${IGD_LPC_ID:-}" ] && set -- "$@" --igd-lpc-id "$IGD_LPC_ID"
+	[ -n "${CMDLINE:-}" ] && set -- "$@" --cmdline "$CMDLINE"
+
+	"$VMM_BIN" "$@" > "$LOG" 2>&1 &
+	CHILD_PID=$!
+	if [ "$SHUTDOWN_REQUESTED" -eq 1 ]; then
+		kill -TERM "$CHILD_PID" 2>/dev/null || true
+	fi
+
+	# Wait for child; re-wait if interrupted by signal trap
+	RC=0
+	while :; do
+		wait "$CHILD_PID"
+		RC=$?
+		if [ "$SHUTDOWN_REQUESTED" -eq 1 ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+			continue
+		fi
+		break
+	done
+	CHILD_PID=""
+
+	# Clean host shutdown or graceful exit: do NOT restart
+	if [ "$SHUTDOWN_REQUESTED" -eq 1 ] || [ "$RC" -eq 0 ]; then
+		rm -f "$BOOT_MARKER" "$SOCK"
+		exit 0
+	fi
+
+	NOW_TS="$(date +%s)"
+	UPTIME=$((NOW_TS - START_TS))
+	if [ "$UPTIME" -ge "$UPTIME_RESET_SEC" ]; then
+		CRASH_COUNT=0
+		WINDOW_START="$NOW_TS"
+		BACKOFF_SEC="$BACKOFF_INIT"
+	fi
+
+	if [ $((NOW_TS - WINDOW_START)) -ge "$WINDOW_SEC" ]; then
+		CRASH_COUNT=0
+		WINDOW_START="$NOW_TS"
+	fi
+
+	CRASH_COUNT=$((CRASH_COUNT + 1))
+	echo "venus-microvm-launch: gpu_microvm exited unexpectedly (rc=$RC, uptime=${UPTIME}s, crash=$CRASH_COUNT/$MAX_CRASHES)" >> "$LOG"
+
+	if [ "$CRASH_COUNT" -ge "$MAX_CRASHES" ]; then
+		echo "venus-microvm-launch: crash-loop circuit breaker tripped ($CRASH_COUNT crashes in ${WINDOW_SEC}s); halting supervisor" >> "$LOG"
+		rm -f "$BOOT_MARKER" "$SOCK"
+		exit 1
+	fi
+
+	if [ "$BACKOFF_SEC" -gt 0 ]; then
+		sleep "$BACKOFF_SEC"
+	fi
+	if [ "$BACKOFF_SEC" -lt "$BACKOFF_MAX" ]; then
+		BACKOFF_SEC=$((BACKOFF_SEC * 2))
+		if [ "$BACKOFF_SEC" -gt "$BACKOFF_MAX" ]; then
+			BACKOFF_SEC="$BACKOFF_MAX"
+		fi
+	fi
+done
+
+rm -f "$BOOT_MARKER" "$SOCK"
+exit 0

@@ -28,6 +28,7 @@ VenusHWInterface::VenusHWInterface(uint32 outputIndex)
 	HWInterface(),
 	fOutputIndex(outputIndex),
 	fClient(NULL),
+	fClientLock("venus client lock"),
 	fContextId(0),
 	fDPMSState(B_DPMS_ON),
 	fBrightness(1.0f),
@@ -44,6 +45,7 @@ VenusHWInterface::VenusHWInterface(uint32 outputIndex)
 	fStopHotplugWatcher(0),
 	fHotplugPending(0)
 {
+	memset(fSocketPath, 0, sizeof(fSocketPath));
 	memset(&fKmsConfig, 0, sizeof(fKmsConfig));
 	memset(&fDesktopBlob, 0, sizeof(fDesktopBlob));
 	memset(&fCursorBlob, 0, sizeof(fCursorBlob));
@@ -131,6 +133,7 @@ VenusHWInterface::Initialize()
 	const char* sock = getenv("RENKU_VENUS_SOCKET");
 	if (sock == NULL || sock[0] == '\0')
 		sock = VENUS_CTRL_DEFAULT_SOCKET;
+	snprintf(fSocketPath, sizeof(fSocketPath), "%s", sock);
 
 	// Fast non-blocking probe when no microVM is starting. If the root boot
 	// service created /tmp/renku-venus.booting (verified regular file owned
@@ -204,8 +207,7 @@ VenusHWInterface::Initialize()
 		return status;
 	}
 
-	if ((info->server_features & VENUS_FEAT_KMS_HOTPLUG) != 0)
-		_StartHotplugWatcher();
+	_StartHotplugWatcher();
 
 	return B_OK;
 }
@@ -216,6 +218,7 @@ VenusHWInterface::Shutdown()
 {
 	_StopHotplugWatcher();
 	fBackBuffer.Unset();
+	AutoWriteLocker clientWrite(fClientLock);
 	const bool dead = _IsClientDead();
 	if (!dead)
 		_FreeDesktopSurface();
@@ -248,7 +251,11 @@ VenusHWInterface::_AllocateDesktopSurface(uint32 width, uint32 height)
 	uint64_t bytes = ((uint64_t)stride * (uint64_t)height + 4095ULL) & ~4095ULL;
 	if (venus_client_blob_create(fClient, fContextId, VENUS_BLOB_MEM_GUEST,
 		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE,
-		0, bytes, &fDesktopBlob) != 0) {
+		0, bytes, &fDesktopBlob) != 0 || fDesktopBlob.host_ptr == NULL) {
+		if (fDesktopBlob.resource_id != 0) {
+			(void)venus_client_blob_destroy(fClient, fContextId, &fDesktopBlob);
+			memset(&fDesktopBlob, 0, sizeof(fDesktopBlob));
+		}
 		return B_NO_MEMORY;
 	}
 
@@ -304,6 +311,7 @@ status_t
 VenusHWInterface::SetMode(const display_mode& mode)
 {
 	AutoWriteLocker _(this);
+	AutoWriteLocker clientWrite(fClientLock);
 
 	(void)atomic_get_and_set(&fHotplugPending, 0);
 
@@ -395,13 +403,16 @@ VenusHWInterface::SetRotation(int32 degrees)
 
 	// Hide KMS hardware cursor when rotated (software cursor is drawn into
 	// the rotated back buffer); re-enable it when returning to 0 degrees.
-	if (degrees != 0 && fClient != NULL && !_IsClientDead() && fCursorUploaded) {
-		struct venus_cmd_kms_set_cursor cmd;
-		memset(&cmd, 0, sizeof(cmd));
-		cmd.output_id = fOutputIndex;
-		cmd.visible = 0;
-		if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
-			_MarkClientDead();
+	{
+		AutoReadLocker clientRead(fClientLock);
+		if (degrees != 0 && fClient != NULL && !_IsClientDead() && fCursorUploaded) {
+			struct venus_cmd_kms_set_cursor cmd;
+			memset(&cmd, 0, sizeof(cmd));
+			cmd.output_id = fOutputIndex;
+			cmd.visible = 0;
+			if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
+				_MarkClientDead();
+		}
 	}
 
 	ServerCursorReference cursor = Cursor();
@@ -650,14 +661,22 @@ VenusHWInterface::_HotplugWatcher()
 {
 	uint64_t lastSeq = venus_client_kms_hotplug_seq(fClient);
 
-	while (atomic_get(&fStopHotplugWatcher) == 0 && !_IsClientDead()) {
+	while (atomic_get(&fStopHotplugWatcher) == 0) {
+		if (_IsClientDead()) {
+			if (!_RecoverConnection(lastSeq)) {
+				for (int i = 0; i < 8 && atomic_get(&fStopHotplugWatcher) == 0; i++)
+					snooze(25000);
+			}
+			continue;
+		}
+
 		uint64_t newSeq = lastSeq;
 		int rc = venus_client_kms_wait_hotplug(fClient, lastSeq, 100U, &newSeq);
 		if (rc == VENUS_ERR_TIMEDOUT)
 			continue;
 		if (rc == VENUS_ERR_PIPE) {
 			_MarkClientDead();
-			break;
+			continue;
 		}
 		if (rc != 0 || newSeq <= lastSeq) {
 			snooze(50000);
@@ -668,7 +687,7 @@ VenusHWInterface::_HotplugWatcher()
 		for (int i = 0; i < 6 && atomic_get(&fStopHotplugWatcher) == 0; i++)
 			snooze(25000);
 		if (atomic_get(&fStopHotplugWatcher) != 0 || _IsClientDead())
-			break;
+			continue;
 
 		lastSeq = venus_client_kms_hotplug_seq(fClient);
 
@@ -677,7 +696,7 @@ VenusHWInterface::_HotplugWatcher()
 		int cfgRc = venus_client_kms_get_config(fClient, &newConfig);
 		if (cfgRc == VENUS_ERR_PIPE) {
 			_MarkClientDead();
-			break;
+			continue;
 		}
 		if (cfgRc != 0 || newConfig.output_count == 0)
 			continue;
@@ -691,6 +710,182 @@ VenusHWInterface::_HotplugWatcher()
 	}
 
 	return B_OK;
+}
+
+
+bool
+VenusHWInterface::_RecoverConnection(uint64_t& lastSeq)
+{
+	if (fSocketPath[0] == '\0' || atomic_get(&fStopHotplugWatcher) != 0)
+		return false;
+
+	struct venus_client* newClient = NULL;
+	int rc = venus_client_connect_ex(fSocketPath, "app_server-kms",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &newClient);
+	if (rc != 0 || newClient == NULL)
+		return false;
+
+	const struct venus_rsp_hello* info = venus_client_info(newClient);
+	if (info == NULL || (info->server_features & VENUS_FEAT_KMS_DISPLAY) == 0) {
+		venus_client_disconnect(newClient);
+		return false;
+	}
+
+	uint32_t newCtxId = 0;
+	if (venus_client_ctx_create(newClient, VENUS_CAPSET_ID_VENUS,
+		"app_server-kms", &newCtxId) != 0) {
+		venus_client_disconnect(newClient);
+		return false;
+	}
+
+	struct venus_rsp_kms_get_config newConfig;
+	memset(&newConfig, 0, sizeof(newConfig));
+	if (venus_client_kms_get_config(newClient, &newConfig) != 0
+		|| newConfig.output_count == 0
+		|| fOutputIndex >= newConfig.output_count) {
+		(void)venus_client_ctx_destroy(newClient, newCtxId);
+		venus_client_disconnect(newClient);
+		return false;
+	}
+
+	// Snapshot active desktop mode/power settings before configuring new microVM
+	display_mode curMode;
+	uint32 curDPMS = B_DPMS_ON;
+	float curBrightness = 1.0f;
+	memset(&curMode, 0, sizeof(curMode));
+	if (LockParallelAccess()) {
+		curMode = fDisplayMode;
+		curDPMS = fDPMSState;
+		curBrightness = fBrightness;
+		UnlockParallelAccess();
+	}
+
+	const struct venus_kms_output_info& out = newConfig.outputs[fOutputIndex];
+	uint32 width = curMode.virtual_width ? curMode.virtual_width
+		: (curMode.timing.h_display ? curMode.timing.h_display
+			: out.current_mode.width);
+	uint32 height = curMode.virtual_height ? curMode.virtual_height
+		: (curMode.timing.v_display ? curMode.timing.v_display
+			: out.current_mode.height);
+	if (width < 64 || width > 8192 || height < 64 || height > 8192) {
+		width = out.current_mode.width;
+		height = out.current_mode.height;
+	}
+
+	struct venus_cmd_kms_set_mode modeCmd;
+	memset(&modeCmd, 0, sizeof(modeCmd));
+	modeCmd.output_id = fOutputIndex;
+	modeCmd.width = width;
+	modeCmd.height = height;
+	modeCmd.refresh_mhz = out.current_mode.refresh_mhz
+		? out.current_mode.refresh_mhz : 60000U;
+	modeCmd.dpms_state = curDPMS;
+	modeCmd.vrr_enable = 0xFFFFFFFFU;
+	modeCmd.brightness_milli = 1U + (uint32_t)(curBrightness * 1000.0f + 0.5f);
+	if (modeCmd.brightness_milli > 1001U)
+		modeCmd.brightness_milli = 1001U;
+
+	if (venus_client_kms_set_mode(newClient, &modeCmd) != 0) {
+		(void)venus_client_ctx_destroy(newClient, newCtxId);
+		venus_client_disconnect(newClient);
+		return false;
+	}
+
+	uint32 stride = width * 4U;
+	uint64_t bytes = ((uint64_t)stride * (uint64_t)height + 4095ULL) & ~4095ULL;
+	struct venus_blob newDesktopBlob;
+	memset(&newDesktopBlob, 0, sizeof(newDesktopBlob));
+	if (venus_client_blob_create(newClient, newCtxId, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE,
+		0, bytes, &newDesktopBlob) != 0 || newDesktopBlob.host_ptr == NULL) {
+		if (newDesktopBlob.resource_id != 0)
+			(void)venus_client_blob_destroy(newClient, newCtxId, &newDesktopBlob);
+		(void)venus_client_ctx_destroy(newClient, newCtxId);
+		venus_client_disconnect(newClient);
+		return false;
+	}
+
+	struct venus_blob newCursorBlob;
+	memset(&newCursorBlob, 0, sizeof(newCursorBlob));
+	if (venus_client_blob_create(newClient, newCtxId, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0,
+		(uint64_t)VENUS_KMS_MAX_CURSOR_DIM * VENUS_KMS_MAX_CURSOR_DIM * 4ULL,
+		&newCursorBlob) != 0 || newCursorBlob.host_ptr == NULL) {
+		if (newCursorBlob.resource_id != 0)
+			(void)venus_client_blob_destroy(newClient, newCtxId, &newCursorBlob);
+		memset(&newCursorBlob, 0, sizeof(newCursorBlob));
+	}
+
+	// Atomically swap transport, SHM desktop surface, and config under write locks
+	struct venus_client* oldClient = NULL;
+	{
+		AutoWriteLocker hwWrite(this);
+		{
+			AutoWriteLocker clientWrite(fClientLock);
+
+			if (fFrontBuffer.InitCheck() == B_OK && fFrontBuffer.Bits() != NULL
+				&& fFrontBuffer.Width() == width
+				&& fFrontBuffer.Height() == height
+				&& fFrontBuffer.BytesPerRow() >= stride) {
+				uint32 oldBpr = fFrontBuffer.BytesPerRow();
+				const uint8* src = (const uint8*)fFrontBuffer.Bits();
+				uint8* dst = (uint8*)newDesktopBlob.host_ptr;
+				for (uint32 y = 0; y < height; y++)
+					memcpy(dst + (size_t)y * stride, src + (size_t)y * oldBpr, stride);
+			} else {
+				memset(newDesktopBlob.host_ptr, 0, (size_t)stride * (size_t)height);
+			}
+
+			oldClient = fClient;
+			fClient = newClient;
+			fContextId = newCtxId;
+			fDesktopBlob = newDesktopBlob;
+			fCursorBlob = newCursorBlob;
+			fFrontBuffer.SetTo(fDesktopBlob.host_ptr, width, height, stride,
+				B_RGBA32);
+			fCursorUploaded = false;
+			atomic_set(&fPresentPaced, 0);
+			(void)_UpdateBackBuffer();
+
+			{
+				BAutolock ovLock(fOverlayLock);
+				memset(fOverlayActive, 0, sizeof(fOverlayActive));
+				memset(fOverlays, 0, sizeof(fOverlays));
+			}
+			{
+				BAutolock cfgLock(fConfigLock);
+				fKmsConfig = newConfig;
+			}
+			_UpdateRefreshInterval(modeCmd.refresh_mhz);
+			__atomic_store_n(&fClientDead, 0, __ATOMIC_RELEASE);
+		}
+		_NotifyFrameBufferChanged();
+	}
+
+	// Disconnect old dead client with zero locks held (no thread holds a reference)
+	if (oldClient != NULL)
+		venus_client_disconnect(oldClient);
+
+	lastSeq = venus_client_kms_hotplug_seq(fClient);
+
+	// Re-upload cursor and present recovered desktop immediately
+	ServerCursorReference cursor = Cursor();
+	if (cursor.IsSet())
+		SetCursor(cursor.Get());
+
+	if (LockParallelAccess()) {
+		BAutolock _(fFloatingOverlaysLock);
+		if (fRotation != 0 && fBackBuffer.IsSet()) {
+			_PresentRotatedFrame(fBackBuffer->Bounds(), false);
+		} else {
+			_PresentWithOptionalCursor(0, 0, width, height, false);
+		}
+		UnlockParallelAccess();
+	}
+
+	atomic_set(&fHotplugPending, 1);
+	_NotifyScreenChanged();
+	return true;
 }
 
 
@@ -724,6 +919,7 @@ VenusHWInterface::WaitForRetrace(bigtime_t timeout)
 status_t
 VenusHWInterface::SetDPMSMode(uint32 state)
 {
+	AutoReadLocker clientRead(fClientLock);
 	if (fClient == NULL)
 		return B_NO_INIT;
 	if (_IsClientDead()) {
@@ -771,6 +967,7 @@ VenusHWInterface::SetBrightness(float brightness)
 		brightness = 1.0f;
 	fBrightness = brightness;
 
+	AutoReadLocker clientRead(fClientLock);
 	if (fClient != NULL && !_IsClientDead()) {
 		struct venus_cmd_kms_set_mode cmd;
 		memset(&cmd, 0, sizeof(cmd));
@@ -800,36 +997,40 @@ void
 VenusHWInterface::SetCursor(ServerCursor* cursor)
 {
 	bool cursorUploaded = false;
-	if (fRotation == 0 && fClient != NULL && !_IsClientDead() && cursor != NULL
-		&& fCursorBlob.host_ptr != NULL && cursor->Bits() != NULL) {
-		uint32 w = (uint32)cursor->Width();
-		uint32 h = (uint32)cursor->Height();
-		if (w > 0 && h > 0 && w <= VENUS_KMS_MAX_CURSOR_DIM
-			&& h <= VENUS_KMS_MAX_CURSOR_DIM) {
-			uint8* dst = (uint8*)fCursorBlob.host_ptr;
-			const uint8* src = (const uint8*)cursor->Bits();
-			uint32 srcBpr = cursor->BytesPerRow();
-			for (uint32 y = 0; y < h; y++)
-				memcpy(dst + y * w * 4U, src + y * srcBpr, w * 4U);
+	{
+		AutoReadLocker clientRead(fClientLock);
+		if (fRotation == 0 && fClient != NULL && !_IsClientDead()
+			&& cursor != NULL && fCursorBlob.host_ptr != NULL
+			&& cursor->Bits() != NULL) {
+			uint32 w = (uint32)cursor->Width();
+			uint32 h = (uint32)cursor->Height();
+			if (w > 0 && h > 0 && w <= VENUS_KMS_MAX_CURSOR_DIM
+				&& h <= VENUS_KMS_MAX_CURSOR_DIM) {
+				uint8* dst = (uint8*)fCursorBlob.host_ptr;
+				const uint8* src = (const uint8*)cursor->Bits();
+				uint32 srcBpr = cursor->BytesPerRow();
+				for (uint32 y = 0; y < h; y++)
+					memcpy(dst + y * w * 4U, src + y * srcBpr, w * 4U);
 
-			struct venus_cmd_kms_set_cursor cmd;
-			memset(&cmd, 0, sizeof(cmd));
-			cmd.output_id = fOutputIndex;
-			cmd.visible = (IsCursorVisible() && fDragBitmap.Get() == NULL)
-				? 1U : 0U;
-			cmd.x = (int32)CursorPosition().x;
-			cmd.y = (int32)CursorPosition().y;
-			cmd.hot_x = (int32)cursor->GetHotSpot().x;
-			cmd.hot_y = (int32)cursor->GetHotSpot().y;
-			cmd.width = w;
-			cmd.height = h;
-			cmd.cursor_resource_id = fCursorBlob.resource_id;
-			cmd.cursor_shm_offset = fCursorBlob.shm_offset;
-			int rc = venus_client_kms_set_cursor(fClient, &cmd);
-			if (rc == 0)
-				cursorUploaded = true;
-			else if (rc == VENUS_ERR_PIPE)
-				_MarkClientDead();
+				struct venus_cmd_kms_set_cursor cmd;
+				memset(&cmd, 0, sizeof(cmd));
+				cmd.output_id = fOutputIndex;
+				cmd.visible = (IsCursorVisible() && fDragBitmap.Get() == NULL)
+					? 1U : 0U;
+				cmd.x = (int32)CursorPosition().x;
+				cmd.y = (int32)CursorPosition().y;
+				cmd.hot_x = (int32)cursor->GetHotSpot().x;
+				cmd.hot_y = (int32)cursor->GetHotSpot().y;
+				cmd.width = w;
+				cmd.height = h;
+				cmd.cursor_resource_id = fCursorBlob.resource_id;
+				cmd.cursor_shm_offset = fCursorBlob.shm_offset;
+				int rc = venus_client_kms_set_cursor(fClient, &cmd);
+				if (rc == 0)
+					cursorUploaded = true;
+				else if (rc == VENUS_ERR_PIPE)
+					_MarkClientDead();
+			}
 		}
 	}
 
@@ -844,6 +1045,7 @@ void
 VenusHWInterface::SetCursorVisible(bool visible)
 {
 	HWInterface::SetCursorVisible(visible);
+	AutoReadLocker clientRead(fClientLock);
 	if (fClient == NULL || _IsClientDead() || !fHardwareCursorEnabled)
 		return;
 	struct venus_cmd_kms_set_cursor cmd;
@@ -863,7 +1065,7 @@ VenusHWInterface::MoveCursorTo(float x, float y)
 	// Fast path: when KMS hardware cursor is active with no drag bitmap,
 	// move the hardware cursor plane directly without triggering a 2D
 	// desktop frame present on every pointer event.
-	if (fRotation == 0 && fClient != NULL && !_IsClientDead()
+	if (fRotation == 0 && !_IsClientDead()
 		&& fHardwareCursorEnabled && fDragBitmap.Get() == NULL) {
 		if (!LockParallelAccess())
 			return;
@@ -887,14 +1089,17 @@ VenusHWInterface::MoveCursorTo(float x, float y)
 		UnlockParallelAccess();
 
 		if (moved || needUnhide) {
-			struct venus_cmd_kms_set_cursor cmd;
-			memset(&cmd, 0, sizeof(cmd));
-			cmd.output_id = fOutputIndex;
-			cmd.visible = visible ? 1U : 0U;
-			cmd.x = (int32)x;
-			cmd.y = (int32)y;
-			if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
-				_MarkClientDead();
+			AutoReadLocker clientRead(fClientLock);
+			if (fClient != NULL && !_IsClientDead()) {
+				struct venus_cmd_kms_set_cursor cmd;
+				memset(&cmd, 0, sizeof(cmd));
+				cmd.output_id = fOutputIndex;
+				cmd.visible = visible ? 1U : 0U;
+				cmd.x = (int32)x;
+				cmd.y = (int32)y;
+				if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
+					_MarkClientDead();
+			}
 		}
 		return;
 	}
@@ -907,18 +1112,21 @@ void
 VenusHWInterface::SetDragBitmap(const ServerBitmap* bitmap,
 	const BPoint& offsetFromCursor)
 {
-	if (fRotation == 0 && fClient != NULL && !_IsClientDead()
-		&& fCursorUploaded) {
-		bool enableHwCursor = (bitmap == NULL);
-		fHardwareCursorEnabled = enableHwCursor;
-		struct venus_cmd_kms_set_cursor cmd;
-		memset(&cmd, 0, sizeof(cmd));
-		cmd.output_id = fOutputIndex;
-		cmd.visible = (enableHwCursor && IsCursorVisible()) ? 1U : 0U;
-		cmd.x = (int32)CursorPosition().x;
-		cmd.y = (int32)CursorPosition().y;
-		if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
-			_MarkClientDead();
+	{
+		AutoReadLocker clientRead(fClientLock);
+		if (fRotation == 0 && fClient != NULL && !_IsClientDead()
+			&& fCursorUploaded) {
+			bool enableHwCursor = (bitmap == NULL);
+			fHardwareCursorEnabled = enableHwCursor;
+			struct venus_cmd_kms_set_cursor cmd;
+			memset(&cmd, 0, sizeof(cmd));
+			cmd.output_id = fOutputIndex;
+			cmd.visible = (enableHwCursor && IsCursorVisible()) ? 1U : 0U;
+			cmd.x = (int32)CursorPosition().x;
+			cmd.y = (int32)CursorPosition().y;
+			if (venus_client_kms_set_cursor(fClient, &cmd) == VENUS_ERR_PIPE)
+				_MarkClientDead();
+		}
 	}
 	HWInterface::SetDragBitmap(bitmap, offsetFromCursor);
 }
@@ -983,8 +1191,9 @@ VenusHWInterface::SetPageFlipping(bool enable)
 bool
 VenusHWInterface::SupportsHardware3DOverlays() const
 {
+	AutoReadLocker clientRead(fClientLock);
 	BAutolock locker(fConfigLock);
-	return fRotation == 0 && fClient != NULL
+	return fRotation == 0 && !_IsClientDead() && fClient != NULL
 		&& fKmsConfig.vram_composite_active != 0;
 }
 
@@ -1062,6 +1271,7 @@ status_t
 VenusHWInterface::_PresentDirtyRect(int32 x, int32 y, uint32 w, uint32 h,
 	bool vsync)
 {
+	AutoReadLocker clientRead(fClientLock);
 	if (fClient == NULL || fFrontBuffer.InitCheck() != B_OK)
 		return B_NO_INIT;
 	if (_IsClientDead())

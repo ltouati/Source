@@ -45,8 +45,14 @@ struct microvm_config {
 	uint16_t igd_lpc_vid;
 	uint16_t igd_lpc_did;
 	const char *igd_opregion_path;
+	uint32_t watchdog_sec;	/* Guest heartbeat stall timeout in seconds (0 = off) */
 	bool verbose;
 };
+
+#define MICROVM_EXIT_OK			0
+#define MICROVM_EXIT_ERROR		1
+#define MICROVM_EXIT_WATCHDOG		2
+#define MICROVM_EXIT_GUEST_CRASH	3
 
 int microvm_run_nvmm(const struct microvm_config *cfg);
 

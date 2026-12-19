@@ -4985,9 +4985,23 @@ run_event_loop(struct guestd_state *g)
 {
 	uint8_t payload[VENUS_MAX_MSG_PAYLOAD];
 	uint64_t last_work_ns = 0;
+	uint64_t heartbeat_seq = 0;
+	uint64_t last_hb_ns = 0;
 
 	while (!g_quit) {
 		bool did_work = false;
+		uint64_t loop_now = monotonic_ns();
+		if (heartbeat_seq == 0 ||
+		    (loop_now >= last_hb_ns && loop_now - last_hb_ns >= 200000000ULL)) {
+			heartbeat_seq++;
+			last_hb_ns = loop_now;
+			if (g->ch0_hdr != NULL)
+				venus_atomic_store_rel(&g->ch0_hdr->guest_heartbeat, heartbeat_seq);
+			if (g->channels[0].hdr != NULL && g->channels[0].hdr != g->ch0_hdr) {
+				venus_atomic_store_rel(&g->channels[0].hdr->guest_heartbeat,
+					heartbeat_seq);
+			}
+		}
 
 		if (g->ch0_hdr != NULL &&
 		    (venus_atomic_load_acq(&g->ch0_hdr->host_status)

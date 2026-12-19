@@ -107,13 +107,19 @@ private:
 			void				_StopHotplugWatcher();
 	static	status_t			_HotplugWatcherEntry(void* data);
 			status_t			_HotplugWatcher();
+			bool				_RecoverConnection(uint64_t& lastSeq);
 	static	void				_KmsModeToDisplayMode(
 									const struct venus_kms_mode& kms,
 									display_mode& out);
 
 private:
 			uint32				fOutputIndex;
+			char				fSocketPath[256];
+			// Lock order: HWInterface -> fFloatingOverlaysLock -> fClientLock
+			// -> fConfigLock / fOverlayLock. Only _HotplugWatcher() (joined by
+			// Shutdown() before teardown) swaps fClient while active.
 			struct venus_client* fClient;
+			mutable MultiLocker	fClientLock;
 			uint32_t			fContextId;
 			struct venus_rsp_kms_get_config fKmsConfig;
 			struct venus_blob	fDesktopBlob;

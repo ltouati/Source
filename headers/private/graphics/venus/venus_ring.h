@@ -163,9 +163,10 @@ struct venus_shm_header {
 	/* Cachelines 7..23 (1088 bytes): Multi-Client Channel Directory (BAR2 only) */
 	struct venus_channel_dir channel_dir;
 
-	/* Cacheline 24: KMS hotplug generation (written by guest on Channel 0) */
+	/* Cacheline 24: KMS hotplug generation & guest watchdog heartbeat (ch0) */
 	VENUS_ATOMIC(uint64_t) kms_hotplug_seq;
-	uint8_t _pad_kms[VENUS_CACHELINE_SIZE - 8];
+	VENUS_ATOMIC(uint64_t) guest_heartbeat;
+	uint8_t _pad_kms[VENUS_CACHELINE_SIZE - 16];
 
 	uint8_t _reserved[VENUS_SHM_HEADER_SIZE - (8 * VENUS_CACHELINE_SIZE)
 		- sizeof(struct venus_channel_dir)];

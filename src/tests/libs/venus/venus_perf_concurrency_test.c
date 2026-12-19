@@ -1947,6 +1947,137 @@ test_kms_hotplug_security_and_bounds(const char *guestd_path)
 	return 0;
 }
 
+static int
+test_kms_heartbeat_and_sigkill_crash_recovery(const char *guestd_path)
+{
+	printf("[TEST 17] Phase 3B Guest Heartbeat & Abrupt SIGKILL Crash Recovery...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t17_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	CHECK(pid > 0, "spawn initial guestd");
+
+	struct venus_client *kms = NULL;
+	CHECK(venus_client_connect_ex(sock, "t17_kms", VENUS_CHAN_CLASS_KMS_REALTIME,
+		&kms) == 0, "connect kms #1");
+
+	/* Verify guest heartbeat ticks monotonically */
+	uint64_t hb1 = venus_client_guest_heartbeat(kms);
+	usleep(260000);
+	uint64_t hb2 = venus_client_guest_heartbeat(kms);
+	CHECK(hb2 > hb1 && hb2 >= 2, "guest heartbeat advances monotonically");
+
+	uint32_t ctx = 0;
+	CHECK(venus_client_ctx_create(kms, VENUS_CAPSET_ID_VENUS, "kms", &ctx) == 0, "ctx #1");
+	struct venus_blob fb;
+	memset(&fb, 0, sizeof(fb));
+	CHECK(venus_client_blob_create(kms, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 320ULL * 240ULL * 4ULL, &fb) == 0, "fb #1");
+
+	uint32_t *px = (uint32_t *)fb.host_ptr;
+	for (uint32_t i = 0; i < 320U * 240U; i++)
+		px[i] = 0xFF224488U;
+	uint32_t expected_crc = venus_crc32(fb.host_ptr, 320U * 240U * 4U);
+
+	struct venus_cmd_kms_present_frame pf;
+	struct venus_rsp_kms_present_frame pr;
+	memset(&pf, 0, sizeof(pf));
+	pf.output_id = 0;
+	pf.flags = VENUS_KMS_PRESENT_READBACK_CRC;
+	pf.desktop_resource_id = fb.resource_id;
+	pf.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pf.desktop_shm_offset = fb.shm_offset;
+	pf.desktop_width = 320;
+	pf.desktop_height = 240;
+	pf.desktop_stride = 320 * 4;
+	pf.frame_seq = 1;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr) == 0, "present #1 before crash");
+	if (pr.used_vram_gpu)
+		CHECK(pr.composited_crc32 == expected_crc, "pre-crash CRC matches");
+
+	/* Start hotplug watcher thread, then abruptly SIGKILL guestd (simulating kill -9 gpu_microvm) */
+	struct hotplug_wait_ctx wctx;
+	memset(&wctx, 0, sizeof(wctx));
+	wctx.client = kms;
+	wctx.after_seq = venus_client_kms_hotplug_seq(kms);
+	wctx.timeout_ms = 3000;
+	pthread_t wtid;
+	CHECK(pthread_create(&wtid, NULL, hotplug_wait_thread, &wctx) == 0, "spawn watcher");
+	usleep(20000);
+
+	/* Snapshot saved desktop pixels before tearing down dead client (mirrors VenusHWInterface) */
+	uint8_t *saved_fb = (uint8_t *)malloc(320U * 240U * 4U);
+	CHECK(saved_fb != NULL, "alloc saved desktop copy");
+	memcpy(saved_fb, fb.host_ptr, 320U * 240U * 4U);
+
+	kill(pid, SIGKILL);
+	int st = 0;
+	waitpid(pid, &st, 0);
+
+	pthread_join(wtid, NULL);
+	CHECK(wctx.rc == VENUS_ERR_PIPE, "watcher detects SIGKILL immediately with VENUS_ERR_PIPE");
+	CHECK(venus_client_ping(kms, 500) == VENUS_ERR_PIPE,
+		"RPC on dead client returns VENUS_ERR_PIPE cleanly");
+
+	/* Clean up dead client without sending destroy RPCs */
+	venus_client_disconnect(kms);
+	kms = NULL;
+	unlink(sock);
+
+	/* Restart fresh guestd on same socket (simulating venus-microvm-launch recovery) */
+	pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	CHECK(pid > 0, "spawn recovered guestd");
+
+	CHECK(venus_client_connect_ex(sock, "t17_kms_rec", VENUS_CHAN_CLASS_KMS_REALTIME,
+		&kms) == 0, "reconnect kms after SIGKILL");
+	uint64_t hb_rec1 = venus_client_guest_heartbeat(kms);
+	usleep(260000);
+	uint64_t hb_rec2 = venus_client_guest_heartbeat(kms);
+	CHECK(hb_rec2 > hb_rec1, "recovered guest heartbeat ticks monotonically");
+
+	uint32_t ctx2 = 0;
+	CHECK(venus_client_ctx_create(kms, VENUS_CAPSET_ID_VENUS, "kms_rec", &ctx2) == 0,
+		"recreate ctx");
+	struct venus_cmd_kms_set_mode mc;
+	memset(&mc, 0, sizeof(mc));
+	mc.output_id = 0;
+	mc.width = 320;
+	mc.height = 240;
+	mc.refresh_mhz = 60000;
+	mc.vrr_enable = 0xFFFFFFFFU;
+	CHECK(venus_client_kms_set_mode(kms, &mc) == 0, "restore mode after recovery");
+
+	struct venus_blob fb2;
+	memset(&fb2, 0, sizeof(fb2));
+	CHECK(venus_client_blob_create(kms, ctx2, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 320ULL * 240ULL * 4ULL, &fb2) == 0, "recreate fb");
+	memcpy(fb2.host_ptr, saved_fb, 320U * 240U * 4U);
+	free(saved_fb);
+
+	memset(&pf, 0, sizeof(pf));
+	pf.output_id = 0;
+	pf.flags = VENUS_KMS_PRESENT_READBACK_CRC;
+	pf.desktop_resource_id = fb2.resource_id;
+	pf.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pf.desktop_shm_offset = fb2.shm_offset;
+	pf.desktop_width = 320;
+	pf.desktop_height = 240;
+	pf.desktop_stride = 320 * 4;
+	pf.frame_seq = 2;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr) == 0, "present restored desktop");
+	if (pr.used_vram_gpu)
+		CHECK(pr.composited_crc32 == expected_crc, "restored desktop CRC matches pre-crash");
+
+	CHECK(venus_client_blob_destroy(kms, ctx2, &fb2) == 0, "fb2 destroy");
+	CHECK(venus_client_ctx_destroy(kms, ctx2) == 0, "ctx2 destroy");
+	venus_client_disconnect(kms);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Guest heartbeat & abrupt SIGKILL crash recovery verified (CRC=0x%08x intact)\n",
+		expected_crc);
+	return 0;
+}
+
 
 int
 main(int argc, char **argv)
@@ -1981,6 +2112,7 @@ main(int argc, char **argv)
 		(void)test_video_bridge_real_h264_decode_and_mode_b_scanout(guestd_path);
 		(void)test_kms_multi_output_and_live_hotplug(guestd_path);
 		(void)test_kms_hotplug_security_and_bounds(guestd_path);
+		(void)test_kms_heartbeat_and_sigkill_crash_recovery(guestd_path);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}
