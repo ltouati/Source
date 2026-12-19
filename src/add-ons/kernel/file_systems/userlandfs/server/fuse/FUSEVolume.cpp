@@ -774,7 +774,7 @@ printf("FUSEVolume::Mount()\n");
 	if (fuseError != 0)
 		RETURN_ERROR(fuseError);
 
-	if (!fUseNodeIDs)
+	if (!fUseNodeIDs || fOps != NULL)
 		st.st_ino = FUSE_ROOT_ID;
 
 	// create a node and an entry object for the root node
@@ -2272,8 +2272,11 @@ FUSEVolume::ReadDir(void* _node, void* _cookie, void* buffer, size_t bufferSize,
 				struct dirent* dirent = (struct dirent*)buffer;
 				while (countRead < count
 					&& (char*)dirent + offsetof(struct dirent, d_name) < (char*)buffer + fuseError
-					&& dirent->d_reclen > 0
+					&& (size_t)dirent->d_reclen > offsetof(struct dirent, d_name)
 					&& (char*)dirent + dirent->d_reclen <= (char*)buffer + fuseError) {
+					ino_t entryID;
+					if (_GetNodeID(node, dirent->d_name, &entryID))
+						dirent->d_ino = entryID;
 					countRead++;
 					dirent = (struct dirent*)(((char*)dirent) + dirent->d_reclen);
 				}
@@ -2743,7 +2746,9 @@ FUSEVolume::_InternalGetNode(FUSENode* dir, const char* entryName,
 	int fuseError;
 	struct stat st;
 	if (fOps != NULL) {
-		fuseError = fuse_ll_lookup(fOps, dir->id, entryName, &st);
+		ino_t dirID = dir->id;
+		locker.Unlock();
+		fuseError = fuse_ll_lookup(fOps, dirID, entryName, &st);
 	} else {
 		// construct a path for the entry
 		char path[B_PATH_NAME_LENGTH];
@@ -2759,6 +2764,8 @@ FUSEVolume::_InternalGetNode(FUSENode* dir, const char* entryName,
 	}
 	if (fuseError != 0)
 		return fuseError;
+
+	locker.Lock();
 
 	// lookup the entry in the table again
 	entry = fEntries.Lookup(FUSEEntryRef(dir->id, entryName));
@@ -2807,8 +2814,6 @@ FUSEVolume::_InternalGetNode(FUSENode* dir, const char* entryName,
 
 	fEntries.Insert(entry);
 	node->entries.Add(entry);
-
-	locker.Unlock();
 
 	// get a reference for the caller
 	node->refCount++;
@@ -3343,112 +3348,18 @@ FUSEVolume::_AddReadDirEntryLowLevel(ReadDirBuffer* buffer, char* buf, size_t bu
 	PRINT(("FUSEVolume::_AddReadDirEntryLowLevel(%p, \"%s\", %#x, %" B_PRId64 ", %"
 		B_PRId64 "\n", buffer, name, type, nodeID, offset));
 
-	AutoLocker<Locker> locker(fLock);
+	size_t entryLen = offsetof(struct dirent, d_name) + strlen(name) + 1;
+	entryLen = ROUNDUP(entryLen, 8);
+	if (buf == NULL || bufsize < entryLen)
+		return 1;
 
-	size_t entryLen = 0;
-
-	// create a node and an entry, if necessary
-	ino_t dirID = buffer->directory->id;
-	FUSEEntry* entry;
-	if (strcmp(name, ".") == 0) {
-		// current dir entry
-		nodeID = dirID;
-		type = S_IFDIR;
-	} else if (strcmp(name, "..") == 0) {
-		// parent dir entry
-		FUSEEntry* parentEntry = buffer->directory->entries.Head();
-		if (parentEntry == NULL) {
-			ERROR(("FUSEVolume::_AddReadDirEntry(): dir %" B_PRId64
-				" has no entry!\n", dirID));
-			return 0;
-		}
-		nodeID = parentEntry->parent->id;
-		type = S_IFDIR;
-	} else if ((entry = fEntries.Lookup(FUSEEntryRef(dirID, name))) == NULL) {
-		// get the node
-		FUSENode* node = NULL;
-		if (fUseNodeIDs)
-			node = fNodes.Lookup(nodeID);
-		else
-			nodeID = _GenerateNodeID();
-
-		if (node == NULL) {
-			// no node yet -- create one
-
-			// If we don't have a valid type, we need to stat the node first.
-			if (type == 0) {
-				struct stat st;
-				int fuseError;
-				if (fOps != NULL) {
-					fuseError = fuse_ll_getattr(fOps, node->id, &st);
-				} else {
-					char path[B_PATH_NAME_LENGTH];
-					size_t pathLen;
-					status_t error = _BuildPath(buffer->directory, name, path,
-							pathLen);
-					if (error != B_OK) {
-						buffer->error = error;
-						return 0;
-					}
-
-					locker.Unlock();
-
-					// stat the path
-					fuseError = fuse_fs_getattr(fFS, path, &st);
-				}
-
-				locker.Lock();
-
-				if (fuseError != 0) {
-					buffer->error = fuseError;
-					return 0;
-				}
-
-				type = st.st_mode & S_IFMT;
-			}
-
-			node = new(std::nothrow) FUSENode(nodeID, type);
-			if (node == NULL) {
-				buffer->error = B_NO_MEMORY;
-				return 1;
-			}
-			PRINT(("  -> create node: %p, id: %" B_PRId64 "\n", node, nodeID));
-
-			fNodes.Insert(node);
-		} else {
-			// get a node reference for the entry
-			node->refCount++;
-		}
-
-		// create the entry
-		entry = FUSEEntry::Create(buffer->directory, name, node);
-		if (entry == NULL) {
-			_PutNode(node);
-			buffer->error = B_NO_MEMORY;
-			return 1;
-		}
-
-		buffer->directory->refCount++;
-			// dir reference for the entry
-
-		fEntries.Insert(entry);
-		node->entries.Add(entry);
-	} else {
-		// TODO: Check whether the node's ID matches the one we got (if any)!
-		nodeID = entry->node->id;
-		type = entry->node->type;
-	}
-
-	// fill in the dirent
+	// Fill in the dirent with the filesystem's hint; low-level node IDs and
+	// FUSENode/FUSEEntry mappings are resolved through lookup in ReadDir()
+	// once fuse_ll_readdir() returns.
 	dirent* dirEntry = (dirent*)(buf);
 	dirEntry->d_dev = fID;
 	dirEntry->d_ino = nodeID;
 	strcpy(dirEntry->d_name, name);
-
-	// align the entry length, so the next dirent will be aligned
-	entryLen = offsetof(struct dirent, d_name) + strlen(name) + 1;
-	entryLen = ROUNDUP(entryLen, 8);
-
 	dirEntry->d_reclen = entryLen;
 
 	// update the buffer

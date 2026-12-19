@@ -24,6 +24,7 @@
 struct fuse_req {
 	fuse_req()
 		: fReplyResult(0),
+		fReplyBufSize(0),
 		fReplyBuf(NULL)
 	{
 		sem_init(&fSyncSem, 0, 0);
@@ -43,6 +44,7 @@ struct fuse_req {
 
 	sem_t fSyncSem;
 	ssize_t fReplyResult;
+	size_t fReplyBufSize;
 
 	ReadDirBufferFiller fRequestFiller;
 	void* fRequestCookie;
@@ -90,8 +92,12 @@ fuse_ll_lookup(const fuse_lowlevel_ops* ops, fuse_ino_t parent, const char *name
 	fuse_req request;
 	ops->lookup(&request, parent, name);
 	request.Wait();
-	*st = request.fReplyEntry.attr;
-	st->st_ino = request.fReplyEntry.ino;
+	if (request.fReplyResult == 0) {
+		if (request.fReplyEntry.ino == 0)
+			return B_ENTRY_NOT_FOUND;
+		*st = request.fReplyEntry.attr;
+		st->st_ino = request.fReplyEntry.ino;
+	}
 	return request.fReplyResult;
 }
 
@@ -245,6 +251,7 @@ fuse_ll_read(const fuse_lowlevel_ops* ops, fuse_ino_t ino, char* buffer, size_t 
 
 	fuse_req request;
 	request.fReplyBuf = buffer;
+	request.fReplyBufSize = bufferSize;
 	ops->read(&request, ino, bufferSize, position, ffi);
 	request.Wait();
 	return request.fReplyResult;
@@ -334,6 +341,7 @@ fuse_ll_readdir(const fuse_lowlevel_ops* ops, fuse_ino_t ino, void* cookie, char
 
 	fuse_req request;
 	request.fReplyBuf = buffer;
+	request.fReplyBufSize = bufferSize;
 
 	request.fRequestFiller = filler;
 	request.fRequestCookie = cookie;
@@ -381,6 +389,7 @@ fuse_ll_getxattr(const fuse_lowlevel_ops* ops, fuse_ino_t ino, const char *name,
 
 	fuse_req request;
 	request.fReplyBuf = buffer;
+	request.fReplyBufSize = size;
 	ops->getxattr(&request, ino, name, size);
 	request.Wait();
 	return request.fReplyResult;
@@ -395,6 +404,7 @@ fuse_ll_listxattr(const fuse_lowlevel_ops* ops, fuse_ino_t ino, char* buffer, si
 
 	fuse_req request;
 	request.fReplyBuf = (char*)buffer;
+	request.fReplyBufSize = size;
 	ops->listxattr(&request, ino, size);
 	request.Wait();
 	return request.fReplyResult;
@@ -473,9 +483,16 @@ fuse_reply_open(fuse_req_t req, const struct fuse_file_info* f)
 int
 fuse_reply_buf(fuse_req_t req, const char *buf, size_t size)
 {
-	if (size > 0 && buf != NULL && req->fReplyBuf != NULL
-		&& req->fReplyBuf != buf) {
-		memcpy(req->fReplyBuf, buf, size);
+	if (size > 0) {
+		if (buf == NULL || req->fReplyBuf == NULL) {
+			req->fReplyResult = B_BAD_VALUE;
+			req->Notify();
+			return B_BAD_VALUE;
+		}
+		if (size > req->fReplyBufSize)
+			size = req->fReplyBufSize;
+		if (req->fReplyBuf != buf)
+			memcpy(req->fReplyBuf, buf, size);
 	}
 
 	req->fReplyResult = size;
@@ -540,7 +557,7 @@ size_t fuse_add_direntry(fuse_req_t req, char *buf, size_t bufsize, const char *
 	// align the entry length, so the next dirent will be aligned
 	entryLen = ROUNDUP(entryLen, 8);
 
-	if (stbuf != NULL) {
+	if (buf != NULL && entryLen <= bufsize) {
 		req->fRequestFiller(req->fRequestCookie, buf, bufsize, name, stbuf, off);
 	}
 
