@@ -164,6 +164,7 @@ private:
 			int32				fFourFingerStartY;
 			int32				fPendingSwipeX;
 			int32				fPendingSwipeY;
+			bool				fWasMultiFinger;
 };
 
 
