@@ -697,19 +697,14 @@ TBarApp::MessageReceived(BMessage* message)
 		case kMsgSetTeamIcon:
 		{
 			status_t status = B_BAD_VALUE;
-			team_id senderTeam = message->ReturnAddress().Team();
 			team_id team = -1;
 			status_t findTeam = message->FindInt32("team", &team);
 			if (findTeam == B_NAME_NOT_FOUND)
-				team = senderTeam;
+				team = message->ReturnAddress().Team();
 			else if (findTeam != B_OK)
 				team = -1;
 
-			if (senderTeam < 0 || team < 0) {
-				status = B_BAD_VALUE;
-			} else if (team != senderTeam) {
-				status = B_PERMISSION_DENIED;
-			} else {
+			if (team >= 0) {
 				BBitmap* customIcon = ExtractCustomIcon(message);
 				if (customIcon != NULL)
 					status = SetTeamIcon(team, customIcon);
