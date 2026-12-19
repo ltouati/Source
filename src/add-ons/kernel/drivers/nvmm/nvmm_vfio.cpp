@@ -624,7 +624,18 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 	slot->func = args->func;
 	slot->reserved_pci = true;
 
-	/* Detect PCIe FLR or PCI Advanced Features (AF) FLR capability */
+	uint32_t attach_flags = 0;
+	if (args->segment == 0 && args->bus == 0 && args->dev == 2 && args->func == 0
+	    && pinfo.vendor_id == 0x8086U && pinfo.class_base == PCI_display) {
+		slot->is_intel_igd = true;
+		attach_flags |= NVMM_VTD_ATTACH_IGD_RMRR_OK;
+	}
+
+	/* Detect PCIe FLR or PCI Advanced Features (AF) FLR capability.
+	 * Skip AF FLR on Intel IGD (0000:00:02.0): Haswell/Broadwell/Skylake
+	 * integrated graphics advertise cap 0x13 but hang when AF FLR is
+	 * executed (matches Linux PCI_DEV_FLAGS_NO_FLR_RESET). Display plane
+	 * quiesce + kept-armed VT-d DRHD[0] isolate IGD DMA safely instead. */
 	uint8_t pcie_off = 0;
 	if (pci->find_pci_capability(args->bus, args->dev, args->func,
 		PCI_CAP_ID_PCIE, &pcie_off) == B_OK && pcie_off != 0) {
@@ -636,8 +647,9 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 		}
 	}
 	uint8_t af_off = 0;
-	if (!slot->has_flr && pci->find_pci_capability(args->bus, args->dev,
-		args->func, PCI_CAP_ID_AF, &af_off) == B_OK && af_off != 0) {
+	if (!slot->has_flr && !slot->is_intel_igd
+	    && pci->find_pci_capability(args->bus, args->dev, args->func,
+		PCI_CAP_ID_AF, &af_off) == B_OK && af_off != 0) {
 		uint8_t afcap = (uint8_t)pci->read_pci_config(args->bus, args->dev,
 			args->func, (uint16_t)(af_off + 0x03), 1);
 		if ((afcap & (PCI_AF_CAP_TP | PCI_AF_CAP_FLR))
@@ -651,11 +663,7 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 
 	nvmm_pt_read_bars(pci, &pinfo, slot->bars);
 
-	uint32_t attach_flags = 0;
-	if (args->segment == 0 && args->bus == 0 && args->dev == 2 && args->func == 0
-	    && pinfo.vendor_id == 0x8086U && pinfo.class_base == PCI_display) {
-		slot->is_intel_igd = true;
-		attach_flags |= NVMM_VTD_ATTACH_IGD_RMRR_OK;
+	if (slot->is_intel_igd) {
 		nvmm_pt_quiesce_igd_display(pci, args->bus, args->dev, args->func,
 			slot->bars);
 	}
