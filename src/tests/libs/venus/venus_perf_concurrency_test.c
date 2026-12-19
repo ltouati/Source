@@ -1,0 +1,999 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ *
+ * TDD concurrency, performance-isolation, and coherency regression suite:
+ *  1. Direct BAR4 WB placement vs detached host-RAM HOST_SHADOW spill +
+ *     multi-chunk (> 4 MiB) bounce sync integrity and zero arena leaks
+ *  2. VENUS_BLOB_SYNC_FLAG_DIRTY_RANGE exact dirty tracking & wire bounds
+ *     rejection (overflow, OOB, invalid direction, unknown flag bits)
+ *  3. venus_client_wait_fence wakeup-race stress across pause/yield/poll
+ *  4. Channel 0 KMS_PRESENT_FRAME concurrency isolation vs Channel 1 3D RPCs
+ *     (verifies dedicated KMS worker thread never stalls 3D clients)
+ *  5. Concurrent KMS present + cursor + mode set + suspend/resume lifecycle
+ *  6. Explicit coherency range-coalescing & overflow-safe arithmetic tests
+ *
+ * Usage:
+ *   venus_perf_concurrency_test --guestd /path/to/venus_guestd
+ */
+
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <getopt.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <graphics/venus/venus_client.h>
+#include <graphics/venus/venus_kms_wire.h>
+#include <graphics/venus/venus_mesa_winsys.h>
+#include <graphics/venus/venus_protocol.h>
+#include <graphics/venus/venus_ring.h>
+
+static int g_failures = 0;
+
+#define CHECK(cond, msg) do { \
+	if (!(cond)) { \
+		fprintf(stderr, "  [FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+		g_failures++; \
+		return -1; \
+	} \
+} while (0)
+
+
+static double
+now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+
+static pid_t
+spawn_guestd(const char *guestd_path, const char *socket_path,
+	const char *shm_mb, const char *kms_delay_ms)
+{
+	unlink(socket_path);
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (kms_delay_ms != NULL) {
+			execl(guestd_path, guestd_path,
+				"--loopback", socket_path,
+				"--shm-mb", shm_mb,
+				"--test-kms-delay-ms", kms_delay_ms,
+				(char *)NULL);
+		} else {
+			execl(guestd_path, guestd_path,
+				"--loopback", socket_path,
+				"--shm-mb", shm_mb,
+				(char *)NULL);
+		}
+		perror("execl venus_guestd");
+		_exit(127);
+	}
+	if (pid < 0)
+		return -1;
+
+	/* Wait up to 5 seconds for loopback socket to appear */
+	for (int i = 0; i < 250; i++) {
+		struct stat st;
+		if (stat(socket_path, &st) == 0)
+			return pid;
+		usleep(20000);
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	return -1;
+}
+
+
+static void
+stop_guestd(pid_t pid, const char *socket_path)
+{
+	if (pid > 0) {
+		kill(pid, SIGTERM);
+		int status = 0;
+		for (int i = 0; i < 50; i++) {
+			if (waitpid(pid, &status, WNOHANG) == pid)
+				break;
+			usleep(20000);
+		}
+		kill(pid, SIGKILL);
+		(void)waitpid(pid, &status, 0);
+	}
+	if (socket_path != NULL)
+		unlink(socket_path);
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 1: Direct BAR4 WB Placement vs Detached Host-RAM Spill & Bounce Sync  */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_host_shadow_direct_bar4_and_spill(const char *guestd_path)
+{
+	printf("[TEST 1] HOST_SHADOW direct BAR4 WB placement, spill & 6 MiB bounce sync...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t1_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	CHECK(pid > 0, "failed to spawn venus_guestd");
+
+	struct venus_client *vc = NULL;
+	int rc = venus_client_connect_ex(sock, "perf-t1",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
+	if (rc != 0) {
+		stop_guestd(pid, sock);
+		CHECK(false, "venus_client_connect_ex failed");
+	}
+
+	uint32_t ctx_id = 0;
+	rc = venus_client_ctx_create(vc, VENUS_CAPSET_ID_VENUS, "t1-ctx", &ctx_id);
+	CHECK(rc == 0 && ctx_id != 0, "ctx_create failed");
+
+	/*
+	 * 1a. Allocate 4x 2 MiB HOST3D | HOST_SHADOW BOs on a 32 MiB arena:
+	 *     All 4 leave >= 12 MiB headroom, so all 4 MUST land directly in BAR4.
+	 */
+	struct venus_blob direct_bos[4];
+	memset(direct_bos, 0, sizeof(direct_bos));
+	for (int i = 0; i < 4; i++) {
+		rc = venus_client_blob_create(vc, ctx_id, VENUS_BLOB_MEM_HOST3D,
+			VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_HOST_SHADOW,
+			0, 2ULL << 20, &direct_bos[i]);
+		CHECK(rc == 0, "direct BAR4 HOST_SHADOW create failed");
+		CHECK(direct_bos[i].shm_offset != 0,
+			"expected <=4 MiB BO with >=12 MiB headroom to use direct BAR4");
+		CHECK(direct_bos[i].host_ptr != NULL, "direct BO host_ptr is NULL");
+	}
+
+	/*
+	 * 1b. Allocate a 6 MiB HOST3D | HOST_SHADOW BO (> 4 MiB direct cap and
+	 *     larger than the 4 MiB bounce window): MUST spill to host RAM
+	 *     (shm_offset == 0) and sync cleanly across 2 bounce chunks!
+	 */
+	struct venus_blob big_bo;
+	memset(&big_bo, 0, sizeof(big_bo));
+	rc = venus_client_blob_create(vc, ctx_id, VENUS_BLOB_MEM_HOST3D,
+		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_HOST_SHADOW,
+		0, 6ULL << 20, &big_bo);
+	CHECK(rc == 0, "6 MiB detached HOST_SHADOW create failed");
+	CHECK(big_bo.shm_offset == 0, "expected >4 MiB BO to spill to detached host RAM");
+	CHECK(big_bo.host_ptr != NULL, "detached BO host_ptr is NULL");
+
+	memset(big_bo.host_ptr, 0x5A, (size_t)big_bo.size);
+	rc = venus_client_blob_sync(vc, ctx_id, &big_bo,
+		VENUS_BLOB_SYNC_TO_DEVICE, 0, big_bo.size);
+	CHECK(rc == 0, "6 MiB multi-chunk TO_DEVICE bounce sync failed");
+
+	rc = venus_client_blob_sync(vc, ctx_id, &big_bo,
+		VENUS_BLOB_SYNC_FROM_DEVICE, 0, big_bo.size);
+	CHECK(rc == 0, "6 MiB multi-chunk FROM_DEVICE bounce sync failed");
+
+	/*
+	 * 1c. Allocate more 4 MiB BOs until BAR4 headroom drops below 12 MiB,
+	 *     confirming automatic spill to host RAM with zero OOM!
+	 */
+	struct venus_blob extra_bos[8];
+	memset(extra_bos, 0, sizeof(extra_bos));
+	int spilled_count = 0;
+	for (int i = 0; i < 8; i++) {
+		rc = venus_client_blob_create(vc, ctx_id, VENUS_BLOB_MEM_HOST3D,
+			VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_HOST_SHADOW,
+			0, 4ULL << 20, &extra_bos[i]);
+		CHECK(rc == 0, "extra 4 MiB HOST_SHADOW create must never OOM");
+		if (extra_bos[i].shm_offset == 0)
+			spilled_count++;
+	}
+	CHECK(spilled_count >= 5, "expected automatic host-RAM spill once BAR4 headroom < 12 MiB");
+
+	for (int i = 0; i < 8; i++) {
+		rc = venus_client_blob_destroy(vc, ctx_id, &extra_bos[i]);
+		CHECK(rc == 0, "extra BO destroy failed");
+	}
+	CHECK(venus_client_blob_destroy(vc, ctx_id, &big_bo) == 0, "big BO destroy failed");
+	for (int i = 0; i < 4; i++) {
+		CHECK(venus_client_blob_destroy(vc, ctx_id, &direct_bos[i]) == 0,
+			"direct BO destroy failed");
+	}
+
+	/* Verify BAR4 arena did not leak: a fresh 2 MiB BO must still land in BAR4 */
+	struct venus_blob probe_bo;
+	memset(&probe_bo, 0, sizeof(probe_bo));
+	rc = venus_client_blob_create(vc, ctx_id, VENUS_BLOB_MEM_HOST3D,
+		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_HOST_SHADOW,
+		0, 2ULL << 20, &probe_bo);
+	CHECK(rc == 0 && probe_bo.shm_offset != 0,
+		"post-destroy 2 MiB BO should reuse reclaimed BAR4 arena");
+	CHECK(venus_client_blob_destroy(vc, ctx_id, &probe_bo) == 0, "probe BO destroy failed");
+
+	CHECK(venus_client_ctx_destroy(vc, ctx_id) == 0, "ctx_destroy failed");
+	venus_client_disconnect(vc);
+	stop_guestd(pid, sock);
+	printf("  [PASS] direct BAR4 (4x2 MiB), 6 MiB 2-chunk bounce sync, %d spilled BOs, zero leaks\n",
+		spilled_count);
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 2: Dirty-Range Sync & Wire Bounds / Flag Validation                   */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_blob_sync_dirty_range_and_validation(const char *guestd_path)
+{
+	printf("[TEST 2] VENUS_BLOB_SYNC_FLAG_DIRTY_RANGE & bounds/flag validation...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t2_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	CHECK(pid > 0, "failed to spawn venus_guestd");
+
+	struct venus_client *vc = NULL;
+	int rc = venus_client_connect_ex(sock, "perf-t2",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
+	if (rc != 0) {
+		stop_guestd(pid, sock);
+		CHECK(false, "venus_client_connect_ex failed");
+	}
+
+	uint32_t ctx_id = 0;
+	CHECK(venus_client_ctx_create(vc, VENUS_CAPSET_ID_VENUS, "t2-ctx", &ctx_id) == 0,
+		"ctx_create failed");
+
+	struct venus_blob bo;
+	memset(&bo, 0, sizeof(bo));
+	rc = venus_client_blob_create(vc, ctx_id, VENUS_BLOB_MEM_HOST3D,
+		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_HOST_SHADOW,
+		0, 256ULL << 10, &bo);
+	CHECK(rc == 0 && bo.shm_offset != 0, "256 KiB direct BAR4 BO create failed");
+
+	/* Dirty-range FROM_DEVICE on clean BO must succeed and return [0, 0) */
+	uint64_t ds = 12345, de = 67890;
+	rc = venus_client_blob_sync_range(vc, ctx_id, &bo,
+		VENUS_BLOB_SYNC_FROM_DEVICE, 0, bo.size, &ds, &de);
+	CHECK(rc == 0, "dirty-range FROM_DEVICE failed");
+	CHECK(ds == 0 && de == 0, "clean BO dirty range expected [0, 0)");
+
+	/* Partial subrange sync */
+	ds = 1; de = 1;
+	rc = venus_client_blob_sync_range(vc, ctx_id, &bo,
+		VENUS_BLOB_SYNC_FROM_DEVICE, 4096, 8192, &ds, &de);
+	CHECK(rc == 0 && ds <= de && de <= bo.size, "subrange dirty sync failed");
+
+	/* Invalid client-side bounds & overflow checks */
+	CHECK(venus_client_blob_sync_range(vc, ctx_id, &bo,
+		VENUS_BLOB_SYNC_FROM_DEVICE, 0, 0, &ds, &de) == VENUS_ERR_INVALID,
+		"size==0 must be rejected");
+	CHECK(venus_client_blob_sync_range(vc, ctx_id, &bo,
+		VENUS_BLOB_SYNC_FROM_DEVICE, bo.size, 4096, &ds, &de) == VENUS_ERR_INVALID,
+		"offset==size must be rejected");
+	CHECK(venus_client_blob_sync_range(vc, ctx_id, &bo,
+		VENUS_BLOB_SYNC_FROM_DEVICE, 4096, UINT64_MAX - 4095ULL, &ds, &de) == VENUS_ERR_INVALID,
+		"uint64 overflow must be rejected");
+	CHECK(venus_client_blob_sync_range(vc, ctx_id, &bo,
+		99U, 0, 4096, &ds, &de) == VENUS_ERR_INVALID,
+		"invalid direction must be rejected");
+	CHECK(venus_client_blob_sync_range(vc, ctx_id, &bo,
+		VENUS_BLOB_SYNC_FROM_DEVICE | (1U << 17), 0, 4096, &ds, &de) == VENUS_ERR_INVALID,
+		"unknown direction flag bit must be rejected");
+
+	CHECK(venus_client_blob_destroy(vc, ctx_id, &bo) == 0, "BO destroy failed");
+	CHECK(venus_client_ctx_destroy(vc, ctx_id) == 0, "ctx_destroy failed");
+	venus_client_disconnect(vc);
+	stop_guestd(pid, sock);
+	printf("  [PASS] dirty-range sync & all invalid/overflow/flag checks rejected\n");
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 3: Fence Wait / Wakeup Race Stress (No Missed Wakeups)                */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_wait_fence_no_missed_wakeup_stress(const char *guestd_path)
+{
+	printf("[TEST 3] venus_client_wait_fence rapid-submit wakeup stress...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t3_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", NULL);
+	CHECK(pid > 0, "failed to spawn venus_guestd");
+
+	struct venus_client *vc = NULL;
+	int rc = venus_client_connect_ex(sock, "perf-t3",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &vc);
+	if (rc != 0) {
+		stop_guestd(pid, sock);
+		CHECK(false, "venus_client_connect_ex failed");
+	}
+
+	uint32_t ctx_id = 0;
+	CHECK(venus_client_ctx_create(vc, VENUS_CAPSET_ID_VENUS, "t3-ctx", &ctx_id) == 0,
+		"ctx_create failed");
+
+	const int N = 400;
+	double max_wait_ms = 0.0;
+	double sum_ms = 0.0;
+	for (int i = 0; i < N; i++) {
+		uint64_t fence_id = 0;
+		double t0 = now_ms();
+		rc = venus_client_submit_cs(vc, ctx_id, NULL, 0, NULL, 0, 0, false, &fence_id);
+		CHECK(rc == 0 && fence_id != 0, "submit_cs fence failed");
+		rc = venus_client_wait_fence(vc, fence_id, 2000);
+		CHECK(rc == 0, "wait_fence timed out or failed");
+		double dt = now_ms() - t0;
+		sum_ms += dt;
+		if (dt > max_wait_ms)
+			max_wait_ms = dt;
+		/* Every 50th iteration pause briefly to exercise sleep->wake transition */
+		if ((i % 50) == 49)
+			usleep(3000);
+	}
+
+	CHECK(max_wait_ms < 50.0, "unexpectedly long fence wait spike (>= 50 ms)");
+	CHECK(venus_client_ctx_destroy(vc, ctx_id) == 0, "ctx_destroy failed");
+	venus_client_disconnect(vc);
+	stop_guestd(pid, sock);
+	printf("  [PASS] %d fence submits+waits: avg=%.3f ms max=%.3f ms (zero missed wakeups)\n",
+		N, sum_ms / N, max_wait_ms);
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 4: TDD Concurrency — KMS Channel 0 Must NOT Stall 3D Channel 1        */
+/* -------------------------------------------------------------------------- */
+
+struct kms_flood_args {
+	struct venus_client *kms_vc;
+	uint32_t ctx_id;
+	uint64_t fb_shm_offset;
+	uint32_t frames;
+	atomic_int started;
+	atomic_int completed;
+	atomic_int failed;
+	double total_ms;
+};
+
+static void *
+kms_flood_thread(void *arg)
+{
+	struct kms_flood_args *a = (struct kms_flood_args *)arg;
+	struct venus_cmd_kms_present_frame cmd;
+	struct venus_rsp_kms_present_frame rsp;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.output_id = 0;
+	cmd.flags = VENUS_KMS_PRESENT_VSYNC;
+	cmd.desktop_shm_offset = a->fb_shm_offset;
+	cmd.desktop_width = 320;
+	cmd.desktop_height = 240;
+	cmd.desktop_stride = 320 * 4;
+	cmd.desktop_format = 1;
+	cmd.dirty_w = 320;
+	cmd.dirty_h = 240;
+
+	double t0 = now_ms();
+	atomic_store_explicit(&a->started, 1, memory_order_release);
+	for (uint32_t i = 0; i < a->frames; i++) {
+		cmd.frame_seq = i + 1;
+		memset(&rsp, 0, sizeof(rsp));
+		if (venus_client_kms_present_frame(a->kms_vc, &cmd, &rsp) != 0) {
+			atomic_store_explicit(&a->failed, 1, memory_order_release);
+			break;
+		}
+		atomic_fetch_add_explicit(&a->completed, 1, memory_order_acq_rel);
+	}
+	a->total_ms = now_ms() - t0;
+	return NULL;
+}
+
+static int
+test_kms_ch0_does_not_block_3d_ch1(const char *guestd_path)
+{
+	printf("[TEST 4] TDD Concurrency: 40 ms KMS Channel 0 present must NOT block 3D Channel 1...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t4_%d.sock", (int)getpid());
+	/* Inject 40 ms deterministic latency inside KMS_PRESENT_FRAME (loopback test hook) */
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", "40");
+	CHECK(pid > 0, "failed to spawn venus_guestd with --test-kms-delay-ms 40");
+
+	struct venus_client *kms_vc = NULL;
+	struct venus_client *c3d = NULL;
+	int rc = venus_client_connect_ex(sock, "kms-ch0",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &kms_vc);
+	if (rc != 0) {
+		stop_guestd(pid, sock);
+		CHECK(false, "KMS ch0 attach failed");
+	}
+	rc = venus_client_connect_ex(sock, "3d-ch1",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &c3d);
+	if (rc != 0) {
+		venus_client_disconnect(kms_vc);
+		stop_guestd(pid, sock);
+		CHECK(false, "3D ch1 attach failed");
+	}
+
+	uint32_t kms_ctx = 0, ctx3d = 0;
+	CHECK(venus_client_ctx_create(kms_vc, VENUS_CAPSET_ID_VENUS, "kms", &kms_ctx) == 0,
+		"kms ctx_create failed");
+	CHECK(venus_client_ctx_create(c3d, VENUS_CAPSET_ID_VENUS, "3d", &ctx3d) == 0,
+		"3d ctx_create failed");
+
+	/* Allocate a 320x240 desktop SHM blob on Channel 0 */
+	struct venus_blob fb_blob;
+	memset(&fb_blob, 0, sizeof(fb_blob));
+	rc = venus_client_blob_create(kms_vc, kms_ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 320ULL * 240ULL * 4ULL, &fb_blob);
+	CHECK(rc == 0 && fb_blob.shm_offset != 0, "fb blob create failed");
+	memset(fb_blob.host_ptr, 0x33, (size_t)fb_blob.size);
+
+	struct kms_flood_args fa;
+	memset(&fa, 0, sizeof(fa));
+	fa.kms_vc = kms_vc;
+	fa.ctx_id = kms_ctx;
+	fa.fb_shm_offset = fb_blob.shm_offset;
+	fa.frames = 5; /* ~200 ms total KMS work */
+
+	pthread_t th;
+	CHECK(pthread_create(&th, NULL, kms_flood_thread, &fa) == 0,
+		"pthread_create kms_flood_thread failed");
+
+	while (atomic_load_explicit(&fa.started, memory_order_acquire) == 0)
+		usleep(500);
+	/* Give KMS present 10 ms head start so Channel 0 is mid-present */
+	usleep(10000);
+
+	/* Now run 30 3D roundtrips on Channel 1 while KMS Channel 0 is actively stalled 40 ms/frame */
+	const int N3D = 30;
+	double max_3d_ms = 0.0;
+	double sum_3d_ms = 0.0;
+	int concurrent_3d_ops = 0;
+	for (int i = 0; i < N3D; i++) {
+		double t0 = now_ms();
+		uint64_t fence_id = 0;
+		rc = venus_client_ping(c3d, 2000);
+		CHECK(rc == 0, "3D ch1 ping failed during KMS present");
+		rc = venus_client_submit_cs(c3d, ctx3d, NULL, 0, NULL, 0, 0, false, &fence_id);
+		CHECK(rc == 0 && fence_id != 0, "3D ch1 submit_cs failed during KMS present");
+		rc = venus_client_wait_fence(c3d, fence_id, 2000);
+		CHECK(rc == 0, "3D ch1 wait_fence failed during KMS present");
+		double dt = now_ms() - t0;
+		sum_3d_ms += dt;
+		if (dt > max_3d_ms)
+			max_3d_ms = dt;
+		if (atomic_load_explicit(&fa.completed, memory_order_acquire) < (int)fa.frames)
+			concurrent_3d_ops++;
+		usleep(2000);
+	}
+
+	pthread_join(th, NULL);
+	CHECK(atomic_load_explicit(&fa.failed, memory_order_acquire) == 0,
+		"KMS flood thread reported an error");
+	CHECK(atomic_load_explicit(&fa.completed, memory_order_acquire) == (int)fa.frames,
+		"not all KMS frames completed");
+
+	printf("  KMS ch0: %u frames in %.1f ms | 3D ch1: %d ops avg=%.2f ms max=%.2f ms (concurrent=%d)\n",
+		fa.frames, fa.total_ms, N3D, sum_3d_ms / N3D, max_3d_ms, concurrent_3d_ops);
+
+	CHECK(venus_client_blob_destroy(kms_vc, kms_ctx, &fb_blob) == 0, "fb destroy failed");
+	CHECK(venus_client_ctx_destroy(c3d, ctx3d) == 0, "3d ctx_destroy failed");
+	CHECK(venus_client_ctx_destroy(kms_vc, kms_ctx) == 0, "kms ctx_destroy failed");
+	venus_client_disconnect(c3d);
+	venus_client_disconnect(kms_vc);
+	stop_guestd(pid, sock);
+
+	/*
+	 * Strict TDD latency isolation assertion:
+	 * With a dedicated KMS worker thread, 3D ops on Channel 1 MUST NOT wait
+	 * behind a 40 ms KMS present on Channel 0!
+	 */
+	CHECK(max_3d_ms < 20.0,
+		"3D Channel 1 stalled >= 20 ms behind 40 ms KMS Channel 0 present!");
+	CHECK(concurrent_3d_ops >= 20,
+		"3D Channel 1 did not execute concurrently with KMS Channel 0!");
+
+	printf("  [PASS] KMS Channel 0 isolated on worker thread (3D max=%.2f ms << 40 ms KMS)\n",
+		max_3d_ms);
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 5: Concurrent KMS Present + Cursor + Mode Set + Power Lifecycle       */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_kms_ch0_lifecycle_serialization_stress(const char *guestd_path)
+{
+	printf("[TEST 5] Concurrent KMS present + cursor + mode set + suspend/resume lifecycle...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t5_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", "15");
+	CHECK(pid > 0, "failed to spawn venus_guestd");
+
+	struct venus_client *kms_vc = NULL;
+	struct venus_client *c3d = NULL;
+	CHECK(venus_client_connect_ex(sock, "kms-life",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &kms_vc) == 0, "kms attach failed");
+	CHECK(venus_client_connect_ex(sock, "3d-life",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &c3d) == 0, "3d attach failed");
+
+	uint32_t kms_ctx = 0, ctx3d = 0;
+	CHECK(venus_client_ctx_create(kms_vc, VENUS_CAPSET_ID_VENUS, "k", &kms_ctx) == 0, "kms ctx");
+	CHECK(venus_client_ctx_create(c3d, VENUS_CAPSET_ID_VENUS, "3", &ctx3d) == 0, "3d ctx");
+
+	struct venus_blob fb_blob;
+	memset(&fb_blob, 0, sizeof(fb_blob));
+	CHECK(venus_client_blob_create(kms_vc, kms_ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 640ULL * 480ULL * 4ULL, &fb_blob) == 0, "fb create");
+
+	struct venus_cmd_kms_present_frame pcmd;
+	struct venus_rsp_kms_present_frame prsp;
+	memset(&pcmd, 0, sizeof(pcmd));
+	pcmd.desktop_shm_offset = fb_blob.shm_offset;
+	pcmd.desktop_width = 640;
+	pcmd.desktop_height = 480;
+	pcmd.desktop_stride = 640 * 4;
+	pcmd.desktop_format = 1;
+	pcmd.dirty_w = 640;
+	pcmd.dirty_h = 480;
+
+	/* Interleave present, cursor, mode set, suspend/resume, and 3D pings */
+	for (uint32_t round = 0; round < 3; round++) {
+		pcmd.frame_seq = round * 2 + 1;
+		CHECK(venus_client_kms_present_frame(kms_vc, &pcmd, &prsp) == 0, "present 1 failed");
+
+		struct venus_cmd_kms_set_cursor cur;
+		memset(&cur, 0, sizeof(cur));
+		cur.visible = 1;
+		cur.x = (int32_t)(round * 50);
+		cur.y = (int32_t)(round * 30);
+		CHECK(venus_client_kms_set_cursor(kms_vc, &cur) == 0, "set_cursor failed");
+
+		CHECK(venus_client_ping(c3d, 2000) == 0, "3d ping during lifecycle failed");
+
+		struct venus_cmd_kms_set_mode mode;
+		memset(&mode, 0, sizeof(mode));
+		mode.width = (round & 1U) ? 800U : 640U;
+		mode.height = (round & 1U) ? 600U : 480U;
+		mode.refresh_mhz = 60000;
+		mode.dpms_state = VENUS_KMS_DPMS_ON;
+		CHECK(venus_client_kms_set_mode(kms_vc, &mode) == 0, "set_mode failed");
+
+		struct venus_rsp_power_state pwr;
+		memset(&pwr, 0, sizeof(pwr));
+		CHECK(venus_client_power_state(kms_vc, VENUS_POWER_CMD_SUSPEND, &pwr) == 0,
+			"power suspend failed");
+		CHECK(venus_client_power_state(kms_vc, VENUS_POWER_CMD_RESUME, &pwr) == 0,
+			"power resume failed");
+	}
+
+	CHECK(venus_client_blob_destroy(kms_vc, kms_ctx, &fb_blob) == 0, "fb destroy");
+	CHECK(venus_client_ctx_destroy(c3d, ctx3d) == 0, "3d ctx destroy");
+	CHECK(venus_client_ctx_destroy(kms_vc, kms_ctx) == 0, "kms ctx destroy");
+	venus_client_disconnect(c3d);
+	venus_client_disconnect(kms_vc);
+	stop_guestd(pid, sock);
+	printf("  [PASS] KMS present + cursor + mode set + suspend/resume serialized cleanly\n");
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 6: Explicit Coherency Range-Coalescing & Overflow Arithmetic Unit     */
+/* -------------------------------------------------------------------------- */
+
+struct sim_flush_tracker {
+	uint64_t flush_lo;
+	uint64_t flush_hi;
+	uint32_t sync_calls;
+	uint64_t last_sync_off;
+	uint64_t last_sync_len;
+};
+
+static void
+sim_flush(struct sim_flush_tracker *t, uint64_t mmap_size, uint64_t offset, uint64_t size)
+{
+	if (offset >= mmap_size)
+		return;
+	if (size == UINT64_MAX || size > mmap_size - offset)
+		size = mmap_size - offset;
+	if (size == 0)
+		return;
+
+	uint64_t lo = offset;
+	uint64_t hi = lo + size;
+	if (t->flush_hi == 0) {
+		t->flush_lo = lo;
+		t->flush_hi = hi;
+	} else if ((lo <= t->flush_hi || lo - t->flush_hi <= 65536ULL) &&
+	           (hi >= t->flush_lo || t->flush_lo - hi <= 65536ULL)) {
+		if (lo < t->flush_lo)
+			t->flush_lo = lo;
+		if (hi > t->flush_hi)
+			t->flush_hi = hi;
+	} else {
+		t->sync_calls++;
+		t->last_sync_off = t->flush_lo;
+		t->last_sync_len = t->flush_hi - t->flush_lo;
+		t->flush_lo = lo;
+		t->flush_hi = hi;
+	}
+}
+
+static int
+test_renku_explicit_coherency_coalescing(void)
+{
+	printf("[TEST 6] Explicit coherency range-coalescing & overflow-safe arithmetic...\n");
+	struct sim_flush_tracker t;
+	memset(&t, 0, sizeof(t));
+	const uint64_t bo_sz = 2ULL << 20;
+
+	/* Adjacent and <= 64 KiB gap flushes coalesce into 1 range with 0 immediate RPCs */
+	sim_flush(&t, bo_sz, 4096, 4096);
+	sim_flush(&t, bo_sz, 16384, 4096);
+	sim_flush(&t, bo_sz, 81920, 4096); /* gap = 81920 - 20480 = 61440 <= 65536 */
+	CHECK(t.sync_calls == 0, "ranges within 64 KiB must coalesce without early sync");
+	CHECK(t.flush_lo == 4096 && t.flush_hi == 86016, "unexpected coalesced bounds");
+
+	/* Disjoint range > 64 KiB away triggers immediate push of prior range */
+	sim_flush(&t, bo_sz, 512ULL << 10, 4096);
+	CHECK(t.sync_calls == 1, "disjoint >64 KiB flush should push prior range");
+	CHECK(t.last_sync_off == 4096 && t.last_sync_len == 81920, "wrong pushed prior range");
+	CHECK(t.flush_lo == (512ULL << 10) && t.flush_hi == (512ULL << 10) + 4096,
+		"wrong new active range");
+
+	/* Reverse-order close flush coalesces below flush_lo without uint64 underflow */
+	sim_flush(&t, bo_sz, (512ULL << 10) - 65536ULL, 4096);
+	CHECK(t.sync_calls == 1, "reverse-order range within 64 KiB must coalesce");
+	CHECK(t.flush_lo == (512ULL << 10) - 65536ULL, "wrong coalesced lower bound");
+
+	/* VK_WHOLE_SIZE / UINT64_MAX clamping never overflows */
+	memset(&t, 0, sizeof(t));
+	sim_flush(&t, bo_sz, bo_sz - 4096, UINT64_MAX);
+	CHECK(t.flush_lo == bo_sz - 4096 && t.flush_hi == bo_sz, "VK_WHOLE_SIZE clamp failed");
+
+	/* Out-of-bounds offset ignored safely */
+	sim_flush(&t, bo_sz, UINT64_MAX, 4096);
+	CHECK(t.sync_calls == 0 && t.flush_hi == bo_sz, "OOB offset must be ignored");
+
+	printf("  [PASS] coalescing, disjoint push, reverse-order, and UINT64_MAX overflow safe\n");
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 7: Multiple Concurrent 3D Clients (ch1 + ch2) Under Slow KMS ch0      */
+/* -------------------------------------------------------------------------- */
+
+struct multi3d_worker_args {
+	struct venus_client *c3d;
+	uint32_t ctx3d;
+	int ops;
+	atomic_int *kms_completed;
+	int kms_target;
+	int concurrent_ops;
+	int failed;
+	double max_ms;
+	double sum_ms;
+};
+
+static void *
+multi3d_worker_thread(void *arg)
+{
+	struct multi3d_worker_args *a = (struct multi3d_worker_args *)arg;
+	for (int i = 0; i < a->ops; i++) {
+		double t0 = now_ms();
+		if (venus_client_ping(a->c3d, 2000) != 0) {
+			a->failed = 1;
+			return NULL;
+		}
+		uint64_t fence = 0;
+		if (venus_client_submit_cs(a->c3d, a->ctx3d, NULL, 0, NULL, 0, 0,
+				false, &fence) != 0 || fence == 0) {
+			a->failed = 1;
+			return NULL;
+		}
+		if (venus_client_wait_fence(a->c3d, fence, 2000) != 0) {
+			a->failed = 1;
+			return NULL;
+		}
+		double dt = now_ms() - t0;
+		a->sum_ms += dt;
+		if (dt > a->max_ms)
+			a->max_ms = dt;
+		if (atomic_load_explicit(a->kms_completed, memory_order_acquire) < a->kms_target)
+			a->concurrent_ops++;
+		usleep(2000);
+	}
+	return NULL;
+}
+
+static int
+test_multi_3d_clients_under_kms_load(const char *guestd_path)
+{
+	printf("[TEST 7] Multi-3D clients (ch1 + ch2) concurrently running under 40 ms KMS ch0...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t7_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", "40");
+	CHECK(pid > 0, "failed to spawn venus_guestd");
+
+	struct venus_client *kms_vc = NULL, *c3d1 = NULL, *c3d2 = NULL;
+	CHECK(venus_client_connect_ex(sock, "kms-m7",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &kms_vc) == 0, "kms attach failed");
+	CHECK(venus_client_connect_ex(sock, "3d-a",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &c3d1) == 0, "3d-a attach failed");
+	CHECK(venus_client_connect_ex(sock, "3d-b",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &c3d2) == 0, "3d-b attach failed");
+
+	uint32_t kms_ctx = 0, ctx1 = 0, ctx2 = 0;
+	CHECK(venus_client_ctx_create(kms_vc, VENUS_CAPSET_ID_VENUS, "k", &kms_ctx) == 0, "kms ctx");
+	CHECK(venus_client_ctx_create(c3d1, VENUS_CAPSET_ID_VENUS, "a", &ctx1) == 0, "3d-a ctx");
+	CHECK(venus_client_ctx_create(c3d2, VENUS_CAPSET_ID_VENUS, "b", &ctx2) == 0, "3d-b ctx");
+
+	struct venus_blob fb_blob;
+	memset(&fb_blob, 0, sizeof(fb_blob));
+	CHECK(venus_client_blob_create(kms_vc, kms_ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 640ULL * 480ULL * 4ULL, &fb_blob) == 0, "fb create");
+
+	struct kms_flood_args fa;
+	memset(&fa, 0, sizeof(fa));
+	fa.kms_vc = kms_vc;
+	fa.fb_shm_offset = fb_blob.shm_offset;
+	fa.frames = 5;
+	atomic_init(&fa.started, 0);
+	atomic_init(&fa.completed, 0);
+	atomic_init(&fa.failed, 0);
+
+	pthread_t th_kms, th_a, th_b;
+	CHECK(pthread_create(&th_kms, NULL, kms_flood_thread, &fa) == 0, "kms thread");
+	while (atomic_load_explicit(&fa.started, memory_order_acquire) == 0)
+		usleep(1000);
+	usleep(5000);
+
+	struct multi3d_worker_args wa, wb;
+	memset(&wa, 0, sizeof(wa));
+	memset(&wb, 0, sizeof(wb));
+	wa.c3d = c3d1; wa.ctx3d = ctx1; wa.ops = 25;
+	wa.kms_completed = &fa.completed; wa.kms_target = (int)fa.frames;
+	wb.c3d = c3d2; wb.ctx3d = ctx2; wb.ops = 25;
+	wb.kms_completed = &fa.completed; wb.kms_target = (int)fa.frames;
+
+	CHECK(pthread_create(&th_a, NULL, multi3d_worker_thread, &wa) == 0, "3d-a thread");
+	CHECK(pthread_create(&th_b, NULL, multi3d_worker_thread, &wb) == 0, "3d-b thread");
+	pthread_join(th_a, NULL);
+	pthread_join(th_b, NULL);
+	pthread_join(th_kms, NULL);
+
+	printf("  ch1: avg=%.2f ms max=%.2f ms (concurrent=%d) | ch2: avg=%.2f ms max=%.2f ms (concurrent=%d)\n",
+		wa.sum_ms / wa.ops, wa.max_ms, wa.concurrent_ops,
+		wb.sum_ms / wb.ops, wb.max_ms, wb.concurrent_ops);
+
+	CHECK(atomic_load_explicit(&fa.failed, memory_order_acquire) == 0, "kms flood failed");
+	CHECK(wa.failed == 0 && wb.failed == 0, "3D worker reported an error");
+	CHECK(wa.max_ms < 20.0 && wb.max_ms < 20.0,
+		"multi-3D clients stalled >= 20 ms behind KMS ch0!");
+	CHECK(wa.concurrent_ops >= 15 && wb.concurrent_ops >= 15,
+		"multi-3D clients did not execute concurrently with KMS ch0!");
+
+	CHECK(venus_client_blob_destroy(kms_vc, kms_ctx, &fb_blob) == 0, "fb destroy");
+	CHECK(venus_client_ctx_destroy(c3d2, ctx2) == 0, "ctx2 destroy");
+	CHECK(venus_client_ctx_destroy(c3d1, ctx1) == 0, "ctx1 destroy");
+	CHECK(venus_client_ctx_destroy(kms_vc, kms_ctx) == 0, "kms ctx destroy");
+	venus_client_disconnect(c3d2);
+	venus_client_disconnect(c3d1);
+	venus_client_disconnect(kms_vc);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] ch1 + ch2 both stayed isolated from 40 ms KMS ch0\n");
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 8: Abrupt KMS Channel 0 Disconnect Mid-Present (UAF / Crash Safety)   */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_kms_ch0_disconnect_mid_present(const char *guestd_path)
+{
+	printf("[TEST 8] Abrupt KMS ch0 disconnect mid-50ms-present + clean reconnect...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t8_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", "50");
+	CHECK(pid > 0, "failed to spawn venus_guestd");
+
+	/* Keep a 3D client connected across the KMS ch0 crash to verify stability */
+	struct venus_client *c3d = NULL;
+	CHECK(venus_client_connect_ex(sock, "3d-survivor",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &c3d) == 0, "3d survivor attach failed");
+
+	/* Fork a child that submits a 50 ms KMS present and dies 10 ms later mid-flight */
+	pid_t child = fork();
+	CHECK(child >= 0, "fork failed");
+	if (child == 0) {
+		struct venus_client *kms_vc = NULL;
+		if (venus_client_connect_ex(sock, "kms-crasher",
+				VENUS_CHAN_CLASS_KMS_REALTIME, &kms_vc) != 0)
+			_exit(2);
+		uint32_t kms_ctx = 0;
+		if (venus_client_ctx_create(kms_vc, VENUS_CAPSET_ID_VENUS, "kc", &kms_ctx) != 0)
+			_exit(3);
+		struct venus_blob fb;
+		memset(&fb, 0, sizeof(fb));
+		if (venus_client_blob_create(kms_vc, kms_ctx, VENUS_BLOB_MEM_GUEST,
+				VENUS_BLOB_FLAG_MAPPABLE, 0, 640ULL * 480ULL * 4ULL, &fb) != 0)
+			_exit(4);
+
+		struct kms_flood_args fa;
+		memset(&fa, 0, sizeof(fa));
+		fa.kms_vc = kms_vc;
+		fa.fb_shm_offset = fb.shm_offset;
+		fa.frames = 1;
+		atomic_init(&fa.started, 0);
+		atomic_init(&fa.completed, 0);
+		atomic_init(&fa.failed, 0);
+
+		pthread_t th;
+		if (pthread_create(&th, NULL, kms_flood_thread, &fa) != 0)
+			_exit(5);
+		pthread_detach(th);
+		while (atomic_load_explicit(&fa.started, memory_order_acquire) == 0)
+			usleep(1000);
+		/* Abruptly kill child mid-present while venus_guestd KMS worker is in the 50 ms delay */
+		usleep(12000);
+		raise(SIGKILL);
+		_exit(0);
+	}
+
+	int status = 0;
+	CHECK(waitpid(child, &status, 0) == child &&
+		WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+		"kms crasher child did not terminate with SIGKILL");
+
+	/* Give guestd time to drain in-flight KMS worker and tear down old ch0 */
+	usleep(100000);
+
+	/* Surviving 3D client must remain healthy */
+	CHECK(venus_client_ping(c3d, 2000) == 0, "3D survivor ping failed after ch0 crash");
+
+	/* A new KMS client must cleanly reattach Channel 0 and present a frame */
+	struct venus_client *kms_new = NULL;
+	CHECK(venus_client_connect_ex(sock, "kms-recovered",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &kms_new) == 0, "KMS ch0 reconnect failed");
+	uint32_t new_ctx = 0;
+	CHECK(venus_client_ctx_create(kms_new, VENUS_CAPSET_ID_VENUS, "kr", &new_ctx) == 0,
+		"recovered kms ctx failed");
+	struct venus_blob fb2;
+	memset(&fb2, 0, sizeof(fb2));
+	CHECK(venus_client_blob_create(kms_new, new_ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 640ULL * 480ULL * 4ULL, &fb2) == 0,
+		"recovered fb create failed");
+	struct venus_cmd_kms_present_frame pcmd;
+	struct venus_rsp_kms_present_frame prsp;
+	memset(&pcmd, 0, sizeof(pcmd));
+	pcmd.desktop_shm_offset = fb2.shm_offset;
+	pcmd.desktop_width = 640;
+	pcmd.desktop_height = 480;
+	pcmd.desktop_stride = 640 * 4;
+	pcmd.desktop_format = 1;
+	pcmd.dirty_w = 640;
+	pcmd.dirty_h = 480;
+	pcmd.frame_seq = 1;
+	CHECK(venus_client_kms_present_frame(kms_new, &pcmd, &prsp) == 0,
+		"recovered kms present failed");
+
+	CHECK(venus_client_blob_destroy(kms_new, new_ctx, &fb2) == 0, "fb2 destroy");
+	CHECK(venus_client_ctx_destroy(kms_new, new_ctx) == 0, "new_ctx destroy");
+	venus_client_disconnect(kms_new);
+	venus_client_disconnect(c3d);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Mid-present ch0 disconnect drained safely (zero UAF) and reconnected\n");
+	return 0;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Test 9: Pipelined Timeline Fences & Fast Wakeup Tail-Latency Check         */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_timeline_fence_pipelined_wakeup(const char *guestd_path)
+{
+	printf("[TEST 9] Pipelined timeline fences & fast wakeup tail latency (200 batches)...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t9_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", NULL);
+	CHECK(pid > 0, "failed to spawn venus_guestd");
+
+	struct venus_client *vc = NULL;
+	CHECK(venus_client_connect_ex(sock, "fence-pipe",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &vc) == 0, "connect failed");
+	uint32_t ctx = 0;
+	CHECK(venus_client_ctx_create(vc, VENUS_CAPSET_ID_VENUS, "fp", &ctx) == 0, "ctx create");
+
+	double max_batch_ms = 0.0;
+	double sum_batch_ms = 0.0;
+	const int BATCHES = 200;
+	for (int b = 0; b < BATCHES; b++) {
+		double t0 = now_ms();
+		uint64_t f1 = 0, f2 = 0, f3 = 0;
+		CHECK(venus_client_submit_cs(vc, ctx, NULL, 0, NULL, 0, 0, false, &f1) == 0, "f1");
+		CHECK(venus_client_submit_cs(vc, ctx, NULL, 0, NULL, 0, 0, false, &f2) == 0, "f2");
+		CHECK(venus_client_submit_cs(vc, ctx, NULL, 0, NULL, 0, 0, false, &f3) == 0, "f3");
+		CHECK(f1 < f2 && f2 < f3, "fence IDs must be strictly monotonic");
+		/* Waiting on f3 satisfies f1 and f2 via timeline completed_fence fast path */
+		CHECK(venus_client_wait_fence(vc, f3, 2000) == 0, "wait f3 failed");
+		CHECK(venus_client_wait_fence(vc, f1, 2000) == 0, "wait already-done f1 failed");
+		CHECK(venus_client_wait_fence(vc, f2, 2000) == 0, "wait already-done f2 failed");
+		double dt = now_ms() - t0;
+		sum_batch_ms += dt;
+		if (dt > max_batch_ms)
+			max_batch_ms = dt;
+	}
+
+	printf("  %d pipelined 3-fence batches: avg=%.3f ms max=%.3f ms\n",
+		BATCHES, sum_batch_ms / BATCHES, max_batch_ms);
+	CHECK(max_batch_ms < 50.0, "excessive fence wakeup latency spike");
+
+	CHECK(venus_client_ctx_destroy(vc, ctx) == 0, "ctx destroy");
+	venus_client_disconnect(vc);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Pipelined timeline fences woke up cleanly without missed-wakeup stalls\n");
+	return 0;
+}
+
+
+int
+main(int argc, char **argv)
+{
+	const char *guestd_path = NULL;
+	static const struct option opts[] = {
+		{ "guestd", required_argument, NULL, 'g' },
+		{ NULL, 0, NULL, 0 }
+	};
+	int opt;
+	while ((opt = getopt_long(argc, argv, "g:", opts, NULL)) != -1) {
+		if (opt == 'g')
+			guestd_path = optarg;
+	}
+
+	printf("=== Running Reverse Venus Performance & Concurrency TDD Suite ===\n");
+	(void)test_renku_explicit_coherency_coalescing();
+
+	if (guestd_path != NULL) {
+		(void)test_host_shadow_direct_bar4_and_spill(guestd_path);
+		(void)test_blob_sync_dirty_range_and_validation(guestd_path);
+		(void)test_wait_fence_no_missed_wakeup_stress(guestd_path);
+		(void)test_kms_ch0_does_not_block_3d_ch1(guestd_path);
+		(void)test_kms_ch0_lifecycle_serialization_stress(guestd_path);
+		(void)test_multi_3d_clients_under_kms_load(guestd_path);
+		(void)test_kms_ch0_disconnect_mid_present(guestd_path);
+		(void)test_timeline_fence_pipelined_wakeup(guestd_path);
+	} else {
+		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
+	}
+
+	if (g_failures != 0) {
+		fprintf(stderr, "=== FAILED: %d test assertion(s) failed ===\n", g_failures);
+		return 1;
+	}
+	printf("=== ALL PERFORMANCE & CONCURRENCY TDD TESTS PASSED ===\n");
+	return 0;
+}

@@ -1915,6 +1915,7 @@ guestd_handle_kms_get_config(struct guestd_state *g, const struct venus_msg_head
 		send_generic_reply(g, req, VENUS_ERR_NOMEM);
 		return;
 	}
+	guestd_kms_worker_wait_idle(g);
 	g->kms->cfg.vram_composite_active = g->vk_ready ? 1U : 0U;
 
 	struct venus_msg_header rsp_hdr;
@@ -1937,6 +1938,7 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 		send_generic_reply(g, req, VENUS_ERR_INVALID);
 		return;
 	}
+	guestd_kms_worker_wait_idle(g);
 	struct venus_cmd_kms_set_mode cmd;
 	memcpy(&cmd, payload, sizeof(cmd));
 
@@ -2032,6 +2034,7 @@ guestd_handle_kms_set_cursor(struct guestd_state *g, const struct venus_msg_head
 		send_generic_reply(g, req, VENUS_ERR_INVALID);
 		return;
 	}
+	guestd_kms_worker_wait_idle(g);
 	struct venus_cmd_kms_set_cursor cmd;
 	memcpy(&cmd, payload, sizeof(cmd));
 	if (cmd.output_id >= g->kms->cfg.output_count) {
@@ -2064,35 +2067,13 @@ guestd_handle_kms_set_cursor(struct guestd_state *g, const struct venus_msg_head
 }
 
 static void
-guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_header *req,
-	const uint8_t *payload)
+guestd_kms_present_frame_exec(struct guestd_state *g,
+	const struct venus_msg_header *req,
+	const struct venus_cmd_kms_present_frame *cmd_in)
 {
-	if (g->kms == NULL)
-		guestd_kms_init(g);
-	if (g->kms == NULL || req->payload_size < sizeof(struct venus_cmd_kms_present_frame)) {
-		send_generic_reply(g, req, VENUS_ERR_INVALID);
-		return;
-	}
 	struct kms_state *k = g->kms;
-	if (k->suspended) {
-		send_generic_reply(g, req, VENUS_ERR_AGAIN);
-		return;
-	}
-
-	struct venus_cmd_kms_present_frame cmd;
-	memcpy(&cmd, payload, sizeof(cmd));
-
-	uint64_t row_bytes = (uint64_t)cmd.desktop_width * 4ULL;
-	uint64_t total_shm = (uint64_t)cmd.desktop_stride * (uint64_t)cmd.desktop_height;
-	if (cmd.output_id >= k->cfg.output_count ||
-	    cmd.desktop_width == 0 || cmd.desktop_height == 0 ||
-	    cmd.desktop_width > 8192U || cmd.desktop_height > 8192U ||
-	    (uint64_t)cmd.desktop_stride < row_bytes ||
-	    cmd.overlay_count > VENUS_KMS_MAX_OVERLAYS ||
-	    !guestd_shm_range_valid(g, cmd.desktop_shm_offset, total_shm)) {
-		send_generic_reply(g, req, VENUS_ERR_INVALID);
-		return;
-	}
+	struct venus_cmd_kms_present_frame cmd = *cmd_in;
+	const uint8_t *ch0_shm = g->channels[0].shm_base;
 
 	uint32_t dx = cmd.dirty_x;
 	uint32_t dy = cmd.dirty_y;
@@ -2107,6 +2088,9 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 		dh = cmd.desktop_height - dy;
 
 	uint64_t t0 = monotonic_ns();
+
+	if (g->loopback && g->test_kms_delay_ms > 0)
+		usleep((useconds_t)g->test_kms_delay_ms * 1000U);
 	uint32_t overlays_done = 0;
 	uint32_t used_gpu = 0;
 	uint32_t crc = 0;
@@ -2130,7 +2114,7 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 			dw = cmd.desktop_width;
 			dh = cmd.desktop_height;
 		}
-		const uint8_t *shm_src = g->shm_base + cmd.desktop_shm_offset;
+		const uint8_t *shm_src = ch0_shm + cmd.desktop_shm_offset;
 		drm_flipped = kms_blit_to_drm_fb(k, shm_src,
 			cmd.desktop_width, cmd.desktop_height, cmd.desktop_stride,
 			dx, dy, dw, dh);
@@ -2152,7 +2136,7 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 		 * Copy dirty rect from BAR2 SHM -> staging buffer BEFORE waiting on
 		 * the previous frame's VBlank so the CPU copy overlaps VBlank for free.
 		 */
-		const uint8_t *shm_src = g->shm_base + cmd.desktop_shm_offset;
+		const uint8_t *shm_src = ch0_shm + cmd.desktop_shm_offset;
 		uint8_t *stg_dst = (uint8_t *)k->stg_ptr;
 		for (uint32_t y = 0; y < dh; y++) {
 			memcpy(stg_dst + (size_t)y * dw * 4U,
@@ -2176,6 +2160,7 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 			}
 		}
 
+		pthread_mutex_lock(&g->vk_lock);
 		bool had_in_flight = guestd_vk_has_in_flight(g);
 		VkCommandBuffer cb = NULL;
 		VkResult vr = guestd_vk_begin_reusable(g, &cb);
@@ -2464,6 +2449,7 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 		}
 		if (vr == VK_SUCCESS)
 			vr = guestd_vk_submit_reusable(g);
+		pthread_mutex_unlock(&g->vk_lock);
 
 		if (vr == VK_SUCCESS) {
 			k->scanout_initialized = true;
@@ -2494,8 +2480,8 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 					* (VkDeviceSize)cmd.desktop_height * 4ULL;
 				crc = venus_crc32(k->stg_ptr, (size_t)fb_bytes);
 				if (cmd.readback_shm_offset != 0 &&
-				    guestd_shm_range_valid(g, cmd.readback_shm_offset, fb_bytes)) {
-					memcpy(g->shm_base + cmd.readback_shm_offset,
+				    guestd_shm_range_valid_ch(g, 0, cmd.readback_shm_offset, fb_bytes)) {
+					memcpy(g->channels[0].shm_base + cmd.readback_shm_offset,
 						k->stg_ptr, (size_t)fb_bytes);
 				}
 			}
@@ -2520,7 +2506,51 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 	rsp.used_vram_gpu = used_gpu;
 	rsp.drm_flipped = drm_flipped ? 1U : 0U;
 
-	guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+	guestd_push_g2h_ch(g, 0, &rsp_hdr, &rsp, sizeof(rsp));
+}
+
+static void
+guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_header *req,
+	const uint8_t *payload)
+{
+	if (g->kms == NULL)
+		guestd_kms_init(g);
+	if (g->kms == NULL || req->payload_size < sizeof(struct venus_cmd_kms_present_frame)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+	guestd_kms_worker_wait_idle(g);
+	struct kms_state *k = g->kms;
+	if (k->suspended) {
+		send_generic_reply(g, req, VENUS_ERR_AGAIN);
+		return;
+	}
+
+	struct venus_cmd_kms_present_frame cmd;
+	memcpy(&cmd, payload, sizeof(cmd));
+
+	uint64_t row_bytes = (uint64_t)cmd.desktop_width * 4ULL;
+	uint64_t total_shm = (uint64_t)cmd.desktop_stride * (uint64_t)cmd.desktop_height;
+	if (cmd.output_id >= k->cfg.output_count ||
+	    cmd.desktop_width == 0 || cmd.desktop_height == 0 ||
+	    cmd.desktop_width > 8192U || cmd.desktop_height > 8192U ||
+	    (uint64_t)cmd.desktop_stride < row_bytes ||
+	    cmd.overlay_count > VENUS_KMS_MAX_OVERLAYS ||
+	    !guestd_shm_range_valid_ch(g, 0, cmd.desktop_shm_offset, total_shm)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+
+	/*
+	 * Offload standard 2D/compositor presents (overlay_count == 0) onto the
+	 * dedicated KMS worker thread so 60 Hz scanout blits & VBlank waits never
+	 * stall 3D client channels (ch1..ch15). Mode-B RVKS overlays access
+	 * cross-channel rvk state and run synchronously on the main thread.
+	 */
+	if (cmd.overlay_count == 0 && guestd_kms_worker_submit(g, req, &cmd))
+		return;
+
+	guestd_kms_present_frame_exec(g, req, &cmd);
 }
 
 static void
@@ -2533,6 +2563,7 @@ guestd_handle_power_state(struct guestd_state *g, const struct venus_msg_header 
 		send_generic_reply(g, req, VENUS_ERR_INVALID);
 		return;
 	}
+	guestd_kms_worker_wait_idle(g);
 	struct venus_cmd_power_state cmd;
 	memcpy(&cmd, payload, sizeof(cmd));
 
