@@ -339,6 +339,9 @@ VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_op) == 8,
 
 #define VENUS_BLOB_SYNC_TO_DEVICE	1U
 #define VENUS_BLOB_SYNC_FROM_DEVICE	2U
+/* Optional bit in venus_cmd_blob_sync.direction requesting 16-byte
+ * [dirty_start, dirty_end] range reply in VENUS_RSP_GENERIC payload. */
+#define VENUS_BLOB_SYNC_FLAG_DIRTY_RANGE	(1U << 16)
 
 #define VENUS_MAP_CACHE_NONE		0U
 #define VENUS_MAP_CACHE_CACHED		1U

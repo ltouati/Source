@@ -3077,6 +3077,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				break;
 			}
 			memcpy(&cmd, payload, sizeof(cmd));
+			uint32_t dir = cmd.direction & 0xFFFFU;
+			bool want_dirty = (cmd.direction & VENUS_BLOB_SYNC_FLAG_DIRTY_RANGE) != 0;
 			struct guest_blob_entry *b = find_blob(g, cmd.resource_id);
 			if (b == NULL) {
 				send_generic_reply(g, req, VENUS_ERR_PERM);
@@ -3084,8 +3086,9 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			if (cmd.size == 0 || cmd.offset > b->size ||
 			    cmd.size > b->size - cmd.offset ||
-			    (cmd.direction != VENUS_BLOB_SYNC_TO_DEVICE &&
-			     cmd.direction != VENUS_BLOB_SYNC_FROM_DEVICE)) {
+			    (cmd.direction & ~(0xFFFFU | VENUS_BLOB_SYNC_FLAG_DIRTY_RANGE)) != 0 ||
+			    (dir != VENUS_BLOB_SYNC_TO_DEVICE &&
+			     dir != VENUS_BLOB_SYNC_FROM_DEVICE)) {
 				send_generic_reply(g, req, VENUS_ERR_INVALID);
 				break;
 			}
@@ -3096,9 +3099,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 					break;
 				}
 				uint64_t sync_shm_off = 0;
+				bool explicit_shm = false;
 				if (req->payload_size >= sizeof(cmd) + sizeof(uint64_t)) {
 					memcpy(&sync_shm_off, payload + sizeof(cmd),
 						sizeof(sync_shm_off));
+					explicit_shm = true;
 				} else {
 					if (b->shm_offset == 0 ||
 					    cmd.offset > UINT64_MAX - b->shm_offset) {
@@ -3113,14 +3118,72 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				}
 				uint8_t *shm_ptr = g->shm_base + sync_shm_off;
 				uint8_t *dev_ptr = (uint8_t *)b->virgl_map + cmd.offset;
-				if (cmd.direction == VENUS_BLOB_SYNC_TO_DEVICE)
+				if (dir == VENUS_BLOB_SYNC_TO_DEVICE) {
 					memcpy(dev_ptr, shm_ptr, (size_t)cmd.size);
-				else
+					send_generic_reply(g, req, VENUS_OK);
+				} else if (want_dirty && !explicit_shm && b->shm_offset != 0) {
+					uint64_t dirty_rsp[2] = { 0, 0 };
+					bool any_dirty = false;
+					uint64_t off = 0;
+					while (off < cmd.size) {
+						uint64_t chunk = cmd.size - off;
+						if (chunk > VENUS_PAGE_SIZE)
+							chunk = VENUS_PAGE_SIZE;
+						if (memcmp(shm_ptr + off, dev_ptr + off,
+								(size_t)chunk) != 0) {
+							memcpy(shm_ptr + off, dev_ptr + off,
+								(size_t)chunk);
+							if (!any_dirty) {
+								dirty_rsp[0] = cmd.offset + off;
+								any_dirty = true;
+							}
+							dirty_rsp[1] = cmd.offset + off + chunk;
+						}
+						off += chunk;
+					}
+					if ((req->flags & VENUS_MSG_FLAG_SYNC) != 0) {
+						struct venus_msg_header rsp;
+						memset(&rsp, 0, sizeof(rsp));
+						rsp.opcode = VENUS_RSP_GENERIC;
+						rsp.request_id = req->request_id;
+						rsp.ctx_id = req->ctx_id;
+						rsp.status = VENUS_OK;
+						guestd_push_g2h(g, &rsp, dirty_rsp,
+							(uint32_t)sizeof(dirty_rsp));
+					}
+				} else {
 					memcpy(shm_ptr, dev_ptr, (size_t)cmd.size);
-				send_generic_reply(g, req, VENUS_OK);
+					if (want_dirty && (req->flags & VENUS_MSG_FLAG_SYNC) != 0) {
+						uint64_t dirty_rsp[2] = {
+							cmd.offset, cmd.offset + cmd.size
+						};
+						struct venus_msg_header rsp;
+						memset(&rsp, 0, sizeof(rsp));
+						rsp.opcode = VENUS_RSP_GENERIC;
+						rsp.request_id = req->request_id;
+						rsp.ctx_id = req->ctx_id;
+						rsp.status = VENUS_OK;
+						guestd_push_g2h(g, &rsp, dirty_rsp,
+							(uint32_t)sizeof(dirty_rsp));
+					} else {
+						send_generic_reply(g, req, VENUS_OK);
+					}
+				}
 			} else if (b->blob_mem == VENUS_BLOB_MEM_GUEST || !b->use_virgl) {
 				/* WB guest SHM is already hardware-coherent */
-				send_generic_reply(g, req, VENUS_OK);
+				if (want_dirty && (req->flags & VENUS_MSG_FLAG_SYNC) != 0) {
+					uint64_t dirty_rsp[2] = { 0, 0 };
+					struct venus_msg_header rsp;
+					memset(&rsp, 0, sizeof(rsp));
+					rsp.opcode = VENUS_RSP_GENERIC;
+					rsp.request_id = req->request_id;
+					rsp.ctx_id = req->ctx_id;
+					rsp.status = VENUS_OK;
+					guestd_push_g2h(g, &rsp, dirty_rsp,
+						(uint32_t)sizeof(dirty_rsp));
+				} else {
+					send_generic_reply(g, req, VENUS_OK);
+				}
 			} else {
 				send_generic_reply(g, req, VENUS_ERR_NOTSUP);
 			}
