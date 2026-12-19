@@ -148,10 +148,85 @@ mock_dirent_filler(void* cookie, char* buf, size_t bufsize, const char* name,
 	(void)cookie;
 	(void)offset;
 	struct dirent* entry = (struct dirent*)buf;
-	entry->d_ino = st->st_ino;
+	entry->d_ino = st != NULL ? st->st_ino : 0;
 	entry->d_reclen = (unsigned short)bufsize;
 	strlcpy(entry->d_name, name, bufsize - offsetof(struct dirent, d_name));
 	return 0;
+}
+
+
+static int sReplyBufStatus = 0;
+
+
+static void
+mock_read_null_nonzero(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
+	struct fuse_file_info* fi)
+{
+	(void)ino;
+	(void)size;
+	(void)off;
+	(void)fi;
+	sReplyBufStatus = fuse_reply_buf(req, NULL, 12);
+}
+
+
+static void
+mock_read_oversized(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
+	struct fuse_file_info* fi)
+{
+	(void)ino;
+	(void)size;
+	(void)off;
+	(void)fi;
+	static const char kBig[] = "0123456789ABCDEFGHIJKLMN";
+	sReplyBufStatus = fuse_reply_buf(req, kBig, sizeof(kBig) - 1);
+}
+
+
+static void
+mock_lookup(fuse_req_t req, fuse_ino_t parent, const char* name)
+{
+	assert(parent == FUSE_ROOT_ID);
+	if (strcmp(name, "present") == 0) {
+		struct fuse_entry_param entry;
+		memset(&entry, 0, sizeof(entry));
+		entry.ino = 777;
+		entry.attr.st_ino = 999;
+		entry.attr.st_mode = S_IFREG | 0644;
+		fuse_reply_entry(req, &entry);
+	} else if (strcmp(name, "negative") == 0) {
+		struct fuse_entry_param entry;
+		memset(&entry, 0, sizeof(entry));
+		entry.ino = 0;
+		fuse_reply_entry(req, &entry);
+	} else {
+		fuse_reply_err(req, ENOENT);
+	}
+}
+
+
+static void
+mock_readdir_null_stat_and_overflow(fuse_req_t req, fuse_ino_t ino, size_t size,
+	off_t off, struct fuse_file_info* fi)
+{
+	(void)ino;
+	(void)size;
+	(void)off;
+	(void)fi;
+
+	char localBuf[256];
+	memset(localBuf, 0xCC, sizeof(localBuf));
+
+	// Verify too-small bufsize does not write to buffer
+	size_t needed = fuse_add_direntry(req, localBuf, 4, "zero_ino", NULL, 0);
+	assert(needed > 4 && needed <= sizeof(localBuf));
+	assert((unsigned char)localBuf[0] == 0xCC);
+
+	// Verify stbuf == NULL still populates the dirent when buf fits
+	size_t written = fuse_add_direntry(req, localBuf, needed, "zero_ino", NULL,
+		needed);
+	assert(written == needed);
+	fuse_reply_buf(req, localBuf, written);
 }
 
 
@@ -287,6 +362,76 @@ TestReplyXattr()
 
 
 static void
+TestReplyBufValidation()
+{
+	struct fuse_lowlevel_ops ops;
+	memset(&ops, 0, sizeof(ops));
+	ops.read = mock_read_null_nonzero;
+
+	struct fuse_file_info fi;
+	memset(&fi, 0, sizeof(fi));
+
+	char buf[16];
+	memset(buf, 0xAA, sizeof(buf));
+	sReplyBufStatus = 0;
+	int result = fuse_ll_read(&ops, 10, buf, sizeof(buf), 0, &fi);
+	assert(result == -EINVAL);
+	assert(sReplyBufStatus == -EINVAL);
+	assert((unsigned char)buf[0] == 0xAA);
+
+	// Oversized reply must be capped to requested length without overflowing
+	ops.read = mock_read_oversized;
+	char guarded[16];
+	memset(guarded, 0x5A, sizeof(guarded));
+	sReplyBufStatus = -1;
+	result = fuse_ll_read(&ops, 10, guarded, 8, 0, &fi);
+	assert(result == 8);
+	assert(sReplyBufStatus == 0);
+	assert(memcmp(guarded, "01234567", 8) == 0);
+	for (size_t i = 8; i < sizeof(guarded); i++)
+		assert((unsigned char)guarded[i] == 0x5A);
+
+	printf("PASS: TestReplyBufValidation\n");
+}
+
+
+static void
+TestLookupAndNullStatDirent()
+{
+	struct fuse_lowlevel_ops ops;
+	memset(&ops, 0, sizeof(ops));
+	ops.lookup = mock_lookup;
+	ops.readdir = mock_readdir_null_stat_and_overflow;
+
+	struct stat st;
+	memset(&st, 0, sizeof(st));
+	int result = fuse_ll_lookup(&ops, FUSE_ROOT_ID, "present", &st);
+	assert(result == 0);
+	assert(st.st_ino == 777);
+	assert(S_ISREG(st.st_mode));
+
+	result = fuse_ll_lookup(&ops, FUSE_ROOT_ID, "negative", &st);
+	assert(result == -ENOENT);
+
+	result = fuse_ll_lookup(&ops, FUSE_ROOT_ID, "missing", &st);
+	assert(result == -ENOENT);
+
+	char outBuf[256];
+	memset(outBuf, 0, sizeof(outBuf));
+	struct fuse_file_info fi;
+	memset(&fi, 0, sizeof(fi));
+	result = fuse_ll_readdir(&ops, FUSE_ROOT_ID, NULL, outBuf, sizeof(outBuf),
+		mock_dirent_filler, 0, &fi);
+	assert(result > 0);
+	struct dirent* entry = (struct dirent*)outBuf;
+	assert(entry->d_ino == 0);
+	assert(strcmp(entry->d_name, "zero_ino") == 0);
+
+	printf("PASS: TestLookupAndNullStatDirent\n");
+}
+
+
+static void
 TestAppleAPFSGuid()
 {
 	static const static_guid kExpectedAPFS = {
@@ -319,6 +464,8 @@ main()
 	TestOpenReadEofAndRelease();
 	TestReadLink();
 	TestReplyXattr();
+	TestReplyBufValidation();
+	TestLookupAndNullStatDirent();
 	TestAppleAPFSGuid();
 
 	printf("ALL FUSELowLevelTest CHECKS PASSED\n");
