@@ -10,6 +10,8 @@
 #include <OS.h>
 #include <PCI.h>
 
+#include <frame_buffer_console.h>
+#include <graphics/venus/venus_kdl_scanout.h>
 #include <kernel.h>
 #include <lock.h>
 #include <thread.h>
@@ -31,6 +33,7 @@ extern "C" {
 #define NVMM_PT_MAX_MSI_VECTORS		32U
 #define NVMM_PT_MAX_MMIO_MAPS		32U
 #define NVMM_PT_MAX_PINNED_RANGES	32U
+#define NVMM_PT_KDL_FB_SLOTS		2U
 
 #define PCI_CAP_ID_PCIE			0x10U
 #define PCIE_DEVCAP_FLR			(1U << 28)
@@ -52,6 +55,15 @@ struct nvmm_pt_msi_entry {
 	uint32_t guest_msi_data;
 };
 
+struct nvmm_pt_kdl_fb_slot {
+	bool valid;
+	area_id area;
+	void *kva;
+	uint32_t bar_index;
+	uint64_t bar_offset;
+	uint64_t map_size;
+};
+
 struct nvmm_pt_device {
 	bool present;
 	uint32_t handle;
@@ -70,6 +82,12 @@ struct nvmm_pt_device {
 	bool msix_configured;
 	uint32_t msi_start_vector;
 	uint32_t msi_vector_count;
+	bool kdl_fb_active;
+	uint32_t kdl_fb_lru;
+	uint32_t kdl_last_width;
+	uint32_t kdl_last_height;
+	uint32_t kdl_last_depth;
+	struct nvmm_pt_kdl_fb_slot kdl_slots[NVMM_PT_KDL_FB_SLOTS];
 	struct nvmm_pt_bar_desc bars[6];
 	struct nvmm_pt_msi_entry msi_entries[NVMM_PT_MAX_MSI_VECTORS];
 };
@@ -520,10 +538,36 @@ static int nvmm_pt_wait_for_dma(const struct nvmm_pt_device *device,
 	pci_module_info *pci);
 
 
+static void
+nvmm_pt_kdl_fb_release_locked(struct nvmm_pt_device *device)
+{
+	if (device == NULL)
+		return;
+	/*
+	 * Restore/clear frame_buffer_console BEFORE deleting our WC kernel areas
+	 * so sConsole.frame_buffer can never dangle if KDL triggers concurrently.
+	 */
+	if (device->kdl_fb_active) {
+		(void)frame_buffer_update(0, 0, 0, 0, 0);
+		device->kdl_fb_active = false;
+	}
+	device->kdl_last_width = 0;
+	device->kdl_last_height = 0;
+	device->kdl_last_depth = 0;
+	for (uint32_t i = 0; i < NVMM_PT_KDL_FB_SLOTS; i++) {
+		if (device->kdl_slots[i].valid) {
+			delete_area(device->kdl_slots[i].area);
+			memset(&device->kdl_slots[i], 0, sizeof(device->kdl_slots[i]));
+		}
+	}
+}
+
+
 static int
 nvmm_pt_detach_locked(struct nvmm_machine *mach, struct nvmm_pt_state *pt,
 	pci_module_info *pci, struct nvmm_pt_device *device)
 {
+	nvmm_pt_kdl_fb_release_locked(device);
 	nvmm_pt_drop_mmio_locked(mach, pt, device->handle);
 	int error = nvmm_pt_unmap_msi_locked(pci, device, false);
 	if (error == 0 && pci == NULL)
@@ -1540,4 +1584,142 @@ nvmm_pt_iommu_unmap(struct nvmm_machine *mach, struct nvmm_ioc_iommu_unmap *args
 	}
 	mutex_unlock(&pt->lock);
 	return ENOENT;
+}
+
+
+extern "C" int
+nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
+	const struct nvmm_ioc_pci_kdl_fb *args)
+{
+	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
+	if (pt == NULL || args == NULL)
+		return EINVAL;
+
+	mutex_lock(&pt->lock);
+	if (pt->quarantined) {
+		mutex_unlock(&pt->lock);
+		return EIO;
+	}
+
+	struct nvmm_pt_device *device = NULL;
+	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
+		if (pt->devices[i].present && pt->devices[i].handle == args->pt_handle) {
+			device = &pt->devices[i];
+			break;
+		}
+	}
+	if (device == NULL) {
+		mutex_unlock(&pt->lock);
+		return ENOENT;
+	}
+
+	if (args->enable == 0U) {
+		nvmm_pt_kdl_fb_release_locked(device);
+		mutex_unlock(&pt->lock);
+		return 0;
+	}
+	if (args->enable != 1U || args->bar_index >= 6U) {
+		mutex_unlock(&pt->lock);
+		return EINVAL;
+	}
+
+	const struct nvmm_pt_bar_desc *bar = &device->bars[args->bar_index];
+	uint64_t map_size = 0;
+	if (!venus_kdl_validate_bar_fb(args->bar_index, bar->hpa, bar->size,
+			(bar->flags & NVMM_PT_BAR_IO) != 0, args->bar_offset,
+			args->width, args->height, args->stride, args->depth,
+			B_PAGE_SIZE, &map_size)) {
+		mutex_unlock(&pt->lock);
+		return EINVAL;
+	}
+
+	/* Check 2-slot double-buffered WC mapping cache first (zero-alloc flips). */
+	void *kva = NULL;
+	for (uint32_t i = 0; i < NVMM_PT_KDL_FB_SLOTS; i++) {
+		struct nvmm_pt_kdl_fb_slot *slot = &device->kdl_slots[i];
+		if (slot->valid && slot->bar_index == args->bar_index
+			&& slot->bar_offset == args->bar_offset
+			&& slot->map_size == map_size) {
+			kva = slot->kva;
+			break;
+		}
+	}
+
+	area_id old_area = -1;
+	bool old_valid = false;
+	if (kva == NULL) {
+		uint32_t idx = device->kdl_fb_lru % NVMM_PT_KDL_FB_SLOTS;
+		for (uint32_t i = 0; i < NVMM_PT_KDL_FB_SLOTS; i++) {
+			if (!device->kdl_slots[i].valid) {
+				idx = i;
+				break;
+			}
+		}
+		device->kdl_fb_lru = (idx + 1U) % NVMM_PT_KDL_FB_SLOTS;
+
+		void *new_kva = NULL;
+		area_id new_area = map_physical_memory("nvmm_kdl_fb",
+			(phys_addr_t)(bar->hpa + args->bar_offset), (size_t)map_size,
+			B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &new_kva);
+		if (new_area < 0 || new_kva == NULL) {
+			if (new_area >= 0)
+				delete_area(new_area);
+			mutex_unlock(&pt->lock);
+			return ENOMEM;
+		}
+
+		/*
+		 * Point frame_buffer_console to new_kva BEFORE unmapping any evicted
+		 * slot so sConsole.frame_buffer is always backed by a live mapping.
+		 */
+		status_t fb_status = frame_buffer_update((addr_t)new_kva,
+			(int32)args->width, (int32)args->height, (int32)args->depth,
+			(int32)args->stride);
+		if (fb_status != B_OK) {
+			delete_area(new_area);
+			mutex_unlock(&pt->lock);
+			return EIO;
+		}
+
+		struct nvmm_pt_kdl_fb_slot *slot = &device->kdl_slots[idx];
+		if (slot->valid) {
+			old_valid = true;
+			old_area = slot->area;
+		}
+		slot->valid = true;
+		slot->area = new_area;
+		slot->kva = new_kva;
+		slot->bar_index = args->bar_index;
+		slot->bar_offset = args->bar_offset;
+		slot->map_size = map_size;
+		kva = new_kva;
+	} else {
+		status_t fb_status = frame_buffer_update((addr_t)kva,
+			(int32)args->width, (int32)args->height, (int32)args->depth,
+			(int32)args->stride);
+		if (fb_status != B_OK) {
+			mutex_unlock(&pt->lock);
+			return EIO;
+		}
+	}
+
+	if (!device->kdl_fb_active || device->kdl_last_width != args->width
+		|| device->kdl_last_height != args->height
+		|| device->kdl_last_depth != args->depth) {
+		dprintf("nvmm_vfio: KDL live scanout registered BAR%u+0x%llx "
+			"%ux%u %ubpp stride=%u\n",
+			args->bar_index, (unsigned long long)args->bar_offset,
+			args->width, args->height, args->depth, args->stride);
+		device->kdl_last_width = args->width;
+		device->kdl_last_height = args->height;
+		device->kdl_last_depth = args->depth;
+	}
+	device->kdl_fb_active = true;
+
+	if (old_valid)
+		delete_area(old_area);
+
+	mutex_unlock(&pt->lock);
+	return 0;
 }

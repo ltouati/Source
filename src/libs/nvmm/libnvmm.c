@@ -924,6 +924,30 @@ nvmm_pci_msi_unmap(struct nvmm_machine *mach, uint32_t pt_handle)
 }
 
 int
+nvmm_pci_set_kdl_fb(struct nvmm_machine *mach, uint32_t pt_handle,
+    bool enable, uint32_t bar_index, uint64_t bar_offset,
+    uint32_t width, uint32_t height, uint32_t stride, uint32_t depth)
+{
+	struct nvmm_ioc_pci_kdl_fb args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.pt_handle = pt_handle;
+	args.enable = enable ? 1U : 0U;
+	args.bar_index = bar_index;
+	args.bar_offset = bar_offset;
+	args.width = width;
+	args.height = height;
+	args.stride = stride;
+	args.depth = depth;
+	return ioctl(nvmm_fd, NVMM_IOC_PCI_KDL_FB, &args);
+}
+
+int
 nvmm_gpa_map_mmio(struct nvmm_machine *mach, uint32_t pt_handle,
     gpaddr_t gpa, uint64_t hpa, uint64_t size, uint32_t memtype)
 {

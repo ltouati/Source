@@ -339,6 +339,18 @@ struct nvmm_ioc_iommu_unmap {
 	size_t size;
 };
 
+struct nvmm_ioc_pci_kdl_fb {
+	nvmm_machid_t machid;
+	uint32_t pt_handle;
+	uint32_t enable;		/* 1 = register live linear FB, 0 = clear */
+	uint32_t bar_index;		/* PCI BAR index (0..5) of pt_handle */
+	uint64_t bar_offset;		/* Page-aligned byte offset in BAR */
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;		/* bytes_per_row */
+	uint32_t depth;			/* 16, 24, 30, or 32 */
+};
+
 #define NVMM_IOC_IOMMU_INFO		_IOR ('N', 27, struct nvmm_ioc_iommu_info)
 #define NVMM_IOC_PCI_ATTACH		_IOWR('N', 28, struct nvmm_ioc_pci_attach)
 #define NVMM_IOC_PCI_DETACH		_IOW ('N', 29, struct nvmm_ioc_pci_detach)
@@ -352,5 +364,6 @@ struct nvmm_ioc_iommu_unmap {
 #define NVMM_IOC_IOMMU_UNMAP		_IOW ('N', 37, struct nvmm_ioc_iommu_unmap)
 #define NVMM_IOC_IOMMU_CAPABILITY	_IOR ('N', 38, uint32_t)
 #define NVMM_IOC_PCI_CHECK		_IOW ('N', 39, struct nvmm_ioc_pci_check)
+#define NVMM_IOC_PCI_KDL_FB		_IOW ('N', 40, struct nvmm_ioc_pci_kdl_fb)
 
 #endif /* _NVMM_IOCTL_H_ */
