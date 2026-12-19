@@ -38,7 +38,11 @@ VenusHWInterface::VenusHWInterface(uint32 outputIndex)
 	fClientDead(0),
 	fRefreshIntervalUs(16667),
 	fLastPresentTime(0),
-	fOverlayLock("venus 3d overlays")
+	fConfigLock("venus kms config"),
+	fOverlayLock("venus 3d overlays"),
+	fHotplugThread(-1),
+	fStopHotplugWatcher(0),
+	fHotplugPending(0)
 {
 	memset(&fKmsConfig, 0, sizeof(fKmsConfig));
 	memset(&fDesktopBlob, 0, sizeof(fDesktopBlob));
@@ -200,6 +204,9 @@ VenusHWInterface::Initialize()
 		return status;
 	}
 
+	if ((info->server_features & VENUS_FEAT_KMS_HOTPLUG) != 0)
+		_StartHotplugWatcher();
+
 	return B_OK;
 }
 
@@ -207,6 +214,7 @@ VenusHWInterface::Initialize()
 status_t
 VenusHWInterface::Shutdown()
 {
+	_StopHotplugWatcher();
 	fBackBuffer.Unset();
 	const bool dead = _IsClientDead();
 	if (!dead)
@@ -296,6 +304,8 @@ status_t
 VenusHWInterface::SetMode(const display_mode& mode)
 {
 	AutoWriteLocker _(this);
+
+	(void)atomic_get_and_set(&fHotplugPending, 0);
 
 	if (fClient == NULL || _IsClientDead())
 		return _IsClientDead() ? B_OK : B_NO_INIT;
@@ -415,7 +425,10 @@ VenusHWInterface::GetMode(display_mode* mode)
 status_t
 VenusHWInterface::GetPreferredMode(display_mode* mode)
 {
-	if (mode == NULL || fOutputIndex >= fKmsConfig.output_count)
+	if (mode == NULL)
+		return B_BAD_VALUE;
+	BAutolock locker(fConfigLock);
+	if (fOutputIndex >= fKmsConfig.output_count)
 		return B_BAD_VALUE;
 	const struct venus_kms_output_info& out = fKmsConfig.outputs[fOutputIndex];
 	for (uint32 i = 0; i < out.mode_count && i < VENUS_KMS_MAX_MODES; i++) {
@@ -434,6 +447,7 @@ VenusHWInterface::GetDeviceInfo(accelerant_device_info* info)
 {
 	if (info == NULL)
 		return B_BAD_VALUE;
+	BAutolock locker(fConfigLock);
 	memset(info, 0, sizeof(*info));
 	info->version = 1;
 	snprintf(info->name, sizeof(info->name), "RenkuOS Reverse Venus KMS");
@@ -446,12 +460,71 @@ VenusHWInterface::GetDeviceInfo(accelerant_device_info* info)
 
 
 status_t
+VenusHWInterface::GetMonitorInfo(monitor_info* info)
+{
+	if (info == NULL)
+		return B_BAD_VALUE;
+
+	BAutolock locker(fConfigLock);
+	if (fOutputIndex >= fKmsConfig.output_count)
+		return B_BAD_VALUE;
+
+	const struct venus_kms_output_info& out = fKmsConfig.outputs[fOutputIndex];
+	memset(info, 0, sizeof(*info));
+	info->version = 1;
+	snprintf(info->vendor, sizeof(info->vendor), "%s",
+		fKmsConfig.driver_name[0] ? fKmsConfig.driver_name : "RenkuOS");
+
+	if (fOutputIndex == 0 && fKmsConfig.output_count > 1) {
+		snprintf(info->name, sizeof(info->name), "%s+%s",
+			out.name[0] ? out.name : "Display-0",
+			fKmsConfig.outputs[1].name[0] ? fKmsConfig.outputs[1].name : "Ext");
+	} else {
+		snprintf(info->name, sizeof(info->name), "%s",
+			out.name[0] ? out.name : "Venus-Display");
+	}
+	snprintf(info->serial_number, sizeof(info->serial_number), "kms-%u-%u",
+		out.connector_id, fKmsConfig.output_count);
+
+	uint32 hash = 2166136261U;
+	for (const char* p = info->name; *p != '\0'; p++) {
+		hash ^= (uint8)*p;
+		hash *= 16777619U;
+	}
+	info->product_id = hash;
+	info->width = (out.phys_width_mm > 0) ? (float)out.phys_width_mm / 10.0f : 33.0f;
+	info->height = (out.phys_height_mm > 0) ? (float)out.phys_height_mm / 10.0f : 21.0f;
+
+	uint32 maxPclk = 148500;
+	uint32 minHz = 60, maxHz = 60;
+	for (uint32 i = 0; i < out.mode_count && i < VENUS_KMS_MAX_MODES; i++) {
+		if (out.modes[i].pixel_clock_khz > maxPclk)
+			maxPclk = out.modes[i].pixel_clock_khz;
+		uint32 hz = (out.modes[i].refresh_mhz + 500U) / 1000U;
+		if (hz >= 24 && hz <= 360) {
+			if (i == 0 || hz < minHz)
+				minHz = hz;
+			if (i == 0 || hz > maxHz)
+				maxHz = hz;
+		}
+	}
+	info->min_vertical_frequency = minHz;
+	info->max_vertical_frequency = maxHz;
+	info->min_horizontal_frequency = 30;
+	info->max_horizontal_frequency = 250;
+	info->max_pixel_clock = maxPclk;
+	return B_OK;
+}
+
+
+status_t
 VenusHWInterface::GetModeList(display_mode** _modeList, uint32* _count)
 {
-	if (_modeList == NULL || _count == NULL
-		|| fOutputIndex >= fKmsConfig.output_count) {
+	if (_modeList == NULL || _count == NULL)
 		return B_BAD_VALUE;
-	}
+	BAutolock locker(fConfigLock);
+	if (fOutputIndex >= fKmsConfig.output_count)
+		return B_BAD_VALUE;
 	const struct venus_kms_output_info& out = fKmsConfig.outputs[fOutputIndex];
 	uint32 count = out.mode_count;
 	if (count == 0)
@@ -531,6 +604,93 @@ VenusHWInterface::_UpdateRefreshInterval(uint32 refreshMhz)
 		fRefreshIntervalUs = (bigtime_t)(1000000000ULL / (uint64_t)refreshMhz);
 	else
 		fRefreshIntervalUs = 16667;
+}
+
+
+void
+VenusHWInterface::_StartHotplugWatcher()
+{
+	if (fHotplugThread >= 0 || fClient == NULL)
+		return;
+
+	atomic_set(&fStopHotplugWatcher, 0);
+	fHotplugThread = spawn_thread(_HotplugWatcherEntry,
+		"venus hotplug watcher", B_NORMAL_PRIORITY, this);
+	if (fHotplugThread < 0 || resume_thread(fHotplugThread) != B_OK) {
+		if (fHotplugThread >= 0) {
+			kill_thread(fHotplugThread);
+			fHotplugThread = -1;
+		}
+	}
+}
+
+
+void
+VenusHWInterface::_StopHotplugWatcher()
+{
+	if (fHotplugThread < 0)
+		return;
+
+	atomic_set(&fStopHotplugWatcher, 1);
+	status_t exitValue;
+	wait_for_thread(fHotplugThread, &exitValue);
+	fHotplugThread = -1;
+}
+
+
+/*static*/ status_t
+VenusHWInterface::_HotplugWatcherEntry(void* data)
+{
+	return static_cast<VenusHWInterface*>(data)->_HotplugWatcher();
+}
+
+
+status_t
+VenusHWInterface::_HotplugWatcher()
+{
+	uint64_t lastSeq = venus_client_kms_hotplug_seq(fClient);
+
+	while (atomic_get(&fStopHotplugWatcher) == 0 && !_IsClientDead()) {
+		uint64_t newSeq = lastSeq;
+		int rc = venus_client_kms_wait_hotplug(fClient, lastSeq, 100U, &newSeq);
+		if (rc == VENUS_ERR_TIMEDOUT)
+			continue;
+		if (rc == VENUS_ERR_PIPE) {
+			_MarkClientDead();
+			break;
+		}
+		if (rc != 0 || newSeq <= lastSeq) {
+			snooze(50000);
+			continue;
+		}
+
+		// Debounce mechanical HPD bounce and allow monitor EDID to stabilize.
+		for (int i = 0; i < 6 && atomic_get(&fStopHotplugWatcher) == 0; i++)
+			snooze(25000);
+		if (atomic_get(&fStopHotplugWatcher) != 0 || _IsClientDead())
+			break;
+
+		lastSeq = venus_client_kms_hotplug_seq(fClient);
+
+		struct venus_rsp_kms_get_config newConfig;
+		memset(&newConfig, 0, sizeof(newConfig));
+		int cfgRc = venus_client_kms_get_config(fClient, &newConfig);
+		if (cfgRc == VENUS_ERR_PIPE) {
+			_MarkClientDead();
+			break;
+		}
+		if (cfgRc != 0 || newConfig.output_count == 0)
+			continue;
+
+		{
+			BAutolock locker(fConfigLock);
+			fKmsConfig = newConfig;
+		}
+		atomic_set(&fHotplugPending, 1);
+		_NotifyScreenChanged();
+	}
+
+	return B_OK;
 }
 
 
@@ -823,6 +983,7 @@ VenusHWInterface::SetPageFlipping(bool enable)
 bool
 VenusHWInterface::SupportsHardware3DOverlays() const
 {
+	BAutolock locker(fConfigLock);
 	return fRotation == 0 && fClient != NULL
 		&& fKmsConfig.vram_composite_active != 0;
 }

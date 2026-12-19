@@ -8,7 +8,9 @@
  * Composites the RenkuOS app_server 2D desktop surface (dirty-rect uploaded
  * from BAR2 SHM) together with VRAM-resident 3D Vulkan swapchain overlays
  * directly on the GPU (zero PCIe readback of 3D swapchains), and scans out
- * via Linux DRM/KMS (or virtual Mode-B scanout when headless).
+ * via Linux DRM/KMS across up to VENUS_KMS_MAX_OUTPUTS independent CRTCs
+ * with live netlink KOBJECT_UEVENT hotplug detection (or virtual Mode-B
+ * scanout when headless/loopback).
  */
 
 #ifndef _VENUS_GUESTD_KMS_H_
@@ -17,6 +19,9 @@
 #include <graphics/venus/venus_kms_wire.h>
 #include <dirent.h>
 #include <sys/ioctl.h>
+#ifdef __linux__
+#include <linux/netlink.h>
+#endif
 
 #ifndef VK_BUFFER_USAGE_TRANSFER_SRC_BIT
 #define VK_BUFFER_USAGE_TRANSFER_SRC_BIT 0x00000001U
@@ -264,14 +269,14 @@ kms_slot_mark_dirty(struct kms_dmabuf_slot *s, uint32_t x, uint32_t y,
 	s->dirty_h = (uint32_t)(y1 - y0);
 }
 
-struct kms_state {
-	bool initialized;
-	bool suspended;
-	bool drm_active;
-	int drm_fd;
-	void *drm_lib;
+/* Per-output independent CRTC / plane / DMA-BUF / cursor / Vulkan state */
+struct kms_output {
+	bool active;
+	bool connected;
+	bool has_independent_client;
+	uint32_t output_id;
 
-	/* Live DRM/KMS scanout & hardware cursor state (output 0) */
+	/* Live DRM/KMS scanout state */
 	uint32_t drm_connector_id;
 	uint32_t drm_crtc_id;
 	uint32_t drm_crtc_index;
@@ -279,33 +284,6 @@ struct kms_state {
 	uint32_t drm_mode_count;
 	struct kms_drm_mode_info drm_modes[VENUS_KMS_MAX_MODES];
 	struct kms_drm_mode_info drm_cur_mode;
-	int (*fn_set_client_cap)(int, uint64_t, uint64_t);
-	int (*fn_add_fb)(int, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t,
-		uint32_t, uint32_t *);
-	int (*fn_add_fb2)(int, uint32_t, uint32_t, uint32_t, const uint32_t[4],
-		const uint32_t[4], const uint32_t[4], uint32_t *, uint32_t);
-	int (*fn_rm_fb)(int, uint32_t);
-	int (*fn_prime_fd_to_handle)(int, int, uint32_t *);
-	int (*fn_set_crtc)(int, uint32_t, uint32_t, uint32_t, uint32_t,
-		uint32_t *, int, struct kms_drm_mode_info *);
-	int (*fn_page_flip)(int, uint32_t, uint32_t, uint32_t, void *);
-	int (*fn_dirty_fb)(int, uint32_t, struct kms_drm_clip_rect *, uint32_t);
-	int (*fn_set_cursor)(int, uint32_t, uint32_t, uint32_t, uint32_t);
-	int (*fn_move_cursor)(int, uint32_t, int, int);
-	struct kms_drm_plane_res *(*fn_get_plane_res)(int);
-	void (*fn_free_plane_res)(struct kms_drm_plane_res *);
-	struct kms_drm_plane *(*fn_get_plane)(int, uint32_t);
-	void (*fn_free_plane)(struct kms_drm_plane *);
-	struct kms_drm_obj_props *(*fn_obj_get_props)(int, uint32_t, uint32_t);
-	void (*fn_free_obj_props)(struct kms_drm_obj_props *);
-	struct kms_drm_prop *(*fn_get_prop)(int, uint32_t);
-	void (*fn_free_prop)(struct kms_drm_prop *);
-	int (*fn_create_prop_blob)(int, const void *, size_t, uint32_t *);
-	int (*fn_destroy_prop_blob)(int, uint32_t);
-	void *(*fn_atomic_alloc)(void);
-	void (*fn_atomic_free)(void *);
-	int (*fn_atomic_add_prop)(void *, uint32_t, uint32_t, uint64_t);
-	int (*fn_atomic_commit)(int, void *, uint32_t, void *);
 
 	/* DRM Atomic property IDs (0 if unavailable) */
 	bool drm_atomic_ready;
@@ -343,6 +321,7 @@ struct kms_state {
 	uint32_t last_ov_w[VENUS_KMS_MAX_OVERLAYS];
 	uint32_t last_ov_h[VENUS_KMS_MAX_OVERLAYS];
 
+	/* Dumb-buffer scanout fallback */
 	uint32_t drm_fb_handle;
 	uint32_t drm_fb_id;
 	uint32_t drm_fb_pitch;
@@ -351,16 +330,6 @@ struct kms_state {
 	uint32_t drm_fb_w;
 	uint32_t drm_fb_h;
 	bool drm_crtc_set;
-
-	uint32_t drm_cur_handle;
-	uint32_t drm_cur_pitch;
-	uint64_t drm_cur_size;
-	uint8_t *drm_cur_ptr;
-
-	char backlight_path[300];
-	uint32_t backlight_max;
-
-	struct venus_rsp_kms_get_config cfg;
 
 	/* Hardware cursor state */
 	bool cursor_visible;
@@ -371,6 +340,10 @@ struct kms_state {
 	uint32_t cursor_w;
 	uint32_t cursor_h;
 	uint8_t cursor_pixels[VENUS_KMS_MAX_CURSOR_DIM * VENUS_KMS_MAX_CURSOR_DIM * 4U];
+	uint32_t drm_cur_handle;
+	uint32_t drm_cur_pitch;
+	uint64_t drm_cur_size;
+	uint8_t *drm_cur_ptr;
 
 	/* Persistent GPU VRAM scanout target (zero-readback 2D + 3D composite) */
 	VkImage scanout_img;
@@ -379,8 +352,63 @@ struct kms_state {
 	uint32_t scanout_h;
 	bool scanout_initialized;
 	bool vk_scanout_dirty;
+};
 
-	/* Persistent HOST_CACHED staging buffer for dirty-rect 2D upload / test readback */
+struct kms_state {
+	bool initialized;
+	bool suspended;
+	bool drm_active;
+	bool drm_atomic_cap;
+	int drm_fd;
+	int uevent_fd;
+	void *drm_lib;
+	uint64_t hotplug_seq;
+	uint32_t next_virtual_conn_id;
+
+	/* libdrm function pointers */
+	struct kms_drm_version *(*fn_get_ver)(int);
+	void (*fn_free_ver)(struct kms_drm_version *);
+	struct kms_drm_res *(*fn_get_res)(int);
+	void (*fn_free_res)(struct kms_drm_res *);
+	struct kms_drm_connector *(*fn_get_conn)(int, uint32_t);
+	void (*fn_free_conn)(struct kms_drm_connector *);
+	struct kms_drm_encoder *(*fn_get_enc)(int, uint32_t);
+	void (*fn_free_enc)(struct kms_drm_encoder *);
+	int (*fn_set_client_cap)(int, uint64_t, uint64_t);
+	int (*fn_add_fb)(int, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t,
+		uint32_t, uint32_t *);
+	int (*fn_add_fb2)(int, uint32_t, uint32_t, uint32_t, const uint32_t[4],
+		const uint32_t[4], const uint32_t[4], uint32_t *, uint32_t);
+	int (*fn_rm_fb)(int, uint32_t);
+	int (*fn_prime_fd_to_handle)(int, int, uint32_t *);
+	int (*fn_set_crtc)(int, uint32_t, uint32_t, uint32_t, uint32_t,
+		uint32_t *, int, struct kms_drm_mode_info *);
+	int (*fn_page_flip)(int, uint32_t, uint32_t, uint32_t, void *);
+	int (*fn_dirty_fb)(int, uint32_t, struct kms_drm_clip_rect *, uint32_t);
+	int (*fn_set_cursor)(int, uint32_t, uint32_t, uint32_t, uint32_t);
+	int (*fn_move_cursor)(int, uint32_t, int, int);
+	struct kms_drm_plane_res *(*fn_get_plane_res)(int);
+	void (*fn_free_plane_res)(struct kms_drm_plane_res *);
+	struct kms_drm_plane *(*fn_get_plane)(int, uint32_t);
+	void (*fn_free_plane)(struct kms_drm_plane *);
+	struct kms_drm_obj_props *(*fn_obj_get_props)(int, uint32_t, uint32_t);
+	void (*fn_free_obj_props)(struct kms_drm_obj_props *);
+	struct kms_drm_prop *(*fn_get_prop)(int, uint32_t);
+	void (*fn_free_prop)(struct kms_drm_prop *);
+	int (*fn_create_prop_blob)(int, const void *, size_t, uint32_t *);
+	int (*fn_destroy_prop_blob)(int, uint32_t);
+	void *(*fn_atomic_alloc)(void);
+	void (*fn_atomic_free)(void *);
+	int (*fn_atomic_add_prop)(void *, uint32_t, uint32_t, uint64_t);
+	int (*fn_atomic_commit)(int, void *, uint32_t, void *);
+
+	char backlight_path[300];
+	uint32_t backlight_max;
+
+	struct kms_output outputs[VENUS_KMS_MAX_OUTPUTS];
+	struct venus_rsp_kms_get_config cfg;
+
+	/* Shared HOST_CACHED staging buffer for dirty-rect 2D upload / test readback */
 	VkBuffer stg_buf;
 	VkDeviceMemory stg_mem;
 	void *stg_ptr;
@@ -404,49 +432,616 @@ kms_connector_type_name(uint32_t t)
 }
 
 static void
+kms_append_scaled_presets(struct venus_kms_output_info *o)
+{
+	if (o == NULL || o->mode_count == 0 || o->mode_count >= VENUS_KMS_MAX_MODES)
+		return;
+	uint32_t nat_w = o->modes[0].width;
+	uint32_t nat_h = o->modes[0].height;
+	uint32_t nat_ref = o->modes[0].refresh_mhz ? o->modes[0].refresh_mhz : 60000U;
+	static const uint32_t scaled_presets[][2] = {
+		{ 2560, 1600 }, { 2560, 1440 }, { 2048, 1280 },
+		{ 1920, 1200 }, { 1920, 1080 }, { 1680, 1050 },
+		{ 1600, 900 },  { 1440, 900 },  { 1366, 768 },
+		{ 1280, 1024 }, { 1280, 800 },  { 1280, 720 },
+		{ 1024, 768 },  { 800, 600 }
+	};
+	/* Include exact 2x HiDPI half-native first when applicable */
+	uint32_t half_w = ((nat_w & 1U) == 0) ? (nat_w / 2U) : 0U;
+	uint32_t half_h = ((nat_h & 1U) == 0) ? (nat_h / 2U) : 0U;
+	size_t preset_count = sizeof(scaled_presets) / sizeof(scaled_presets[0]);
+	for (size_t pi = 0; pi <= preset_count && o->mode_count < VENUS_KMS_MAX_MODES; pi++) {
+		uint32_t cw = (pi == 0) ? half_w : scaled_presets[pi - 1][0];
+		uint32_t ch = (pi == 0) ? half_h : scaled_presets[pi - 1][1];
+		if (cw < 800U || ch < 600U || cw > nat_w || ch > nat_h)
+			continue;
+		bool dup = false;
+		for (uint32_t ei = 0; ei < o->mode_count; ei++) {
+			if (o->modes[ei].width == cw && o->modes[ei].height == ch) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+		struct venus_kms_mode *nm = &o->modes[o->mode_count++];
+		memset(nm, 0, sizeof(*nm));
+		nm->width = cw;
+		nm->height = ch;
+		nm->refresh_mhz = nat_ref;
+		nm->h_sync_start = (uint16_t)(cw + 48U);
+		nm->h_sync_end = (uint16_t)(cw + 80U);
+		nm->h_total = (uint16_t)(cw + 160U);
+		nm->v_sync_start = (uint16_t)(ch + 3U);
+		nm->v_sync_end = (uint16_t)(ch + 8U);
+		nm->v_total = (uint16_t)(ch + 30U);
+		nm->pixel_clock_khz = (uint32_t)(
+			((uint64_t)nm->h_total * (uint64_t)nm->v_total
+			* (uint64_t)nat_ref + 500000ULL) / 1000000ULL);
+		nm->flags = 0;
+	}
+}
+
+static void
+kms_populate_virtual_output_slot(struct kms_state *k, uint32_t idx,
+	uint32_t conn_id, uint32_t pref_w, uint32_t pref_h,
+	uint32_t pref_hz, uint32_t extra_flags)
+{
+	if (k == NULL || idx >= VENUS_KMS_MAX_OUTPUTS)
+		return;
+	if (pref_w < 64U || pref_w > 8192U)
+		pref_w = 1920U;
+	if (pref_h < 64U || pref_h > 8192U)
+		pref_h = 1080U;
+	if (pref_hz < 24000U || pref_hz > 360000U)
+		pref_hz = 60000U;
+
+	struct venus_kms_output_info *o = &k->cfg.outputs[idx];
+	memset(o, 0, sizeof(*o));
+	o->output_id = idx;
+	o->connector_id = conn_id;
+	o->flags = VENUS_KMS_OUT_CONNECTED | VENUS_KMS_OUT_ACTIVE
+		| VENUS_KMS_OUT_VIRTUAL | (extra_flags & VENUS_KMS_OUT_VRR_CAPABLE);
+	o->dpms_state = VENUS_KMS_DPMS_ON;
+	o->phys_width_mm = (pref_w >= 2560U) ? 597U : 527U;
+	o->phys_height_mm = (pref_h >= 1440U) ? 336U : 296U;
+	o->scale_percent = (pref_w >= 2560U && pref_h >= 1600U) ? 200U : 100U;
+	snprintf(o->name, sizeof(o->name), "Virtual-%u", idx);
+
+	o->mode_count = 1;
+	o->modes[0].width = pref_w;
+	o->modes[0].height = pref_h;
+	o->modes[0].refresh_mhz = pref_hz;
+	o->modes[0].h_sync_start = (uint16_t)(pref_w + 48U);
+	o->modes[0].h_sync_end = (uint16_t)(pref_w + 80U);
+	o->modes[0].h_total = (uint16_t)(pref_w + 160U);
+	o->modes[0].v_sync_start = (uint16_t)(pref_h + 3U);
+	o->modes[0].v_sync_end = (uint16_t)(pref_h + 8U);
+	o->modes[0].v_total = (uint16_t)(pref_h + 30U);
+	o->modes[0].pixel_clock_khz = (uint32_t)(
+		((uint64_t)o->modes[0].h_total * (uint64_t)o->modes[0].v_total
+		* (uint64_t)pref_hz + 500000ULL) / 1000000ULL);
+	o->modes[0].flags = 1U;
+	kms_append_scaled_presets(o);
+	o->current_mode = o->modes[0];
+
+	struct kms_output *ko = &k->outputs[idx];
+	memset(ko, 0, sizeof(*ko));
+	ko->active = true;
+	ko->connected = true;
+	ko->output_id = idx;
+	ko->drm_connector_id = conn_id;
+}
+
+static void
 kms_populate_default_virtual_output(struct kms_state *k)
 {
-	static const struct {
-		uint32_t w, h, hz, pclk;
-		uint32_t pref;
-	} kModes[] = {
-		{ 1920, 1080, 60000, 148500, 1 },
-		{ 1280,  720, 60000,  74250, 0 },
-		{ 1024,  768, 60000,  65000, 0 },
-		{  800,  600, 60000,  40000, 0 },
-		{  640,  480, 60000,  25175, 0 },
-	};
-
 	memset(&k->cfg, 0, sizeof(k->cfg));
+	memset(k->outputs, 0, sizeof(k->outputs));
 	k->cfg.output_count = 1;
 	k->cfg.primary_output = 0;
 	k->cfg.drm_active = 0;
+	k->next_virtual_conn_id = 2U;
 	snprintf(k->cfg.driver_name, sizeof(k->cfg.driver_name), "virtual-kms");
+	kms_populate_virtual_output_slot(k, 0, 1U, 1920U, 1080U, 60000U, 0U);
+}
 
-	struct venus_kms_output_info *o = &k->cfg.outputs[0];
-	o->output_id = 0;
-	o->connector_id = 1;
-	o->flags = VENUS_KMS_OUT_CONNECTED | VENUS_KMS_OUT_ACTIVE | VENUS_KMS_OUT_VIRTUAL;
-	o->dpms_state = VENUS_KMS_DPMS_ON;
-	o->phys_width_mm = 527;
-	o->phys_height_mm = 296;
-	o->scale_percent = 100;
-	snprintf(o->name, sizeof(o->name), "Virtual-0");
-	o->mode_count = (uint32_t)(sizeof(kModes) / sizeof(kModes[0]));
-	for (uint32_t i = 0; i < o->mode_count; i++) {
-		o->modes[i].width = kModes[i].w;
-		o->modes[i].height = kModes[i].h;
-		o->modes[i].refresh_mhz = kModes[i].hz;
-		o->modes[i].pixel_clock_khz = kModes[i].pclk;
-		o->modes[i].h_sync_start = (uint16_t)(kModes[i].w + 48);
-		o->modes[i].h_sync_end = (uint16_t)(kModes[i].w + 80);
-		o->modes[i].h_total = (uint16_t)(kModes[i].w + 160);
-		o->modes[i].v_sync_start = (uint16_t)(kModes[i].h + 3);
-		o->modes[i].v_sync_end = (uint16_t)(kModes[i].h + 8);
-		o->modes[i].v_total = (uint16_t)(kModes[i].h + 30);
-		o->modes[i].flags = kModes[i].pref;
+/* Forward declarations for per-output lifecycle & event helpers */
+static void kms_drain_drm_events_for(struct kms_state *k, int timeout_ms,
+	struct kms_output *wait_out);
+static inline void kms_drain_drm_events(struct kms_state *k, int timeout_ms);
+static void kms_destroy_output_dmabuf(struct guestd_state *g,
+	struct kms_state *k, struct kms_output *o);
+static void kms_destroy_output_vk(struct guestd_state *g, struct kms_output *o);
+static void kms_destroy_output_cursor(struct kms_state *k, struct kms_output *o);
+static void kms_destroy_output_drm_fb(struct kms_state *k, struct kms_output *o);
+static void kms_blank_output(struct kms_state *k, struct kms_output *o);
+static void kms_update_drm_cursor(struct kms_state *k, struct kms_output *o,
+	bool pixels_changed);
+
+static void
+kms_teardown_output(struct guestd_state *g, struct kms_state *k,
+	struct kms_output *o, bool blank_hw)
+{
+	if (k == NULL || o == NULL)
+		return;
+	if (blank_hw && k->drm_active && o->drm_crtc_id != 0)
+		kms_blank_output(k, o);
+	kms_destroy_output_dmabuf(g, k, o);
+	kms_destroy_output_vk(g, o);
+	kms_destroy_output_cursor(k, o);
+	kms_destroy_output_drm_fb(k, o);
+	memset(o, 0, sizeof(*o));
+}
+
+/* Parse a NUL-separated Linux KOBJECT_UEVENT buffer for DRM hotplug events. */
+static bool
+kms_parse_drm_hotplug_uevent(const char *buf, size_t len)
+{
+	if (buf == NULL || len == 0)
+		return false;
+	bool is_drm = false;
+	bool is_hotplug = false;
+	size_t pos = 0;
+	while (pos < len) {
+		size_t tok_start = pos;
+		while (pos < len && buf[pos] != '\0')
+			pos++;
+		size_t tok_len = pos - tok_start;
+		if (tok_len == 13U && memcmp(buf + tok_start, "SUBSYSTEM=drm", 13U) == 0)
+			is_drm = true;
+		else if ((tok_len == 9U && memcmp(buf + tok_start, "HOTPLUG=1", 9U) == 0) ||
+		    (tok_len == 13U && memcmp(buf + tok_start, "ACTION=change", 13U) == 0))
+			is_hotplug = true;
+		if (pos < len && buf[pos] == '\0')
+			pos++;
 	}
-	o->current_mode = o->modes[0];
+	return is_drm && is_hotplug;
+}
+
+static int
+kms_open_uevent_socket(void)
+{
+#ifdef __linux__
+	int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+		NETLINK_KOBJECT_UEVENT);
+	if (fd < 0)
+		return -1;
+	struct sockaddr_nl sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.nl_family = AF_NETLINK;
+	sa.nl_pid = (uint32_t)getpid();
+	sa.nl_groups = 1U; /* Kernel uevents */
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+#else
+	return -1;
+#endif
+}
+
+static inline int
+kms_uevent_fd(const struct kms_state *k)
+{
+	return (k != NULL) ? k->uevent_fd : -1;
+}
+
+static bool
+kms_drain_uevents(struct kms_state *k)
+{
+#ifdef __linux__
+	if (k == NULL || k->uevent_fd < 0)
+		return false;
+	bool saw_hotplug = false;
+	char buf[4096];
+	for (int iter = 0; iter < 32; iter++) {
+		struct sockaddr_nl src;
+		socklen_t slen = sizeof(src);
+		memset(&src, 0, sizeof(src));
+		ssize_t n = recvfrom(k->uevent_fd, buf, sizeof(buf), MSG_DONTWAIT,
+			(struct sockaddr *)&src, &slen);
+		if (n <= 0) {
+			if (n < 0 && errno == EINTR)
+				continue;
+			break;
+		}
+		/* Reject spoofed userspace netlink messages; kernel uevents have nl_pid == 0 */
+		if (slen < sizeof(src) || src.nl_family != AF_NETLINK || src.nl_pid != 0)
+			continue;
+		if (kms_parse_drm_hotplug_uevent(buf, (size_t)n))
+			saw_hotplug = true;
+	}
+	return saw_hotplug;
+#else
+	(void)k;
+	return false;
+#endif
+}
+
+static void
+kms_probe_output_atomic(struct kms_state *k, struct kms_output *o,
+	struct venus_kms_output_info *oi, uint32_t *used_planes,
+	uint32_t *used_plane_count)
+{
+	if (k == NULL || o == NULL || oi == NULL || !k->drm_atomic_cap ||
+	    k->drm_fd < 0 || o->drm_connector_id == 0 || o->drm_crtc_id == 0)
+		return;
+
+	o->drm_atomic_ready = false;
+	o->prop_conn_crtc_id = 0;
+	o->prop_crtc_active = 0;
+	o->prop_crtc_mode_id = 0;
+	o->prop_crtc_vrr_enabled = 0;
+	o->drm_primary_plane_id = 0;
+
+	/* Connector properties */
+	struct kms_drm_obj_props *op = k->fn_obj_get_props(
+		k->drm_fd, o->drm_connector_id, KMS_DRM_MODE_OBJECT_CONNECTOR);
+	if (op != NULL) {
+		for (uint32_t pi = 0; pi < op->count_props; pi++) {
+			struct kms_drm_prop *pr = k->fn_get_prop(k->drm_fd, op->props[pi]);
+			if (pr != NULL) {
+				if (strcmp(pr->name, "CRTC_ID") == 0)
+					o->prop_conn_crtc_id = pr->prop_id;
+				else if (strcmp(pr->name, "vrr_capable") == 0 && op->prop_values[pi] != 0)
+					oi->flags |= VENUS_KMS_OUT_VRR_CAPABLE;
+				k->fn_free_prop(pr);
+			}
+		}
+		k->fn_free_obj_props(op);
+	}
+
+	/* CRTC properties */
+	op = k->fn_obj_get_props(k->drm_fd, o->drm_crtc_id, KMS_DRM_MODE_OBJECT_CRTC);
+	if (op != NULL) {
+		for (uint32_t pi = 0; pi < op->count_props; pi++) {
+			struct kms_drm_prop *pr = k->fn_get_prop(k->drm_fd, op->props[pi]);
+			if (pr != NULL) {
+				if (strcmp(pr->name, "ACTIVE") == 0)
+					o->prop_crtc_active = pr->prop_id;
+				else if (strcmp(pr->name, "MODE_ID") == 0)
+					o->prop_crtc_mode_id = pr->prop_id;
+				else if (strcmp(pr->name, "VRR_ENABLED") == 0)
+					o->prop_crtc_vrr_enabled = pr->prop_id;
+				k->fn_free_prop(pr);
+			}
+		}
+		k->fn_free_obj_props(op);
+	}
+
+	/* Find an unused primary plane compatible with o->drm_crtc_index */
+	struct kms_drm_plane_res *pres = k->fn_get_plane_res(k->drm_fd);
+	if (pres != NULL) {
+		for (uint32_t pl = 0; pl < pres->count_planes && o->drm_primary_plane_id == 0; pl++) {
+			uint32_t pid = pres->planes[pl];
+			bool already_used = false;
+			for (uint32_t up = 0; up < *used_plane_count; up++) {
+				if (used_planes[up] == pid) {
+					already_used = true;
+					break;
+				}
+			}
+			if (already_used)
+				continue;
+
+			struct kms_drm_plane *p = k->fn_get_plane(k->drm_fd, pid);
+			if (p == NULL)
+				continue;
+			if (o->drm_crtc_index < 32U &&
+			    (p->possible_crtcs & (1U << o->drm_crtc_index)) != 0) {
+				struct kms_drm_obj_props *pp = k->fn_obj_get_props(
+					k->drm_fd, p->plane_id, KMS_DRM_MODE_OBJECT_PLANE);
+				if (pp != NULL) {
+					bool is_primary = false;
+					uint32_t p_fb = 0, p_crtc = 0;
+					uint32_t p_sx = 0, p_sy = 0, p_sw = 0, p_sh = 0;
+					uint32_t p_cx = 0, p_cy = 0, p_cw = 0, p_ch = 0;
+					for (uint32_t pi = 0; pi < pp->count_props; pi++) {
+						struct kms_drm_prop *pr = k->fn_get_prop(
+							k->drm_fd, pp->props[pi]);
+						if (pr == NULL)
+							continue;
+						if (strcmp(pr->name, "type") == 0 && pp->prop_values[pi] == 1ULL)
+							is_primary = true;
+						else if (strcmp(pr->name, "FB_ID") == 0) p_fb = pr->prop_id;
+						else if (strcmp(pr->name, "CRTC_ID") == 0) p_crtc = pr->prop_id;
+						else if (strcmp(pr->name, "SRC_X") == 0) p_sx = pr->prop_id;
+						else if (strcmp(pr->name, "SRC_Y") == 0) p_sy = pr->prop_id;
+						else if (strcmp(pr->name, "SRC_W") == 0) p_sw = pr->prop_id;
+						else if (strcmp(pr->name, "SRC_H") == 0) p_sh = pr->prop_id;
+						else if (strcmp(pr->name, "CRTC_X") == 0) p_cx = pr->prop_id;
+						else if (strcmp(pr->name, "CRTC_Y") == 0) p_cy = pr->prop_id;
+						else if (strcmp(pr->name, "CRTC_W") == 0) p_cw = pr->prop_id;
+						else if (strcmp(pr->name, "CRTC_H") == 0) p_ch = pr->prop_id;
+						k->fn_free_prop(pr);
+					}
+					k->fn_free_obj_props(pp);
+					if (is_primary && p_fb && p_crtc && p_sx && p_sy &&
+					    p_sw && p_sh && p_cx && p_cy && p_cw && p_ch) {
+						o->drm_primary_plane_id = p->plane_id;
+						o->prop_plane_fb_id = p_fb;
+						o->prop_plane_crtc_id = p_crtc;
+						o->prop_plane_src_x = p_sx;
+						o->prop_plane_src_y = p_sy;
+						o->prop_plane_src_w = p_sw;
+						o->prop_plane_src_h = p_sh;
+						o->prop_plane_crtc_x = p_cx;
+						o->prop_plane_crtc_y = p_cy;
+						o->prop_plane_crtc_w = p_cw;
+						o->prop_plane_crtc_h = p_ch;
+						if (*used_plane_count < VENUS_KMS_MAX_OUTPUTS)
+							used_planes[(*used_plane_count)++] = p->plane_id;
+					}
+				}
+			}
+			k->fn_free_plane(p);
+		}
+		k->fn_free_plane_res(pres);
+	}
+
+	if (o->drm_primary_plane_id != 0 && o->prop_conn_crtc_id != 0 &&
+	    o->prop_crtc_active != 0 && o->prop_crtc_mode_id != 0) {
+		o->drm_atomic_ready = true;
+	}
+}
+
+/*
+ * Probe (or live re-probe after hotplug) all connected DRM connectors,
+ * assigning distinct CRTCs and primary planes while preserving active scanout
+ * resources for connectors that remained attached.
+ */
+static uint32_t
+kms_probe_drm_outputs(struct guestd_state *g, struct kms_state *k, bool is_reprobe)
+{
+	if (k == NULL || k->drm_fd < 0 || k->fn_get_res == NULL ||
+	    k->fn_free_res == NULL || k->fn_get_conn == NULL ||
+	    k->fn_free_conn == NULL)
+		return 0;
+
+	struct kms_drm_res *res = k->fn_get_res(k->drm_fd);
+	if (res == NULL || res->count_connectors <= 0) {
+		if (res != NULL)
+			k->fn_free_res(res);
+		return 0;
+	}
+
+	struct kms_output new_outputs[VENUS_KMS_MAX_OUTPUTS];
+	struct venus_kms_output_info new_cfg[VENUS_KMS_MAX_OUTPUTS];
+	bool migrated[VENUS_KMS_MAX_OUTPUTS];
+	memset(new_outputs, 0, sizeof(new_outputs));
+	memset(new_cfg, 0, sizeof(new_cfg));
+	memset(migrated, 0, sizeof(migrated));
+
+	uint32_t used_crtc_mask = 0;
+	uint32_t used_planes[VENUS_KMS_MAX_OUTPUTS];
+	uint32_t used_plane_count = 0;
+
+	/* Reserve CRTCs already owned by connectors that remain connected */
+	if (is_reprobe) {
+		for (int c = 0; c < res->count_connectors; c++) {
+			struct kms_drm_connector *cn = k->fn_get_conn(k->drm_fd, res->connectors[c]);
+			if (cn == NULL)
+				continue;
+			if (cn->connection == 1 && cn->count_modes > 0) {
+				for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++) {
+					if (k->outputs[oi].active &&
+					    k->outputs[oi].drm_connector_id == cn->connector_id &&
+					    k->outputs[oi].drm_crtc_index < 32U) {
+						used_crtc_mask |= (1U << k->outputs[oi].drm_crtc_index);
+						if (k->outputs[oi].drm_primary_plane_id != 0 &&
+						    used_plane_count < VENUS_KMS_MAX_OUTPUTS) {
+							used_planes[used_plane_count++] =
+								k->outputs[oi].drm_primary_plane_id;
+						}
+					}
+				}
+			}
+			k->fn_free_conn(cn);
+		}
+	}
+
+	uint32_t found = 0;
+	for (int c = 0; c < res->count_connectors && found < VENUS_KMS_MAX_OUTPUTS; c++) {
+		struct kms_drm_connector *cn = k->fn_get_conn(k->drm_fd, res->connectors[c]);
+		if (cn == NULL)
+			continue;
+		if (cn->connection == 1 && cn->count_modes > 0) {
+			struct kms_output *ko = &new_outputs[found];
+			struct venus_kms_output_info *oi = &new_cfg[found];
+
+			/* Check if this connector was already active before reprobe */
+			int prev_idx = -1;
+			if (is_reprobe) {
+				for (uint32_t pi = 0; pi < VENUS_KMS_MAX_OUTPUTS; pi++) {
+					if (k->outputs[pi].active && !migrated[pi] &&
+					    k->outputs[pi].drm_connector_id == cn->connector_id) {
+						prev_idx = (int)pi;
+						migrated[pi] = true;
+						*ko = k->outputs[pi];
+						break;
+					}
+				}
+			}
+
+			ko->active = true;
+			ko->connected = true;
+			ko->output_id = found;
+			ko->drm_connector_id = cn->connector_id;
+
+			oi->output_id = found;
+			oi->connector_id = cn->connector_id;
+			oi->flags = VENUS_KMS_OUT_CONNECTED | VENUS_KMS_OUT_ACTIVE;
+			oi->dpms_state = (prev_idx >= 0 && k->cfg.outputs[prev_idx].dpms_state != 0)
+				? k->cfg.outputs[prev_idx].dpms_state : VENUS_KMS_DPMS_ON;
+			oi->phys_width_mm = cn->mmWidth;
+			oi->phys_height_mm = cn->mmHeight;
+			oi->scale_percent = (cn->modes[0].hdisplay >= 2560 &&
+				cn->mmWidth > 0 && cn->mmWidth < 400) ? 200U : 100U;
+			snprintf(oi->name, sizeof(oi->name), "%s-%u",
+				kms_connector_type_name(cn->connector_type),
+				cn->connector_type_id);
+
+			uint32_t mc = (uint32_t)cn->count_modes;
+			if (mc > VENUS_KMS_MAX_MODES)
+				mc = VENUS_KMS_MAX_MODES;
+			oi->mode_count = mc;
+			for (uint32_t m = 0; m < mc; m++) {
+				oi->modes[m].width = cn->modes[m].hdisplay;
+				oi->modes[m].height = cn->modes[m].vdisplay;
+				oi->modes[m].refresh_mhz = cn->modes[m].vrefresh * 1000U;
+				oi->modes[m].pixel_clock_khz = cn->modes[m].clock;
+				oi->modes[m].h_sync_start = cn->modes[m].hsync_start;
+				oi->modes[m].h_sync_end = cn->modes[m].hsync_end;
+				oi->modes[m].h_total = cn->modes[m].htotal;
+				oi->modes[m].v_sync_start = cn->modes[m].vsync_start;
+				oi->modes[m].v_sync_end = cn->modes[m].vsync_end;
+				oi->modes[m].v_total = cn->modes[m].vtotal;
+				oi->modes[m].flags = (cn->modes[m].type & 0x08U) ? 1U : 0U;
+			}
+			kms_append_scaled_presets(oi);
+
+			ko->drm_mode_count = mc;
+			memcpy(ko->drm_modes, cn->modes,
+				mc * sizeof(struct kms_drm_mode_info));
+
+			if (prev_idx >= 0) {
+				/*
+				 * Check whether the previously active physical mode still exists
+				 * on this connector (handles cable swap to a different monitor
+				 * on the same HDMI/DP port without leaving an invalid timing).
+				 */
+				bool cur_still_valid = false;
+				for (uint32_t m = 0; m < mc; m++) {
+					if (ko->drm_modes[m].hdisplay == ko->drm_cur_mode.hdisplay &&
+					    ko->drm_modes[m].vdisplay == ko->drm_cur_mode.vdisplay &&
+					    ko->drm_modes[m].vrefresh == ko->drm_cur_mode.vrefresh &&
+					    ko->drm_modes[m].clock == ko->drm_cur_mode.clock) {
+						cur_still_valid = true;
+						break;
+					}
+				}
+				if (cur_still_valid) {
+					oi->current_mode = k->cfg.outputs[prev_idx].current_mode;
+					if (oi->current_mode.width == 0 || oi->current_mode.height == 0)
+						oi->current_mode = oi->modes[0];
+				} else {
+					oi->current_mode = oi->modes[0];
+					ko->drm_cur_mode = ko->drm_modes[0];
+					ko->drm_atomic_modeset_done = false;
+					ko->drm_crtc_set = false;
+					ko->scanout_initialized = false;
+					ko->vk_scanout_dirty = true;
+					for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
+						ko->dmabuf_slots[si].border_dirty = true;
+						kms_slot_mark_full(&ko->dmabuf_slots[si]);
+					}
+				}
+				if ((k->cfg.outputs[prev_idx].flags & VENUS_KMS_OUT_VRR_CAPABLE) != 0)
+					oi->flags |= VENUS_KMS_OUT_VRR_CAPABLE;
+				if ((k->cfg.outputs[prev_idx].flags & VENUS_KMS_OUT_VRR_ENABLED) != 0)
+					oi->flags |= VENUS_KMS_OUT_VRR_ENABLED;
+			}
+			if (prev_idx < 0 || ko->drm_crtc_id == 0) {
+				if (prev_idx < 0) {
+					oi->current_mode = oi->modes[0];
+					ko->drm_cur_mode = ko->drm_modes[0];
+				}
+
+				/* Pick an unused CRTC compatible with this connector's encoder */
+				uint32_t picked_crtc = 0;
+				uint32_t picked_idx = 0;
+				uint32_t possible_mask = 0;
+
+				if (cn->encoder_id != 0 && k->fn_get_enc != NULL &&
+				    k->fn_free_enc != NULL) {
+					struct kms_drm_encoder *enc = k->fn_get_enc(
+						k->drm_fd, cn->encoder_id);
+					if (enc != NULL) {
+						possible_mask = enc->possible_crtcs;
+						if (enc->crtc_id != 0) {
+							for (int ci = 0; ci < res->count_crtcs && ci < 32; ci++) {
+								if (res->crtcs[ci] == enc->crtc_id &&
+								    (used_crtc_mask & (1U << ci)) == 0) {
+									picked_crtc = enc->crtc_id;
+									picked_idx = (uint32_t)ci;
+									break;
+								}
+							}
+						}
+						k->fn_free_enc(enc);
+					}
+				}
+				/* Fallback: inspect all connector encoders for possible_crtcs */
+				if (picked_crtc == 0 && k->fn_get_enc != NULL &&
+				    k->fn_free_enc != NULL) {
+					for (int ei = 0; ei < cn->count_encoders && picked_crtc == 0; ei++) {
+						struct kms_drm_encoder *enc = k->fn_get_enc(
+							k->drm_fd, cn->encoders[ei]);
+						if (enc == NULL)
+							continue;
+						possible_mask |= enc->possible_crtcs;
+						for (int ci = 0; ci < res->count_crtcs && ci < 32; ci++) {
+							if ((enc->possible_crtcs & (1U << ci)) != 0 &&
+							    (used_crtc_mask & (1U << ci)) == 0) {
+								picked_crtc = res->crtcs[ci];
+								picked_idx = (uint32_t)ci;
+								break;
+							}
+						}
+						k->fn_free_enc(enc);
+					}
+				}
+				if (picked_crtc == 0) {
+					for (int ci = 0; ci < res->count_crtcs && ci < 32; ci++) {
+						if ((used_crtc_mask & (1U << ci)) == 0 &&
+						    (possible_mask == 0 || (possible_mask & (1U << ci)) != 0)) {
+							picked_crtc = res->crtcs[ci];
+							picked_idx = (uint32_t)ci;
+							break;
+						}
+					}
+				}
+				if (picked_crtc != 0) {
+					ko->drm_crtc_id = picked_crtc;
+					ko->drm_crtc_index = picked_idx;
+					used_crtc_mask |= (1U << picked_idx);
+					kms_probe_output_atomic(k, ko, oi,
+						used_planes, &used_plane_count);
+				}
+			}
+
+			fprintf(stderr, "venus_guestd: KMS output[%u]='%s' %ux%u (conn=%u crtc=%u plane=%u atomic=%d%s)\n",
+				found, oi->name, oi->current_mode.width, oi->current_mode.height,
+				ko->drm_connector_id, ko->drm_crtc_id, ko->drm_primary_plane_id,
+				ko->drm_atomic_ready ? 1 : 0,
+				(prev_idx >= 0) ? " preserved" : " new");
+			found++;
+		}
+		k->fn_free_conn(cn);
+	}
+
+	/* Tear down any previously connected outputs that disappeared */
+	if (is_reprobe) {
+		for (uint32_t pi = 0; pi < VENUS_KMS_MAX_OUTPUTS; pi++) {
+			if (k->outputs[pi].active && !migrated[pi]) {
+				fprintf(stderr, "venus_guestd: KMS output disconnected (conn=%u crtc=%u)\n",
+					k->outputs[pi].drm_connector_id, k->outputs[pi].drm_crtc_id);
+				kms_teardown_output(g, k, &k->outputs[pi], true);
+			}
+		}
+	}
+
+	/* Commit new output table (res freed cleanly AFTER all crtc lookups!) */
+	memcpy(k->outputs, new_outputs, sizeof(k->outputs));
+	memcpy(k->cfg.outputs, new_cfg, sizeof(k->cfg.outputs));
+	k->cfg.output_count = found;
+	if (k->cfg.primary_output >= found)
+		k->cfg.primary_output = 0;
+
+	k->fn_free_res(res);
+	return found;
 }
 
 static void
@@ -458,6 +1053,7 @@ guestd_kms_init(struct guestd_state *g)
 	if (k == NULL)
 		return;
 	k->drm_fd = -1;
+	k->uevent_fd = -1;
 	k->initialized = true;
 	kms_populate_default_virtual_output(k);
 	k->cfg.vram_composite_active = g->vk_ready ? 1U : 0U;
@@ -465,23 +1061,14 @@ guestd_kms_init(struct guestd_state *g)
 	/* Probe real Linux DRM/KMS via dlopen("libdrm.so.2") when available */
 	void *lib = dlopen("libdrm.so.2", RTLD_LAZY | RTLD_LOCAL);
 	if (lib != NULL) {
-		struct kms_drm_version *(*fn_get_ver)(int) = NULL;
-		void (*fn_free_ver)(struct kms_drm_version *) = NULL;
-		struct kms_drm_res *(*fn_get_res)(int) = NULL;
-		void (*fn_free_res)(struct kms_drm_res *) = NULL;
-		struct kms_drm_connector *(*fn_get_conn)(int, uint32_t) = NULL;
-		void (*fn_free_conn)(struct kms_drm_connector *) = NULL;
-		struct kms_drm_encoder *(*fn_get_enc)(int, uint32_t) = NULL;
-		void (*fn_free_enc)(struct kms_drm_encoder *) = NULL;
-
-		*(void **)&fn_get_ver = dlsym(lib, "drmGetVersion");
-		*(void **)&fn_free_ver = dlsym(lib, "drmFreeVersion");
-		*(void **)&fn_get_res = dlsym(lib, "drmModeGetResources");
-		*(void **)&fn_free_res = dlsym(lib, "drmModeFreeResources");
-		*(void **)&fn_get_conn = dlsym(lib, "drmModeGetConnector");
-		*(void **)&fn_free_conn = dlsym(lib, "drmModeFreeConnector");
-		*(void **)&fn_get_enc = dlsym(lib, "drmModeGetEncoder");
-		*(void **)&fn_free_enc = dlsym(lib, "drmModeFreeEncoder");
+		*(void **)&k->fn_get_ver = dlsym(lib, "drmGetVersion");
+		*(void **)&k->fn_free_ver = dlsym(lib, "drmFreeVersion");
+		*(void **)&k->fn_get_res = dlsym(lib, "drmModeGetResources");
+		*(void **)&k->fn_free_res = dlsym(lib, "drmModeFreeResources");
+		*(void **)&k->fn_get_conn = dlsym(lib, "drmModeGetConnector");
+		*(void **)&k->fn_free_conn = dlsym(lib, "drmModeFreeConnector");
+		*(void **)&k->fn_get_enc = dlsym(lib, "drmModeGetEncoder");
+		*(void **)&k->fn_free_enc = dlsym(lib, "drmModeFreeEncoder");
 		*(void **)&k->fn_set_client_cap = dlsym(lib, "drmSetClientCap");
 		*(void **)&k->fn_add_fb = dlsym(lib, "drmModeAddFB");
 		*(void **)&k->fn_add_fb2 = dlsym(lib, "drmModeAddFB2");
@@ -507,285 +1094,57 @@ guestd_kms_init(struct guestd_state *g)
 		*(void **)&k->fn_atomic_add_prop = dlsym(lib, "drmModeAtomicAddProperty");
 		*(void **)&k->fn_atomic_commit = dlsym(lib, "drmModeAtomicCommit");
 
-		if (fn_get_res != NULL && fn_free_res != NULL &&
-		    fn_get_conn != NULL && fn_free_conn != NULL) {
+		if (k->fn_get_res != NULL && k->fn_free_res != NULL &&
+		    k->fn_get_conn != NULL && k->fn_free_conn != NULL) {
 			for (int card = 0; card < 4; card++) {
 				char devpath[32];
 				snprintf(devpath, sizeof(devpath), "/dev/dri/card%d", card);
 				int fd = open(devpath, O_RDWR | O_CLOEXEC | O_NONBLOCK);
 				if (fd < 0)
 					continue;
-				struct kms_drm_res *res = fn_get_res(fd);
-				if (res == NULL || res->count_connectors <= 0) {
-					if (res != NULL)
-						fn_free_res(res);
-					close(fd);
-					continue;
+				k->drm_fd = fd;
+				k->drm_atomic_cap = false;
+				if (k->fn_set_client_cap != NULL &&
+				    k->fn_get_plane_res != NULL && k->fn_free_plane_res != NULL &&
+				    k->fn_get_plane != NULL && k->fn_free_plane != NULL &&
+				    k->fn_obj_get_props != NULL && k->fn_free_obj_props != NULL &&
+				    k->fn_get_prop != NULL && k->fn_free_prop != NULL &&
+				    k->fn_create_prop_blob != NULL && k->fn_destroy_prop_blob != NULL &&
+				    k->fn_atomic_alloc != NULL && k->fn_atomic_free != NULL &&
+				    k->fn_atomic_add_prop != NULL && k->fn_atomic_commit != NULL) {
+					(void)k->fn_set_client_cap(fd, KMS_DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1ULL);
+					if (k->fn_set_client_cap(fd, KMS_DRM_CLIENT_CAP_ATOMIC, 1ULL) == 0)
+						k->drm_atomic_cap = true;
 				}
-				uint32_t found = 0;
-				for (int c = 0; c < res->count_connectors && found < VENUS_KMS_MAX_OUTPUTS; c++) {
-					struct kms_drm_connector *cn = fn_get_conn(fd, res->connectors[c]);
-					if (cn == NULL)
-						continue;
-					if (cn->connection == 1 && cn->count_modes > 0) {
-						if (found == 0)
-							memset(&k->cfg.outputs, 0, sizeof(k->cfg.outputs));
-						struct venus_kms_output_info *o = &k->cfg.outputs[found];
-						o->output_id = found;
-						o->connector_id = cn->connector_id;
-						o->flags = VENUS_KMS_OUT_CONNECTED | VENUS_KMS_OUT_ACTIVE;
-						o->dpms_state = VENUS_KMS_DPMS_ON;
-						o->phys_width_mm = cn->mmWidth;
-						o->phys_height_mm = cn->mmHeight;
-						o->scale_percent = (cn->modes[0].hdisplay >= 2560 && cn->mmWidth > 0 && cn->mmWidth < 400) ? 200U : 100U;
-						snprintf(o->name, sizeof(o->name), "%s-%u",
-							kms_connector_type_name(cn->connector_type),
-							cn->connector_type_id);
-						uint32_t mc = (uint32_t)cn->count_modes;
-						if (mc > VENUS_KMS_MAX_MODES)
-							mc = VENUS_KMS_MAX_MODES;
-						o->mode_count = mc;
-						for (uint32_t m = 0; m < mc; m++) {
-							o->modes[m].width = cn->modes[m].hdisplay;
-							o->modes[m].height = cn->modes[m].vdisplay;
-							o->modes[m].refresh_mhz = cn->modes[m].vrefresh * 1000U;
-							o->modes[m].pixel_clock_khz = cn->modes[m].clock;
-							o->modes[m].h_sync_start = cn->modes[m].hsync_start;
-							o->modes[m].h_sync_end = cn->modes[m].hsync_end;
-							o->modes[m].h_total = cn->modes[m].htotal;
-							o->modes[m].v_sync_start = cn->modes[m].vsync_start;
-							o->modes[m].v_sync_end = cn->modes[m].vsync_end;
-							o->modes[m].v_total = cn->modes[m].vtotal;
-							o->modes[m].flags = (cn->modes[m].type & 0x08U) ? 1U : 0U;
-						}
-						o->current_mode = o->modes[0];
-						if (found == 0) {
-							k->drm_connector_id = cn->connector_id;
-							k->drm_mode_count = mc;
-							memcpy(k->drm_modes, cn->modes,
-								mc * sizeof(struct kms_drm_mode_info));
-							k->drm_cur_mode = k->drm_modes[0];
-							if (cn->encoder_id != 0 && fn_get_enc != NULL &&
-							    fn_free_enc != NULL) {
-								struct kms_drm_encoder *enc = fn_get_enc(fd, cn->encoder_id);
-								if (enc != NULL) {
-									if (enc->crtc_id != 0)
-										k->drm_crtc_id = enc->crtc_id;
-									else if (enc->possible_crtcs != 0 && res->count_crtcs > 0) {
-										for (int ci = 0; ci < res->count_crtcs && ci < 32; ci++) {
-											if ((enc->possible_crtcs & (1U << ci)) != 0) {
-												k->drm_crtc_id = res->crtcs[ci];
-												break;
-											}
-										}
-									}
-									fn_free_enc(enc);
-								}
-							}
-							if (k->drm_crtc_id == 0 && res->count_crtcs > 0)
-								k->drm_crtc_id = res->crtcs[0];
-						}
-						/*
-						 * Fixed-mode laptop panels (eDP/LVDS) typically advertise only
-						 * a single native EDID mode (e.g. 2880x1800 on Retina). Append
-						 * standard scaled resolutions <= native so Haiku's Screen
-						 * preferences can switch resolutions cleanly while keeping
-						 * the physical CRTC locked to the native panel timing.
-						 */
-						if (o->mode_count > 0 && o->mode_count < VENUS_KMS_MAX_MODES) {
-							uint32_t nat_w = o->modes[0].width;
-							uint32_t nat_h = o->modes[0].height;
-							uint32_t nat_ref = o->modes[0].refresh_mhz
-								? o->modes[0].refresh_mhz : 60000U;
-							static const uint32_t scaled_presets[][2] = {
-								{ 2560, 1600 }, { 2560, 1440 }, { 2048, 1280 },
-								{ 1920, 1200 }, { 1920, 1080 }, { 1680, 1050 },
-								{ 1600, 900 },  { 1440, 900 },  { 1366, 768 },
-								{ 1280, 1024 }, { 1280, 800 },  { 1280, 720 },
-								{ 1024, 768 },  { 800, 600 }
-							};
-							/* Include exact 2x HiDPI half-native first when applicable */
-							uint32_t half_w = ((nat_w & 1U) == 0) ? (nat_w / 2U) : 0U;
-							uint32_t half_h = ((nat_h & 1U) == 0) ? (nat_h / 2U) : 0U;
-							size_t preset_count = sizeof(scaled_presets) / sizeof(scaled_presets[0]);
-							for (size_t pi = 0; pi <= preset_count && o->mode_count < VENUS_KMS_MAX_MODES; pi++) {
-								uint32_t cw = (pi == 0) ? half_w : scaled_presets[pi - 1][0];
-								uint32_t ch = (pi == 0) ? half_h : scaled_presets[pi - 1][1];
-								if (cw < 800U || ch < 600U || cw > nat_w || ch > nat_h)
-									continue;
-								bool dup = false;
-								for (uint32_t ei = 0; ei < o->mode_count; ei++) {
-									if (o->modes[ei].width == cw && o->modes[ei].height == ch) {
-										dup = true;
-										break;
-									}
-								}
-								if (dup)
-									continue;
-								struct venus_kms_mode *nm = &o->modes[o->mode_count++];
-								memset(nm, 0, sizeof(*nm));
-								nm->width = cw;
-								nm->height = ch;
-								nm->refresh_mhz = nat_ref;
-								nm->h_sync_start = (uint16_t)(cw + 48U);
-								nm->h_sync_end = (uint16_t)(cw + 80U);
-								nm->h_total = (uint16_t)(cw + 160U);
-								nm->v_sync_start = (uint16_t)(ch + 3U);
-								nm->v_sync_end = (uint16_t)(ch + 8U);
-								nm->v_total = (uint16_t)(ch + 30U);
-								nm->pixel_clock_khz = (uint32_t)(
-									((uint64_t)nm->h_total * (uint64_t)nm->v_total
-									* (uint64_t)nat_ref + 500000ULL) / 1000000ULL);
-								nm->flags = 0;
-							}
-						}
-						found++;
-					}
-					fn_free_conn(cn);
-				}
-				fn_free_res(res);
+				uint32_t found = kms_probe_drm_outputs(g, k, false);
 				if (found > 0) {
-					k->drm_fd = fd;
 					k->drm_lib = lib;
 					k->drm_active = true;
-					k->cfg.output_count = found;
 					k->cfg.drm_active = 1;
-					/* Locate crtc index and probe DRM Atomic + primary plane properties */
-					k->drm_crtc_index = 0;
-					for (int ci = 0; ci < res->count_crtcs && ci < 32; ci++) {
-						if (res->crtcs[ci] == k->drm_crtc_id) {
-							k->drm_crtc_index = (uint32_t)ci;
-							break;
-						}
-					}
-					if (k->fn_set_client_cap != NULL &&
-					    k->fn_get_plane_res != NULL && k->fn_free_plane_res != NULL &&
-					    k->fn_get_plane != NULL && k->fn_free_plane != NULL &&
-					    k->fn_obj_get_props != NULL && k->fn_free_obj_props != NULL &&
-					    k->fn_get_prop != NULL && k->fn_free_prop != NULL &&
-					    k->fn_create_prop_blob != NULL && k->fn_destroy_prop_blob != NULL &&
-					    k->fn_atomic_alloc != NULL && k->fn_atomic_free != NULL &&
-					    k->fn_atomic_add_prop != NULL && k->fn_atomic_commit != NULL) {
-						(void)k->fn_set_client_cap(fd, KMS_DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1ULL);
-						if (k->fn_set_client_cap(fd, KMS_DRM_CLIENT_CAP_ATOMIC, 1ULL) == 0) {
-							/* Connector properties */
-							struct kms_drm_obj_props *op = k->fn_obj_get_props(
-								fd, k->drm_connector_id, KMS_DRM_MODE_OBJECT_CONNECTOR);
-							if (op != NULL) {
-								for (uint32_t pi = 0; pi < op->count_props; pi++) {
-									struct kms_drm_prop *pr = k->fn_get_prop(fd, op->props[pi]);
-									if (pr != NULL) {
-										if (strcmp(pr->name, "CRTC_ID") == 0)
-											k->prop_conn_crtc_id = pr->prop_id;
-										else if (strcmp(pr->name, "vrr_capable") == 0 && op->prop_values[pi] != 0)
-											k->cfg.outputs[0].flags |= VENUS_KMS_OUT_VRR_CAPABLE;
-										k->fn_free_prop(pr);
-									}
-								}
-								k->fn_free_obj_props(op);
-							}
-							/* CRTC properties */
-							op = k->fn_obj_get_props(fd, k->drm_crtc_id, KMS_DRM_MODE_OBJECT_CRTC);
-							if (op != NULL) {
-								for (uint32_t pi = 0; pi < op->count_props; pi++) {
-									struct kms_drm_prop *pr = k->fn_get_prop(fd, op->props[pi]);
-									if (pr != NULL) {
-										if (strcmp(pr->name, "ACTIVE") == 0)
-											k->prop_crtc_active = pr->prop_id;
-										else if (strcmp(pr->name, "MODE_ID") == 0)
-											k->prop_crtc_mode_id = pr->prop_id;
-										else if (strcmp(pr->name, "VRR_ENABLED") == 0)
-											k->prop_crtc_vrr_enabled = pr->prop_id;
-										k->fn_free_prop(pr);
-									}
-								}
-								k->fn_free_obj_props(op);
-							}
-							/* Find primary plane for drm_crtc_index */
-							struct kms_drm_plane_res *pres = k->fn_get_plane_res(fd);
-							if (pres != NULL) {
-								for (uint32_t pl = 0; pl < pres->count_planes && k->drm_primary_plane_id == 0; pl++) {
-									struct kms_drm_plane *p = k->fn_get_plane(fd, pres->planes[pl]);
-									if (p == NULL)
-										continue;
-									if (k->drm_crtc_index < 32U &&
-									    (p->possible_crtcs & (1U << k->drm_crtc_index)) != 0) {
-										struct kms_drm_obj_props *pp = k->fn_obj_get_props(
-											fd, p->plane_id, KMS_DRM_MODE_OBJECT_PLANE);
-										if (pp != NULL) {
-											bool is_primary = false;
-											uint32_t p_fb = 0, p_crtc = 0;
-											uint32_t p_sx = 0, p_sy = 0, p_sw = 0, p_sh = 0;
-											uint32_t p_cx = 0, p_cy = 0, p_cw = 0, p_ch = 0;
-											for (uint32_t pi = 0; pi < pp->count_props; pi++) {
-												struct kms_drm_prop *pr = k->fn_get_prop(fd, pp->props[pi]);
-												if (pr == NULL)
-													continue;
-												if (strcmp(pr->name, "type") == 0 && pp->prop_values[pi] == 1ULL)
-													is_primary = true;
-												else if (strcmp(pr->name, "FB_ID") == 0) p_fb = pr->prop_id;
-												else if (strcmp(pr->name, "CRTC_ID") == 0) p_crtc = pr->prop_id;
-												else if (strcmp(pr->name, "SRC_X") == 0) p_sx = pr->prop_id;
-												else if (strcmp(pr->name, "SRC_Y") == 0) p_sy = pr->prop_id;
-												else if (strcmp(pr->name, "SRC_W") == 0) p_sw = pr->prop_id;
-												else if (strcmp(pr->name, "SRC_H") == 0) p_sh = pr->prop_id;
-												else if (strcmp(pr->name, "CRTC_X") == 0) p_cx = pr->prop_id;
-												else if (strcmp(pr->name, "CRTC_Y") == 0) p_cy = pr->prop_id;
-												else if (strcmp(pr->name, "CRTC_W") == 0) p_cw = pr->prop_id;
-												else if (strcmp(pr->name, "CRTC_H") == 0) p_ch = pr->prop_id;
-												k->fn_free_prop(pr);
-											}
-											k->fn_free_obj_props(pp);
-											if (is_primary && p_fb && p_crtc && p_sx && p_sy &&
-											    p_sw && p_sh && p_cx && p_cy && p_cw && p_ch) {
-												k->drm_primary_plane_id = p->plane_id;
-												k->prop_plane_fb_id = p_fb;
-												k->prop_plane_crtc_id = p_crtc;
-												k->prop_plane_src_x = p_sx;
-												k->prop_plane_src_y = p_sy;
-												k->prop_plane_src_w = p_sw;
-												k->prop_plane_src_h = p_sh;
-												k->prop_plane_crtc_x = p_cx;
-												k->prop_plane_crtc_y = p_cy;
-												k->prop_plane_crtc_w = p_cw;
-												k->prop_plane_crtc_h = p_ch;
-											}
-										}
-									}
-									k->fn_free_plane(p);
-								}
-								k->fn_free_plane_res(pres);
-							}
-							if (k->drm_primary_plane_id != 0 &&
-							    k->prop_conn_crtc_id != 0 &&
-							    k->prop_crtc_active != 0 &&
-							    k->prop_crtc_mode_id != 0) {
-								k->drm_atomic_ready = true;
-							}
-						}
-					}
-					if (fn_get_ver != NULL && fn_free_ver != NULL) {
-						struct kms_drm_version *ver = fn_get_ver(fd);
+					if (k->fn_get_ver != NULL && k->fn_free_ver != NULL) {
+						struct kms_drm_version *ver = k->fn_get_ver(fd);
 						if (ver != NULL) {
 							if (ver->name != NULL && ver->name_len > 0)
 								snprintf(k->cfg.driver_name, sizeof(k->cfg.driver_name),
 									"%.*s", ver->name_len, ver->name);
-							fn_free_ver(ver);
+							k->fn_free_ver(ver);
 						}
 					}
-					fprintf(stderr, "venus_guestd: KMS ready on '%s' output[0]='%s' %ux%u (crtc=%u plane=%u conn=%u atomic=%d)\n",
-						k->cfg.driver_name, k->cfg.outputs[0].name,
-						k->cfg.outputs[0].current_mode.width,
-						k->cfg.outputs[0].current_mode.height,
-						k->drm_crtc_id, k->drm_primary_plane_id,
-						k->drm_connector_id, k->drm_atomic_ready ? 1 : 0);
+					k->uevent_fd = kms_open_uevent_socket();
+					fprintf(stderr, "venus_guestd: KMS ready on '%s' (%u output(s), atomic=%d, uevent_fd=%d)\n",
+						k->cfg.driver_name, found,
+						k->drm_atomic_cap ? 1 : 0, k->uevent_fd);
 					break;
 				}
+				k->drm_fd = -1;
+				k->drm_atomic_cap = false;
 				close(fd);
 			}
 		}
-		if (!k->drm_active)
+		if (!k->drm_active) {
+			kms_populate_default_virtual_output(k);
 			dlclose(lib);
+		}
 	}
 
 	/* Probe Linux sysfs hardware backlight (e.g. intel_backlight on eDP) */
@@ -827,23 +1186,33 @@ guestd_kms_init(struct guestd_state *g)
 	g->kms = k;
 }
 
-static void kms_drain_drm_events(struct kms_state *k, int timeout_ms);
-
 static inline bool
-kms_drm_flip_pending(struct kms_state *k)
+kms_output_flip_pending(struct kms_state *k, struct kms_output *o)
 {
-	if (k == NULL || !k->drm_flip_pending)
+	if (k == NULL || o == NULL || !o->drm_flip_pending)
 		return false;
-	if (k->drm_flip_submit_ns != 0) {
+	if (o->drm_flip_submit_ns != 0) {
 		uint64_t now = monotonic_ns();
-		if (now >= k->drm_flip_submit_ns &&
-		    now - k->drm_flip_submit_ns >= 50ULL * 1000000ULL) {
-			kms_drain_drm_events(k, 0);
-			k->drm_flip_pending = false;
+		if (now >= o->drm_flip_submit_ns &&
+		    now - o->drm_flip_submit_ns >= 50ULL * 1000000ULL) {
+			kms_drain_drm_events_for(k, 0, o);
+			o->drm_flip_pending = false;
 			return false;
 		}
 	}
 	return true;
+}
+
+static inline bool
+kms_drm_flip_pending(struct kms_state *k)
+{
+	if (k == NULL)
+		return false;
+	for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++) {
+		if (k->outputs[i].active && kms_output_flip_pending(k, &k->outputs[i]))
+			return true;
+	}
+	return false;
 }
 
 static inline int
@@ -853,7 +1222,8 @@ kms_drm_event_fd(const struct kms_state *k)
 }
 
 static void
-kms_drain_drm_events(struct kms_state *k, int timeout_ms)
+kms_drain_drm_events_for(struct kms_state *k, int timeout_ms,
+	struct kms_output *wait_out)
 {
 	if (k == NULL || !k->drm_active || k->drm_fd < 0)
 		return;
@@ -864,7 +1234,12 @@ kms_drain_drm_events(struct kms_state *k, int timeout_ms)
 		if (timeout_ms > 0) {
 			uint64_t now = monotonic_ns();
 			if (now >= deadline_ns) {
-				k->drm_flip_pending = false;
+				if (wait_out != NULL)
+					wait_out->drm_flip_pending = false;
+				else {
+					for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++)
+						k->outputs[i].drm_flip_pending = false;
+				}
 				return;
 			}
 			uint64_t rem_ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
@@ -878,23 +1253,23 @@ kms_drain_drm_events(struct kms_state *k, int timeout_ms)
 		if (prc < 0) {
 			if (errno == EINTR)
 				continue;
-			if (timeout_ms > 0)
-				k->drm_flip_pending = false;
+			if (timeout_ms > 0 && wait_out != NULL)
+				wait_out->drm_flip_pending = false;
 			return;
 		}
 		if (prc == 0 || (pfd.revents & POLLIN) == 0) {
-			if (timeout_ms > 0)
-				k->drm_flip_pending = false;
+			if (timeout_ms > 0 && wait_out != NULL)
+				wait_out->drm_flip_pending = false;
 			return;
 		}
-		bool got_flip = false;
+		bool got_target = false;
 		for (;;) {
 			uint8_t evbuf[1024];
 			ssize_t n = read(k->drm_fd, evbuf, sizeof(evbuf));
 			if (n < 0) {
 				if (errno == EINTR)
 					continue;
-				break; /* EAGAIN/EWOULDBLOCK: drained */
+				break;
 			}
 			if (n == 0)
 				break;
@@ -909,17 +1284,86 @@ kms_drain_drm_events(struct kms_state *k, int timeout_ms)
 				    ev.length >= sizeof(struct kms_drm_event_vblank)) {
 					struct kms_drm_event_vblank vb;
 					memcpy(&vb, evbuf + pos, sizeof(vb));
-					k->drm_flip_pending = false;
-					k->vblank_seq = vb.sequence;
-					k->last_vblank_ns = (uint64_t)vb.tv_sec * 1000000000ULL
+					uint64_t vb_ns = (uint64_t)vb.tv_sec * 1000000000ULL
 						+ (uint64_t)vb.tv_usec * 1000ULL;
-					got_flip = true;
+					bool matched = false;
+					for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++) {
+						struct kms_output *co = &k->outputs[i];
+						if (!co->active)
+							continue;
+						if (vb.crtc_id == 0 || co->drm_crtc_id == vb.crtc_id) {
+							co->drm_flip_pending = false;
+							co->vblank_seq = vb.sequence;
+							co->last_vblank_ns = vb_ns;
+							matched = true;
+							if (wait_out == NULL || wait_out == co)
+								got_target = true;
+						}
+					}
+					if (!matched && wait_out != NULL) {
+						wait_out->drm_flip_pending = false;
+						got_target = true;
+					}
 				}
 				pos += ev.length;
 			}
 		}
-		if (got_flip || timeout_ms <= 0 || !k->drm_flip_pending)
+		if (got_target || timeout_ms <= 0)
 			return;
+		if (wait_out != NULL && !wait_out->drm_flip_pending)
+			return;
+		if (wait_out == NULL && !kms_drm_flip_pending(k))
+			return;
+	}
+}
+
+static inline void
+kms_drain_drm_events(struct kms_state *k, int timeout_ms)
+{
+	kms_drain_drm_events_for(k, timeout_ms, NULL);
+}
+
+static void
+kms_blank_output(struct kms_state *k, struct kms_output *o)
+{
+	if (k == NULL || o == NULL || !k->drm_active || k->drm_fd < 0 ||
+	    o->drm_crtc_id == 0)
+		return;
+	if (o->drm_flip_pending)
+		kms_drain_drm_events_for(k, 25, o);
+	if (k->fn_set_cursor != NULL)
+		(void)k->fn_set_cursor(k->drm_fd, o->drm_crtc_id, 0, 0, 0);
+	if (o->drm_atomic_ready && k->fn_atomic_alloc != NULL &&
+	    k->fn_atomic_add_prop != NULL && k->fn_atomic_commit != NULL &&
+	    k->fn_atomic_free != NULL) {
+		void *req = k->fn_atomic_alloc();
+		if (req != NULL) {
+			(void)k->fn_atomic_add_prop(req, o->drm_primary_plane_id,
+				o->prop_plane_fb_id, 0);
+			(void)k->fn_atomic_add_prop(req, o->drm_primary_plane_id,
+				o->prop_plane_crtc_id, 0);
+			(void)k->fn_atomic_add_prop(req, o->drm_connector_id,
+				o->prop_conn_crtc_id, 0);
+			(void)k->fn_atomic_add_prop(req, o->drm_crtc_id,
+				o->prop_crtc_mode_id, 0);
+			(void)k->fn_atomic_add_prop(req, o->drm_crtc_id,
+				o->prop_crtc_active, 0);
+			(void)k->fn_atomic_commit(k->drm_fd, req,
+				KMS_DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+			k->fn_atomic_free(req);
+			if (o->drm_mode_blob_id != 0 && k->fn_destroy_prop_blob != NULL) {
+				(void)k->fn_destroy_prop_blob(k->drm_fd, o->drm_mode_blob_id);
+				o->drm_mode_blob_id = 0;
+			}
+			o->drm_atomic_modeset_done = false;
+			o->drm_crtc_set = false;
+			return;
+		}
+	}
+	if (k->fn_set_crtc != NULL) {
+		(void)k->fn_set_crtc(k->drm_fd, o->drm_crtc_id, 0, 0, 0,
+			NULL, 0, NULL);
+		o->drm_crtc_set = false;
 	}
 }
 
@@ -937,58 +1381,25 @@ kms_blank_for_shutdown(struct kms_state *k)
 			close(bfd);
 		}
 	}
-	/* Disable hardware cursor and CRTC scanout so GPU stops display DMA */
-	if (k->drm_active && k->drm_fd >= 0 && k->drm_crtc_id != 0) {
-		if (k->drm_flip_pending)
-			kms_drain_drm_events(k, 25);
-		if (k->fn_set_cursor != NULL)
-			(void)k->fn_set_cursor(k->drm_fd, k->drm_crtc_id, 0, 0, 0);
-		if (k->drm_atomic_ready && k->fn_atomic_alloc != NULL &&
-		    k->fn_atomic_add_prop != NULL && k->fn_atomic_commit != NULL &&
-		    k->fn_atomic_free != NULL) {
-			void *req = k->fn_atomic_alloc();
-			if (req != NULL) {
-				(void)k->fn_atomic_add_prop(req, k->drm_primary_plane_id,
-					k->prop_plane_fb_id, 0);
-				(void)k->fn_atomic_add_prop(req, k->drm_primary_plane_id,
-					k->prop_plane_crtc_id, 0);
-				(void)k->fn_atomic_add_prop(req, k->drm_connector_id,
-					k->prop_conn_crtc_id, 0);
-				(void)k->fn_atomic_add_prop(req, k->drm_crtc_id,
-					k->prop_crtc_mode_id, 0);
-				(void)k->fn_atomic_add_prop(req, k->drm_crtc_id,
-					k->prop_crtc_active, 0);
-				(void)k->fn_atomic_commit(k->drm_fd, req,
-					KMS_DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
-				k->fn_atomic_free(req);
-				if (k->drm_mode_blob_id != 0 && k->fn_destroy_prop_blob != NULL) {
-					(void)k->fn_destroy_prop_blob(k->drm_fd, k->drm_mode_blob_id);
-					k->drm_mode_blob_id = 0;
-				}
-				k->drm_atomic_modeset_done = false;
-				k->drm_crtc_set = false;
-				return;
-			}
-		}
-		if (k->fn_set_crtc != NULL) {
-			(void)k->fn_set_crtc(k->drm_fd, k->drm_crtc_id, 0, 0, 0,
-				NULL, 0, NULL);
-			k->drm_crtc_set = false;
-		}
+	/* Disable hardware cursor and CRTC scanout on ALL active outputs */
+	for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++) {
+		if (k->outputs[i].active)
+			kms_blank_output(k, &k->outputs[i]);
 	}
 }
 
 static void
-kms_destroy_dmabuf_scanout(struct guestd_state *g, struct kms_state *k)
+kms_destroy_output_dmabuf(struct guestd_state *g, struct kms_state *k,
+	struct kms_output *o)
 {
-	if (k == NULL)
+	if (k == NULL || o == NULL)
 		return;
-	if (k->drm_flip_pending)
-		kms_drain_drm_events(k, 25);
+	if (o->drm_flip_pending)
+		kms_drain_drm_events_for(k, 25, o);
 	if (g != NULL && g->vk_ready && g->vk.DeviceWaitIdle != NULL)
 		g->vk.DeviceWaitIdle(g->vk_device);
 	for (uint32_t i = 0; i < KMS_DMABUF_SLOTS; i++) {
-		struct kms_dmabuf_slot *s = &k->dmabuf_slots[i];
+		struct kms_dmabuf_slot *s = &o->dmabuf_slots[i];
 		if (s->fb_id != 0 && k->drm_fd >= 0 && k->fn_rm_fb != NULL) {
 			(void)k->fn_rm_fb(k->drm_fd, s->fb_id);
 			s->fb_id = 0;
@@ -1008,41 +1419,42 @@ kms_destroy_dmabuf_scanout(struct guestd_state *g, struct kms_state *k)
 		}
 		memset(s, 0, sizeof(*s));
 	}
-	if (k->drm_mode_blob_id != 0 && k->drm_fd >= 0 &&
+	if (o->drm_mode_blob_id != 0 && k->drm_fd >= 0 &&
 	    k->fn_destroy_prop_blob != NULL) {
-		(void)k->fn_destroy_prop_blob(k->drm_fd, k->drm_mode_blob_id);
-		k->drm_mode_blob_id = 0;
+		(void)k->fn_destroy_prop_blob(k->drm_fd, o->drm_mode_blob_id);
+		o->drm_mode_blob_id = 0;
 	}
-	k->dmabuf_active = false;
-	k->dmabuf_w = 0;
-	k->dmabuf_h = 0;
-	k->dmabuf_next = 0;
-	k->drm_atomic_modeset_done = false;
+	o->dmabuf_active = false;
+	o->dmabuf_w = 0;
+	o->dmabuf_h = 0;
+	o->dmabuf_next = 0;
+	o->drm_atomic_modeset_done = false;
 }
 
 static bool
-kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k)
+kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k,
+	struct kms_output *o)
 {
-	if (g == NULL || k == NULL || !k->drm_active || k->drm_fd < 0 ||
-	    k->drm_crtc_id == 0 || k->drm_connector_id == 0 ||
-	    !g->vk_ready || !g->vk_has_dmabuf_export || k->dmabuf_failed ||
+	if (g == NULL || k == NULL || o == NULL || !k->drm_active || k->drm_fd < 0 ||
+	    o->drm_crtc_id == 0 || o->drm_connector_id == 0 ||
+	    !g->vk_ready || !g->vk_has_dmabuf_export || o->dmabuf_failed ||
 	    k->fn_add_fb2 == NULL || k->fn_prime_fd_to_handle == NULL ||
 	    g->vk.GetMemoryFdKHR == NULL || g->vk.GetImageSubresourceLayout == NULL)
 		return false;
 
-	uint32_t w = k->drm_cur_mode.hdisplay;
-	uint32_t h = k->drm_cur_mode.vdisplay;
+	uint32_t w = o->drm_cur_mode.hdisplay;
+	uint32_t h = o->drm_cur_mode.vdisplay;
 	if (w == 0 || h == 0 || w > 8192U || h > 8192U)
 		return false;
 
-	if (k->dmabuf_active && k->dmabuf_w == w && k->dmabuf_h == h)
+	if (o->dmabuf_active && o->dmabuf_w == w && o->dmabuf_h == h)
 		return true;
 
-	kms_destroy_dmabuf_scanout(g, k);
+	kms_destroy_output_dmabuf(g, k, o);
 
 	struct vk_funcs *vk = &g->vk;
 	for (uint32_t i = 0; i < KMS_DMABUF_SLOTS; i++) {
-		struct kms_dmabuf_slot *s = &k->dmabuf_slots[i];
+		struct kms_dmabuf_slot *s = &o->dmabuf_slots[i];
 		struct VkExternalMemoryImageCreateInfo emi;
 		memset(&emi, 0, sizeof(emi));
 		emi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
@@ -1066,7 +1478,8 @@ kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k)
 		ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
 		if (vk->CreateImage(g->vk_device, &ici, NULL, &s->img) != VK_SUCCESS) {
-			fprintf(stderr, "venus_guestd: DMA-BUF CreateImage(%ux%u) failed; using dumb-buffer fallback\n", w, h);
+			fprintf(stderr, "venus_guestd: DMA-BUF CreateImage(%ux%u) failed on out[%u]\n",
+				w, h, o->output_id);
 			goto fail;
 		}
 
@@ -1099,7 +1512,6 @@ kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k)
 
 		if (vk->AllocateMemory(g->vk_device, &mai, NULL, &s->mem) != VK_SUCCESS ||
 		    vk->BindImageMemory(g->vk_device, s->img, s->mem, 0) != VK_SUCCESS) {
-			fprintf(stderr, "venus_guestd: DMA-BUF AllocateMemory(%ux%u) failed; using dumb-buffer fallback\n", w, h);
 			goto fail;
 		}
 
@@ -1125,69 +1537,61 @@ kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k)
 		gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 		int dmabuf_fd = -1;
 		if (vk->GetMemoryFdKHR(g->vk_device, &gfi, &dmabuf_fd) != VK_SUCCESS ||
-		    dmabuf_fd < 0) {
-			fprintf(stderr, "venus_guestd: vkGetMemoryFdKHR failed; using dumb-buffer fallback\n");
+		    dmabuf_fd < 0)
 			goto fail;
-		}
 
 		int prc = k->fn_prime_fd_to_handle(k->drm_fd, dmabuf_fd, &s->gem_handle);
 		close(dmabuf_fd);
-		if (prc != 0 || s->gem_handle == 0) {
-			fprintf(stderr, "venus_guestd: drmPrimeFDToHandle failed: %s\n", strerror(errno));
+		if (prc != 0 || s->gem_handle == 0)
 			goto fail;
-		}
 
 		uint32_t handles[4] = { s->gem_handle, 0, 0, 0 };
 		uint32_t pitches[4] = { s->pitch, 0, 0, 0 };
 		uint32_t offsets[4] = { s->offset, 0, 0, 0 };
 		if (k->fn_add_fb2(k->drm_fd, w, h, KMS_DRM_FORMAT_XRGB8888,
-		    handles, pitches, offsets, &s->fb_id, 0) != 0 || s->fb_id == 0) {
-			fprintf(stderr, "venus_guestd: drmModeAddFB2(%ux%u pitch=%u) failed: %s\n",
-				w, h, s->pitch, strerror(errno));
+		    handles, pitches, offsets, &s->fb_id, 0) != 0 || s->fb_id == 0)
 			goto fail;
-		}
+
 		s->initialized = false;
 		s->border_dirty = true;
-		s->dirty_full = true;
-		s->dirty_valid = false;
+		kms_slot_mark_full(s);
 	}
 
-	k->dmabuf_w = w;
-	k->dmabuf_h = h;
-	k->dmabuf_next = 0;
-	k->dmabuf_active = true;
-	fprintf(stderr, "venus_guestd: Zero-Readback DMA-BUF scanout pool active %ux%u (%u VRAM slots, pitch=%u, atomic=%d)\n",
-		w, h, KMS_DMABUF_SLOTS, k->dmabuf_slots[0].pitch, k->drm_atomic_ready ? 1 : 0);
+	o->dmabuf_w = w;
+	o->dmabuf_h = h;
+	o->dmabuf_next = 0;
+	o->dmabuf_active = true;
+	fprintf(stderr, "venus_guestd: zero-readback DMA-BUF scanout ready out[%u] %ux%u (fb=%u,%u)\n",
+		o->output_id, w, h, o->dmabuf_slots[0].fb_id, o->dmabuf_slots[1].fb_id);
 	return true;
 
 fail:
-	kms_destroy_dmabuf_scanout(g, k);
-	k->dmabuf_failed = true;
+	kms_destroy_output_dmabuf(g, k, o);
+	o->dmabuf_failed = true;
 	return false;
 }
 
-static void kms_update_drm_cursor(struct kms_state *k, bool pixels_changed);
-
 static bool
-kms_drm_flip_fb(struct kms_state *k, uint32_t fb_id, bool want_vsync)
+kms_drm_flip_fb(struct kms_state *k, struct kms_output *o, uint32_t fb_id,
+	bool want_vsync)
 {
-	if (k == NULL || !k->drm_active || k->drm_fd < 0 || fb_id == 0)
+	if (k == NULL || o == NULL || !k->drm_active || k->drm_fd < 0 ||
+	    fb_id == 0 || o->drm_crtc_id == 0 || o->drm_connector_id == 0)
 		return false;
 
-	/* Drain any previous in-flight page flip so we pace to hardware VSync */
-	if (k->drm_flip_pending)
-		kms_drain_drm_events(k, 50);
+	if (o->drm_flip_pending)
+		kms_drain_drm_events_for(k, 50, o);
 
-	if (k->drm_atomic_ready && k->fn_atomic_alloc != NULL &&
+	if (o->drm_atomic_ready && k->fn_atomic_alloc != NULL &&
 	    k->fn_atomic_add_prop != NULL && k->fn_atomic_commit != NULL &&
 	    k->fn_atomic_free != NULL) {
-		if (!k->drm_atomic_modeset_done) {
-			if (k->drm_mode_blob_id != 0 && k->fn_destroy_prop_blob != NULL) {
-				(void)k->fn_destroy_prop_blob(k->drm_fd, k->drm_mode_blob_id);
-				k->drm_mode_blob_id = 0;
+		if (!o->drm_atomic_modeset_done) {
+			if (o->drm_mode_blob_id != 0 && k->fn_destroy_prop_blob != NULL) {
+				(void)k->fn_destroy_prop_blob(k->drm_fd, o->drm_mode_blob_id);
+				o->drm_mode_blob_id = 0;
 			}
-			if (k->fn_create_prop_blob(k->drm_fd, &k->drm_cur_mode,
-			    sizeof(k->drm_cur_mode), &k->drm_mode_blob_id) != 0)
+			if (k->fn_create_prop_blob(k->drm_fd, &o->drm_cur_mode,
+			    sizeof(o->drm_cur_mode), &o->drm_mode_blob_id) != 0)
 				goto legacy_flip;
 		}
 
@@ -1195,46 +1599,47 @@ kms_drm_flip_fb(struct kms_state *k, uint32_t fb_id, bool want_vsync)
 		if (areq == NULL)
 			goto legacy_flip;
 
-		uint32_t w = k->dmabuf_w ? k->dmabuf_w : k->drm_cur_mode.hdisplay;
-		uint32_t h = k->dmabuf_h ? k->dmabuf_h : k->drm_cur_mode.vdisplay;
+		uint32_t w = o->dmabuf_w ? o->dmabuf_w : o->drm_cur_mode.hdisplay;
+		uint32_t h = o->dmabuf_h ? o->dmabuf_h : o->drm_cur_mode.vdisplay;
 		uint32_t flags = 0;
 		int add_err = 0;
-		if (!k->drm_atomic_modeset_done) {
+		if (!o->drm_atomic_modeset_done) {
 			flags = KMS_DRM_MODE_ATOMIC_ALLOW_MODESET;
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_connector_id,
-				k->prop_conn_crtc_id, k->drm_crtc_id) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_crtc_id,
-				k->prop_crtc_mode_id, k->drm_mode_blob_id) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_crtc_id,
-				k->prop_crtc_active, 1ULL) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-				k->prop_plane_crtc_id, k->drm_crtc_id) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-				k->prop_plane_src_x, 0) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-				k->prop_plane_src_y, 0) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-				k->prop_plane_src_w, ((uint64_t)w) << 16) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-				k->prop_plane_src_h, ((uint64_t)h) << 16) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-				k->prop_plane_crtc_x, 0) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-				k->prop_plane_crtc_y, 0) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-				k->prop_plane_crtc_w, w) < 0);
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-				k->prop_plane_crtc_h, h) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_connector_id,
+				o->prop_conn_crtc_id, o->drm_crtc_id) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_crtc_id,
+				o->prop_crtc_mode_id, o->drm_mode_blob_id) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_crtc_id,
+				o->prop_crtc_active, 1ULL) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+				o->prop_plane_crtc_id, o->drm_crtc_id) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+				o->prop_plane_src_x, 0) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+				o->prop_plane_src_y, 0) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+				o->prop_plane_src_w, ((uint64_t)w) << 16) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+				o->prop_plane_src_h, ((uint64_t)h) << 16) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+				o->prop_plane_crtc_x, 0) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+				o->prop_plane_crtc_y, 0) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+				o->prop_plane_crtc_w, w) < 0);
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+				o->prop_plane_crtc_h, h) < 0);
 		} else {
 			flags = KMS_DRM_MODE_ATOMIC_NONBLOCK | KMS_DRM_MODE_PAGE_FLIP_EVENT;
 		}
-		if (k->prop_crtc_vrr_enabled != 0) {
-			uint64_t vrr = (k->cfg.outputs[0].flags & VENUS_KMS_OUT_VRR_ENABLED) ? 1ULL : 0ULL;
-			add_err |= (k->fn_atomic_add_prop(areq, k->drm_crtc_id,
-				k->prop_crtc_vrr_enabled, vrr) < 0);
+		if (o->prop_crtc_vrr_enabled != 0 && o->output_id < VENUS_KMS_MAX_OUTPUTS) {
+			uint64_t vrr = (k->cfg.outputs[o->output_id].flags & VENUS_KMS_OUT_VRR_ENABLED)
+				? 1ULL : 0ULL;
+			add_err |= (k->fn_atomic_add_prop(areq, o->drm_crtc_id,
+				o->prop_crtc_vrr_enabled, vrr) < 0);
 		}
-		add_err |= (k->fn_atomic_add_prop(areq, k->drm_primary_plane_id,
-			k->prop_plane_fb_id, fb_id) < 0);
+		add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
+			o->prop_plane_fb_id, fb_id) < 0);
 		if (add_err != 0) {
 			k->fn_atomic_free(areq);
 			goto legacy_flip;
@@ -1245,63 +1650,55 @@ kms_drm_flip_fb(struct kms_state *k, uint32_t fb_id, bool want_vsync)
 		int saved_errno = errno;
 		k->fn_atomic_free(areq);
 		if (rc == 0) {
-			bool was_initial = !k->drm_atomic_modeset_done;
-			k->drm_atomic_modeset_done = true;
-			k->drm_crtc_set = true;
+			bool was_initial = !o->drm_atomic_modeset_done;
+			o->drm_atomic_modeset_done = true;
+			o->drm_crtc_set = true;
 			if ((flags & KMS_DRM_MODE_PAGE_FLIP_EVENT) != 0) {
-				/*
-				 * Pipelined double-buffering: return immediately after
-				 * queuing the non-blocking atomic flip so app_server
-				 * composites the next frame in parallel with VBlank.
-				 * The next present drains k->drm_flip_pending before
-				 * touching the alternate scanout slot (still 60 Hz
-				 * hardware VSync paced, zero tearing, zero stalls).
-				 */
-				k->drm_flip_pending = true;
-				k->drm_flip_submit_ns = monotonic_ns();
+				o->drm_flip_pending = true;
+				o->drm_flip_submit_ns = monotonic_ns();
 				(void)want_vsync;
 			}
-			if (was_initial && k->cursor_visible && k->cursor_w > 0 && k->cursor_h > 0)
-				kms_update_drm_cursor(k, true);
+			if (was_initial && o->cursor_visible && o->cursor_w > 0 && o->cursor_h > 0)
+				kms_update_drm_cursor(k, o, true);
 			return true;
 		}
 		if (rc == -EBUSY || (rc < 0 && saved_errno == EBUSY)) {
-			kms_drain_drm_events(k, 50);
+			kms_drain_drm_events_for(k, 50, o);
 			return true;
 		}
-		fprintf(stderr, "venus_guestd: drmModeAtomicCommit failed (rc=%d errno=%d); falling back to legacy KMS\n",
-			rc, saved_errno);
-		k->drm_atomic_ready = false;
-		k->drm_atomic_modeset_done = false;
+		fprintf(stderr, "venus_guestd: drmModeAtomicCommit out[%u] failed (rc=%d errno=%d); using legacy KMS\n",
+			o->output_id, rc, saved_errno);
+		o->drm_atomic_ready = false;
+		o->drm_atomic_modeset_done = false;
 	}
 
 legacy_flip:
-	if (!k->drm_crtc_set && k->fn_set_crtc != NULL) {
-		uint32_t conn_id = k->drm_connector_id;
-		if (k->fn_set_crtc(k->drm_fd, k->drm_crtc_id, fb_id, 0, 0,
-		    &conn_id, 1, &k->drm_cur_mode) == 0) {
-			k->drm_crtc_set = true;
-			if (k->cursor_visible && k->cursor_w > 0 && k->cursor_h > 0)
-				kms_update_drm_cursor(k, true);
+	if (!o->drm_crtc_set && k->fn_set_crtc != NULL) {
+		uint32_t conn_id = o->drm_connector_id;
+		if (k->fn_set_crtc(k->drm_fd, o->drm_crtc_id, fb_id, 0, 0,
+		    &conn_id, 1, &o->drm_cur_mode) == 0) {
+			o->drm_crtc_set = true;
+			if (o->cursor_visible && o->cursor_w > 0 && o->cursor_h > 0)
+				kms_update_drm_cursor(k, o, true);
 			return true;
 		}
 		return false;
 	}
 	if (k->fn_page_flip != NULL) {
-		int rc = k->fn_page_flip(k->drm_fd, k->drm_crtc_id, fb_id,
+		int rc = k->fn_page_flip(k->drm_fd, o->drm_crtc_id, fb_id,
 			KMS_DRM_MODE_PAGE_FLIP_EVENT, NULL);
 		if (rc == 0) {
-			k->drm_flip_pending = true;
-			k->drm_flip_submit_ns = monotonic_ns();
+			o->drm_flip_pending = true;
+			o->drm_flip_submit_ns = monotonic_ns();
 			(void)want_vsync;
 			return true;
 		}
 	}
 	if (k->fn_set_crtc != NULL) {
-		uint32_t conn_id = k->drm_connector_id;
-		if (k->fn_set_crtc(k->drm_fd, k->drm_crtc_id, fb_id, 0, 0,
-		    &conn_id, 1, &k->drm_cur_mode) == 0) {
-			k->drm_crtc_set = true;
+		uint32_t conn_id = o->drm_connector_id;
+		if (k->fn_set_crtc(k->drm_fd, o->drm_crtc_id, fb_id, 0, 0,
+		    &conn_id, 1, &o->drm_cur_mode) == 0) {
+			o->drm_crtc_set = true;
 			return true;
 		}
 	}
@@ -1309,11 +1706,32 @@ legacy_flip:
 }
 
 static void
-kms_destroy_vk_resources(struct guestd_state *g, struct kms_state *k)
+kms_destroy_output_vk(struct guestd_state *g, struct kms_output *o)
 {
-	struct vk_funcs *vk = &g->vk;
-	if (!g->vk_ready || k == NULL)
+	if (g == NULL || !g->vk_ready || o == NULL)
 		return;
+	struct vk_funcs *vk = &g->vk;
+	if (vk->DeviceWaitIdle != NULL)
+		vk->DeviceWaitIdle(g->vk_device);
+	if (o->scanout_img != 0) {
+		vk->DestroyImage(g->vk_device, o->scanout_img, NULL);
+		o->scanout_img = 0;
+	}
+	if (o->scanout_mem != 0) {
+		vk->FreeMemory(g->vk_device, o->scanout_mem, NULL);
+		o->scanout_mem = 0;
+	}
+	o->scanout_w = 0;
+	o->scanout_h = 0;
+	o->scanout_initialized = false;
+}
+
+static void
+kms_destroy_staging(struct guestd_state *g, struct kms_state *k)
+{
+	if (g == NULL || !g->vk_ready || k == NULL)
+		return;
+	struct vk_funcs *vk = &g->vk;
 	if (vk->DeviceWaitIdle != NULL)
 		vk->DeviceWaitIdle(g->vk_device);
 	if (k->stg_ptr != NULL && k->stg_mem != 0) {
@@ -1329,17 +1747,6 @@ kms_destroy_vk_resources(struct guestd_state *g, struct kms_state *k)
 		k->stg_mem = 0;
 	}
 	k->stg_cap = 0;
-	if (k->scanout_img != 0) {
-		vk->DestroyImage(g->vk_device, k->scanout_img, NULL);
-		k->scanout_img = 0;
-	}
-	if (k->scanout_mem != 0) {
-		vk->FreeMemory(g->vk_device, k->scanout_mem, NULL);
-		k->scanout_mem = 0;
-	}
-	k->scanout_w = 0;
-	k->scanout_h = 0;
-	k->scanout_initialized = false;
 }
 
 static inline void
@@ -1371,69 +1778,69 @@ kms_clflush_rect(uint8_t *base, size_t buf_size, uint32_t pitch,
 }
 
 static void
-kms_destroy_drm_cursor(struct kms_state *k)
+kms_destroy_output_cursor(struct kms_state *k, struct kms_output *o)
 {
-	if (k == NULL)
+	if (k == NULL || o == NULL)
 		return;
-	if (k->drm_cur_ptr != NULL && k->drm_cur_size > 0) {
-		munmap(k->drm_cur_ptr, (size_t)k->drm_cur_size);
-		k->drm_cur_ptr = NULL;
+	if (o->drm_cur_ptr != NULL && o->drm_cur_size > 0) {
+		munmap(o->drm_cur_ptr, (size_t)o->drm_cur_size);
+		o->drm_cur_ptr = NULL;
 	}
-	if (k->drm_cur_handle != 0 && k->drm_fd >= 0) {
-		if (k->fn_set_cursor != NULL && k->drm_crtc_id != 0)
-			(void)k->fn_set_cursor(k->drm_fd, k->drm_crtc_id, 0, 0, 0);
+	if (o->drm_cur_handle != 0 && k->drm_fd >= 0) {
+		if (k->fn_set_cursor != NULL && o->drm_crtc_id != 0)
+			(void)k->fn_set_cursor(k->drm_fd, o->drm_crtc_id, 0, 0, 0);
 		struct kms_drm_destroy_dumb dd;
-		dd.handle = k->drm_cur_handle;
+		dd.handle = o->drm_cur_handle;
 		(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
-		k->drm_cur_handle = 0;
+		o->drm_cur_handle = 0;
 	}
-	k->drm_cur_pitch = 0;
-	k->drm_cur_size = 0;
+	o->drm_cur_pitch = 0;
+	o->drm_cur_size = 0;
 }
 
 static void
-kms_destroy_drm_scanout(struct kms_state *k)
+kms_destroy_output_drm_fb(struct kms_state *k, struct kms_output *o)
 {
-	if (k == NULL)
+	if (k == NULL || o == NULL)
 		return;
-	if (k->drm_fb_ptr != NULL && k->drm_fb_size > 0) {
-		munmap(k->drm_fb_ptr, (size_t)k->drm_fb_size);
-		k->drm_fb_ptr = NULL;
+	if (o->drm_fb_ptr != NULL && o->drm_fb_size > 0) {
+		munmap(o->drm_fb_ptr, (size_t)o->drm_fb_size);
+		o->drm_fb_ptr = NULL;
 	}
-	if (k->drm_fb_id != 0 && k->drm_fd >= 0 && k->fn_rm_fb != NULL) {
-		(void)k->fn_rm_fb(k->drm_fd, k->drm_fb_id);
-		k->drm_fb_id = 0;
+	if (o->drm_fb_id != 0 && k->drm_fd >= 0 && k->fn_rm_fb != NULL) {
+		(void)k->fn_rm_fb(k->drm_fd, o->drm_fb_id);
+		o->drm_fb_id = 0;
 	}
-	if (k->drm_fb_handle != 0 && k->drm_fd >= 0) {
+	if (o->drm_fb_handle != 0 && k->drm_fd >= 0) {
 		struct kms_drm_destroy_dumb dd;
-		dd.handle = k->drm_fb_handle;
+		dd.handle = o->drm_fb_handle;
 		(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
-		k->drm_fb_handle = 0;
+		o->drm_fb_handle = 0;
 	}
-	k->drm_fb_pitch = 0;
-	k->drm_fb_size = 0;
-	k->drm_fb_w = 0;
-	k->drm_fb_h = 0;
-	k->drm_crtc_set = false;
+	o->drm_fb_pitch = 0;
+	o->drm_fb_size = 0;
+	o->drm_fb_w = 0;
+	o->drm_fb_h = 0;
+	o->drm_crtc_set = false;
 }
 
 static bool
-kms_ensure_drm_scanout(struct kms_state *k)
+kms_ensure_drm_scanout(struct kms_state *k, struct kms_output *o)
 {
-	if (k == NULL || !k->drm_active || k->drm_fd < 0 ||
-	    k->drm_crtc_id == 0 || k->drm_connector_id == 0 ||
+	if (k == NULL || o == NULL || !k->drm_active || k->drm_fd < 0 ||
+	    o->drm_crtc_id == 0 || o->drm_connector_id == 0 ||
 	    k->fn_add_fb == NULL || k->fn_set_crtc == NULL)
 		return false;
 
-	uint32_t w = k->drm_cur_mode.hdisplay;
-	uint32_t h = k->drm_cur_mode.vdisplay;
+	uint32_t w = o->drm_cur_mode.hdisplay;
+	uint32_t h = o->drm_cur_mode.vdisplay;
 	if (w == 0 || h == 0)
 		return false;
 
-	if (k->drm_fb_ptr != NULL && k->drm_fb_w == w && k->drm_fb_h == h)
+	if (o->drm_fb_ptr != NULL && o->drm_fb_w == w && o->drm_fb_h == h)
 		return true;
 
-	kms_destroy_drm_scanout(k);
+	kms_destroy_output_drm_fb(k, o);
 
 	struct kms_drm_create_dumb creq;
 	memset(&creq, 0, sizeof(creq));
@@ -1481,11 +1888,9 @@ kms_ensure_drm_scanout(struct kms_state *k)
 	memset(ptr, 0, (size_t)creq.size);
 	kms_clflush_rect((uint8_t *)ptr, (size_t)creq.size, creq.pitch, 0, 0, w, h);
 
-	uint32_t conn_id = k->drm_connector_id;
-	if (k->fn_set_crtc(k->drm_fd, k->drm_crtc_id, fb_id, 0, 0,
-	    &conn_id, 1, &k->drm_cur_mode) != 0) {
-		fprintf(stderr, "venus_guestd: drmModeSetCrtc(%u, %ux%u) failed: %s\n",
-			k->drm_crtc_id, w, h, strerror(errno));
+	uint32_t conn_id = o->drm_connector_id;
+	if (k->fn_set_crtc(k->drm_fd, o->drm_crtc_id, fb_id, 0, 0,
+	    &conn_id, 1, &o->drm_cur_mode) != 0) {
 		munmap(ptr, (size_t)creq.size);
 		if (k->fn_rm_fb != NULL)
 			(void)k->fn_rm_fb(k->drm_fd, fb_id);
@@ -1494,18 +1899,18 @@ kms_ensure_drm_scanout(struct kms_state *k)
 		return false;
 	}
 
-	k->drm_fb_handle = creq.handle;
-	k->drm_fb_id = fb_id;
-	k->drm_fb_pitch = creq.pitch;
-	k->drm_fb_size = creq.size;
-	k->drm_fb_ptr = (uint8_t *)ptr;
-	k->drm_fb_w = w;
-	k->drm_fb_h = h;
-	k->drm_crtc_set = true;
-	fprintf(stderr, "venus_guestd: DRM scanout active %ux%u pitch=%u fb_id=%u crtc=%u\n",
-		w, h, creq.pitch, fb_id, k->drm_crtc_id);
-	if (k->cursor_visible && k->cursor_w > 0 && k->cursor_h > 0)
-		kms_update_drm_cursor(k, true);
+	o->drm_fb_handle = creq.handle;
+	o->drm_fb_id = fb_id;
+	o->drm_fb_pitch = creq.pitch;
+	o->drm_fb_size = creq.size;
+	o->drm_fb_ptr = (uint8_t *)ptr;
+	o->drm_fb_w = w;
+	o->drm_fb_h = h;
+	o->drm_crtc_set = true;
+	fprintf(stderr, "venus_guestd: DRM dumb scanout active out[%u] %ux%u pitch=%u fb_id=%u crtc=%u\n",
+		o->output_id, w, h, creq.pitch, fb_id, o->drm_crtc_id);
+	if (o->cursor_visible && o->cursor_w > 0 && o->cursor_h > 0)
+		kms_update_drm_cursor(k, o, true);
 	return true;
 }
 
@@ -1545,39 +1950,37 @@ kms_compute_viewport(uint32_t src_w, uint32_t src_h,
 }
 
 static bool
-kms_blit_to_drm_fb(struct kms_state *k, const uint8_t *src_base,
-	uint32_t src_w, uint32_t src_h, uint32_t src_stride,
-	uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
+kms_blit_to_drm_fb(struct kms_state *k, struct kms_output *o,
+	const uint8_t *src_base, uint32_t src_w, uint32_t src_h,
+	uint32_t src_stride, uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh)
 {
-	if (k == NULL || k->drm_fb_ptr == NULL || src_base == NULL ||
+	if (k == NULL || o == NULL || o->drm_fb_ptr == NULL || src_base == NULL ||
 	    src_w == 0 || src_h == 0 || dw == 0 || dh == 0 ||
-	    k->drm_fb_w == 0 || k->drm_fb_h == 0)
+	    o->drm_fb_w == 0 || o->drm_fb_h == 0)
 		return false;
 
 	uint32_t vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
-	kms_compute_viewport(src_w, src_h, k->drm_fb_w, k->drm_fb_h,
+	kms_compute_viewport(src_w, src_h, o->drm_fb_w, o->drm_fb_h,
 		&vp_x, &vp_y, &vp_w, &vp_h);
 
 	uint32_t flush_x = 0, flush_y = 0, flush_w = 0, flush_h = 0;
 
 	if (vp_x == 0 && vp_y == 0 && vp_w == src_w && vp_h == src_h) {
-		/* Native 1:1 direct dirty-rect copy */
-		if (dx >= k->drm_fb_w || dy >= k->drm_fb_h)
+		if (dx >= o->drm_fb_w || dy >= o->drm_fb_h)
 			return false;
 		uint32_t copy_w = dw;
 		uint32_t copy_h = dh;
-		if (copy_w > k->drm_fb_w - dx)
-			copy_w = k->drm_fb_w - dx;
-		if (copy_h > k->drm_fb_h - dy)
-			copy_h = k->drm_fb_h - dy;
+		if (copy_w > o->drm_fb_w - dx)
+			copy_w = o->drm_fb_w - dx;
+		if (copy_h > o->drm_fb_h - dy)
+			copy_h = o->drm_fb_h - dy;
 		for (uint32_t y = 0; y < copy_h; y++) {
-			memcpy(k->drm_fb_ptr + (size_t)(dy + y) * k->drm_fb_pitch + (size_t)dx * 4U,
+			memcpy(o->drm_fb_ptr + (size_t)(dy + y) * o->drm_fb_pitch + (size_t)dx * 4U,
 				src_base + (size_t)(dy + y) * src_stride + (size_t)dx * 4U,
 				(size_t)copy_w * 4U);
 		}
 		flush_x = dx; flush_y = dy; flush_w = copy_w; flush_h = copy_h;
 	} else if (vp_w == src_w * 2U && vp_h == src_h * 2U) {
-		/* Exact 2x integer Retina HiDPI pixel-doubling fast path */
 		uint32_t dst_x = vp_x + dx * 2U;
 		uint32_t dst_y = vp_y + dy * 2U;
 		uint32_t dst_w = dw * 2U;
@@ -1586,10 +1989,10 @@ kms_blit_to_drm_fb(struct kms_state *k, const uint8_t *src_base,
 		for (uint32_t y = 0; y < dh; y++) {
 			const uint32_t *srow = (const uint32_t *)(src_base
 				+ (size_t)(dy + y) * src_stride + (size_t)dx * 4U);
-			uint32_t *drow0 = (uint32_t *)(k->drm_fb_ptr
-				+ (size_t)(dst_y + y * 2U) * k->drm_fb_pitch + (size_t)dst_x * 4U);
-			uint32_t *drow1 = (uint32_t *)(k->drm_fb_ptr
-				+ (size_t)(dst_y + y * 2U + 1U) * k->drm_fb_pitch + (size_t)dst_x * 4U);
+			uint32_t *drow0 = (uint32_t *)(o->drm_fb_ptr
+				+ (size_t)(dst_y + y * 2U) * o->drm_fb_pitch + (size_t)dst_x * 4U);
+			uint32_t *drow1 = (uint32_t *)(o->drm_fb_ptr
+				+ (size_t)(dst_y + y * 2U + 1U) * o->drm_fb_pitch + (size_t)dst_x * 4U);
 			for (uint32_t x = 0; x < dw; x++) {
 				uint32_t px = srow[x];
 				drow0[x * 2U] = px;
@@ -1599,7 +2002,6 @@ kms_blit_to_drm_fb(struct kms_state *k, const uint8_t *src_base,
 		}
 		flush_x = dst_x; flush_y = dst_y; flush_w = dst_w; flush_h = dst_h;
 	} else {
-		/* General aspect-preserving scaled dirty-rect blit */
 		uint32_t rx0 = (uint32_t)(((uint64_t)dx * vp_w) / src_w);
 		uint32_t ry0 = (uint32_t)(((uint64_t)dy * vp_h) / src_h);
 		uint32_t rx1 = (uint32_t)(((uint64_t)(dx + dw) * vp_w + src_w - 1U) / src_w);
@@ -1620,8 +2022,8 @@ kms_blit_to_drm_fb(struct kms_state *k, const uint8_t *src_base,
 			uint32_t sy = (uint32_t)(((uint64_t)ry * src_h) / vp_h);
 			if (sy >= src_h)
 				sy = src_h - 1U;
-			uint8_t *drow_bytes = k->drm_fb_ptr
-				+ (size_t)(vp_y + ry) * k->drm_fb_pitch
+			uint8_t *drow_bytes = o->drm_fb_ptr
+				+ (size_t)(vp_y + ry) * o->drm_fb_pitch
 				+ (size_t)(vp_x + rx0) * 4U;
 			if (sy == prev_sy && prev_drow != NULL) {
 				memcpy(drow_bytes, prev_drow, row_bytes);
@@ -1644,8 +2046,8 @@ kms_blit_to_drm_fb(struct kms_state *k, const uint8_t *src_base,
 		flush_w = dst_w; flush_h = dst_h;
 	}
 
-	kms_clflush_rect(k->drm_fb_ptr, (size_t)k->drm_fb_size,
-		k->drm_fb_pitch, flush_x, flush_y, flush_w, flush_h);
+	kms_clflush_rect(o->drm_fb_ptr, (size_t)o->drm_fb_size,
+		o->drm_fb_pitch, flush_x, flush_y, flush_w, flush_h);
 	if (k->fn_dirty_fb != NULL) {
 		uint32_t cx2 = flush_x + flush_w;
 		uint32_t cy2 = flush_y + flush_h;
@@ -1654,25 +2056,26 @@ kms_blit_to_drm_fb(struct kms_state *k, const uint8_t *src_base,
 		clip.y1 = (uint16_t)(flush_y <= 65535U ? flush_y : 65535U);
 		clip.x2 = (uint16_t)(cx2 <= 65535U ? cx2 : 65535U);
 		clip.y2 = (uint16_t)(cy2 <= 65535U ? cy2 : 65535U);
-		(void)k->fn_dirty_fb(k->drm_fd, k->drm_fb_id, &clip, 1);
+		(void)k->fn_dirty_fb(k->drm_fd, o->drm_fb_id, &clip, 1);
 	}
 	return true;
 }
 
 static void
-kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
+kms_update_drm_cursor(struct kms_state *k, struct kms_output *o,
+	bool pixels_changed)
 {
-	if (k == NULL || !k->drm_active || k->drm_fd < 0 ||
-	    k->drm_crtc_id == 0 || k->fn_set_cursor == NULL ||
+	if (k == NULL || o == NULL || !k->drm_active || k->drm_fd < 0 ||
+	    o->drm_crtc_id == 0 || k->fn_set_cursor == NULL ||
 	    k->fn_move_cursor == NULL)
 		return;
 
-	if (!k->cursor_visible) {
-		(void)k->fn_set_cursor(k->drm_fd, k->drm_crtc_id, 0, 0, 0);
+	if (!o->cursor_visible) {
+		(void)k->fn_set_cursor(k->drm_fd, o->drm_crtc_id, 0, 0, 0);
 		return;
 	}
 
-	if (k->drm_cur_ptr == NULL) {
+	if (o->drm_cur_ptr == NULL) {
 		struct kms_drm_create_dumb creq;
 		memset(&creq, 0, sizeof(creq));
 		creq.width = VENUS_KMS_MAX_CURSOR_DIM;
@@ -1702,19 +2105,23 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 			(void)ioctl(k->drm_fd, KMS_DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
 			return;
 		}
-		k->drm_cur_handle = creq.handle;
-		k->drm_cur_pitch = creq.pitch;
-		k->drm_cur_size = creq.size;
-		k->drm_cur_ptr = (uint8_t *)ptr;
+		o->drm_cur_handle = creq.handle;
+		o->drm_cur_pitch = creq.pitch;
+		o->drm_cur_size = creq.size;
+		o->drm_cur_ptr = (uint8_t *)ptr;
 		pixels_changed = true;
 	}
 
-	uint32_t log_w = k->cfg.outputs[0].current_mode.width;
-	uint32_t log_h = k->cfg.outputs[0].current_mode.height;
-	uint32_t fb_w = k->dmabuf_active ? k->dmabuf_w
-		: (k->drm_fb_w ? k->drm_fb_w : k->drm_cur_mode.hdisplay);
-	uint32_t fb_h = k->dmabuf_active ? k->dmabuf_h
-		: (k->drm_fb_h ? k->drm_fb_h : k->drm_cur_mode.vdisplay);
+	uint32_t src_out_idx = (!o->has_independent_client && o->output_id > 0)
+		? 0U : o->output_id;
+	uint32_t log_w = (src_out_idx < VENUS_KMS_MAX_OUTPUTS)
+		? k->cfg.outputs[src_out_idx].current_mode.width : 0;
+	uint32_t log_h = (src_out_idx < VENUS_KMS_MAX_OUTPUTS)
+		? k->cfg.outputs[src_out_idx].current_mode.height : 0;
+	uint32_t fb_w = o->dmabuf_active ? o->dmabuf_w
+		: (o->drm_fb_w ? o->drm_fb_w : o->drm_cur_mode.hdisplay);
+	uint32_t fb_h = o->dmabuf_active ? o->dmabuf_h
+		: (o->drm_fb_h ? o->drm_fb_h : o->drm_cur_mode.vdisplay);
 	if (log_w == 0)
 		log_w = fb_w ? fb_w : 1U;
 	if (log_h == 0)
@@ -1727,8 +2134,8 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 	uint32_t vp_x = 0, vp_y = 0, vp_w = fb_w, vp_h = fb_h;
 	kms_compute_viewport(log_w, log_h, fb_w, fb_h, &vp_x, &vp_y, &vp_w, &vp_h);
 
-	uint32_t cw = k->cursor_w <= VENUS_KMS_MAX_CURSOR_DIM ? k->cursor_w : VENUS_KMS_MAX_CURSOR_DIM;
-	uint32_t ch = k->cursor_h <= VENUS_KMS_MAX_CURSOR_DIM ? k->cursor_h : VENUS_KMS_MAX_CURSOR_DIM;
+	uint32_t cw = o->cursor_w <= VENUS_KMS_MAX_CURSOR_DIM ? o->cursor_w : VENUS_KMS_MAX_CURSOR_DIM;
+	uint32_t ch = o->cursor_h <= VENUS_KMS_MAX_CURSOR_DIM ? o->cursor_h : VENUS_KMS_MAX_CURSOR_DIM;
 	uint32_t dst_cw = cw;
 	uint32_t dst_ch = ch;
 	if (cw > 0 && ch > 0 && (vp_w != log_w || vp_h != log_h)) {
@@ -1745,11 +2152,11 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 	}
 
 	if (pixels_changed && cw > 0 && ch > 0) {
-		memset(k->drm_cur_ptr, 0, (size_t)k->drm_cur_size);
+		memset(o->drm_cur_ptr, 0, (size_t)o->drm_cur_size);
 		if (dst_cw == cw && dst_ch == ch) {
 			for (uint32_t y = 0; y < ch; y++) {
-				memcpy(k->drm_cur_ptr + (size_t)y * k->drm_cur_pitch,
-					k->cursor_pixels + (size_t)y * k->cursor_w * 4U,
+				memcpy(o->drm_cur_ptr + (size_t)y * o->drm_cur_pitch,
+					o->cursor_pixels + (size_t)y * o->cursor_w * 4U,
 					(size_t)cw * 4U);
 			}
 		} else {
@@ -1757,10 +2164,10 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 				uint32_t sy = (uint32_t)(((uint64_t)y * ch) / dst_ch);
 				if (sy >= ch)
 					sy = ch - 1U;
-				const uint32_t *srow = (const uint32_t *)(k->cursor_pixels
-					+ (size_t)sy * k->cursor_w * 4U);
-				uint32_t *drow = (uint32_t *)(k->drm_cur_ptr
-					+ (size_t)y * k->drm_cur_pitch);
+				const uint32_t *srow = (const uint32_t *)(o->cursor_pixels
+					+ (size_t)sy * o->cursor_w * 4U);
+				uint32_t *drow = (uint32_t *)(o->drm_cur_ptr
+					+ (size_t)y * o->drm_cur_pitch);
 				for (uint32_t x = 0; x < dst_cw; x++) {
 					uint32_t sx = (uint32_t)(((uint64_t)x * cw) / dst_cw);
 					if (sx >= cw)
@@ -1769,27 +2176,23 @@ kms_update_drm_cursor(struct kms_state *k, bool pixels_changed)
 				}
 			}
 		}
-		kms_clflush_rect(k->drm_cur_ptr, (size_t)k->drm_cur_size,
-			k->drm_cur_pitch, 0, 0,
+		kms_clflush_rect(o->drm_cur_ptr, (size_t)o->drm_cur_size,
+			o->drm_cur_pitch, 0, 0,
 			VENUS_KMS_MAX_CURSOR_DIM, VENUS_KMS_MAX_CURSOR_DIM);
-		int crc_rc = k->fn_set_cursor(k->drm_fd, k->drm_crtc_id,
-			k->drm_cur_handle, VENUS_KMS_MAX_CURSOR_DIM,
+		(void)k->fn_set_cursor(k->drm_fd, o->drm_crtc_id,
+			o->drm_cur_handle, VENUS_KMS_MAX_CURSOR_DIM,
 			VENUS_KMS_MAX_CURSOR_DIM);
-		if (crc_rc != 0) {
-			fprintf(stderr, "venus_guestd: drmModeSetCursor(crtc=%u, handle=%u) failed: %d (%s)\n",
-				k->drm_crtc_id, k->drm_cur_handle, crc_rc, strerror(errno));
-		}
 	}
 
-	int hot_x = k->cursor_hot_x;
-	int hot_y = k->cursor_hot_y;
+	int hot_x = o->cursor_hot_x;
+	int hot_y = o->cursor_hot_y;
 	if (cw > 0 && ch > 0 && (dst_cw != cw || dst_ch != ch)) {
 		hot_x = (int)(((int64_t)hot_x * (int64_t)dst_cw) / (int64_t)cw);
 		hot_y = (int)(((int64_t)hot_y * (int64_t)dst_ch) / (int64_t)ch);
 	}
-	int px = (int)vp_x + (int)(((int64_t)k->cursor_x * (int64_t)vp_w) / (int64_t)log_w) - hot_x;
-	int py = (int)vp_y + (int)(((int64_t)k->cursor_y * (int64_t)vp_h) / (int64_t)log_h) - hot_y;
-	(void)k->fn_move_cursor(k->drm_fd, k->drm_crtc_id, px, py);
+	int px = (int)vp_x + (int)(((int64_t)o->cursor_x * (int64_t)vp_w) / (int64_t)log_w) - hot_x;
+	int py = (int)vp_y + (int)(((int64_t)o->cursor_y * (int64_t)vp_h) / (int64_t)log_h) - hot_y;
+	(void)k->fn_move_cursor(k->drm_fd, o->drm_crtc_id, px, py);
 }
 
 static void
@@ -1798,10 +2201,11 @@ guestd_kms_destroy(struct guestd_state *g)
 	struct kms_state *k = g->kms;
 	if (k == NULL)
 		return;
-	kms_destroy_dmabuf_scanout(g, k);
-	kms_destroy_vk_resources(g, k);
-	kms_destroy_drm_cursor(k);
-	kms_destroy_drm_scanout(k);
+	for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++)
+		kms_teardown_output(g, k, &k->outputs[i], false);
+	kms_destroy_staging(g, k);
+	if (k->uevent_fd >= 0)
+		close(k->uevent_fd);
 	if (k->drm_fd >= 0)
 		close(k->drm_fd);
 	if (k->drm_lib != NULL)
@@ -1813,16 +2217,16 @@ guestd_kms_destroy(struct guestd_state *g)
 
 static bool
 kms_ensure_vk_targets(struct guestd_state *g, struct kms_state *k,
-	uint32_t w, uint32_t h)
+	struct kms_output *o, uint32_t w, uint32_t h)
 {
 	struct vk_funcs *vk = &g->vk;
-	if (!g->vk_ready || vk->CmdCopyBufferToImage == NULL)
+	if (!g->vk_ready || o == NULL || vk->CmdCopyBufferToImage == NULL)
 		return false;
 
 	VkDeviceSize bytes = (VkDeviceSize)w * (VkDeviceSize)h * 4ULL;
 
-	if (k->scanout_img == 0 || k->scanout_w != w || k->scanout_h != h) {
-		kms_destroy_vk_resources(g, k);
+	if (o->scanout_img == 0 || o->scanout_w != w || o->scanout_h != h) {
+		kms_destroy_output_vk(g, o);
 
 		struct VkImageCreateInfo ici;
 		memset(&ici, 0, sizeof(ici));
@@ -1840,17 +2244,17 @@ kms_ensure_vk_targets(struct guestd_state *g, struct kms_state *k,
 		ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 		ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-		if (vk->CreateImage(g->vk_device, &ici, NULL, &k->scanout_img) != VK_SUCCESS)
+		if (vk->CreateImage(g->vk_device, &ici, NULL, &o->scanout_img) != VK_SUCCESS)
 			return false;
 
 		struct VkMemoryRequirements mr;
-		vk->GetImageMemoryRequirements(g->vk_device, k->scanout_img, &mr);
+		vk->GetImageMemoryRequirements(g->vk_device, o->scanout_img, &mr);
 		uint32_t mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits,
 			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 		if (mt == UINT32_MAX)
 			mt = vk_find_memory_type(&g->vk_mem_props, mr.memoryTypeBits, 0);
 		if (mt == UINT32_MAX) {
-			kms_destroy_vk_resources(g, k);
+			kms_destroy_output_vk(g, o);
 			return false;
 		}
 		struct VkMemoryAllocateInfo mai;
@@ -1858,30 +2262,18 @@ kms_ensure_vk_targets(struct guestd_state *g, struct kms_state *k,
 		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 		mai.allocationSize = mr.size;
 		mai.memoryTypeIndex = mt;
-		if (vk->AllocateMemory(g->vk_device, &mai, NULL, &k->scanout_mem) != VK_SUCCESS ||
-		    vk->BindImageMemory(g->vk_device, k->scanout_img, k->scanout_mem, 0) != VK_SUCCESS) {
-			kms_destroy_vk_resources(g, k);
+		if (vk->AllocateMemory(g->vk_device, &mai, NULL, &o->scanout_mem) != VK_SUCCESS ||
+		    vk->BindImageMemory(g->vk_device, o->scanout_img, o->scanout_mem, 0) != VK_SUCCESS) {
+			kms_destroy_output_vk(g, o);
 			return false;
 		}
-		k->scanout_w = w;
-		k->scanout_h = h;
-		k->scanout_initialized = false;
+		o->scanout_w = w;
+		o->scanout_h = h;
+		o->scanout_initialized = false;
 	}
 
 	if (k->stg_buf == 0 || k->stg_cap < bytes) {
-		if (k->stg_ptr != NULL && k->stg_mem != 0) {
-			vk->UnmapMemory(g->vk_device, k->stg_mem);
-			k->stg_ptr = NULL;
-		}
-		if (k->stg_buf != 0) {
-			vk->DestroyBuffer(g->vk_device, k->stg_buf, NULL);
-			k->stg_buf = 0;
-		}
-		if (k->stg_mem != 0) {
-			vk->FreeMemory(g->vk_device, k->stg_mem, NULL);
-			k->stg_mem = 0;
-		}
-		k->stg_cap = 0;
+		kms_destroy_staging(g, k);
 
 		struct VkBufferCreateInfo bci;
 		memset(&bci, 0, sizeof(bci));
@@ -1902,7 +2294,7 @@ kms_ensure_vk_targets(struct guestd_state *g, struct kms_state *k,
 				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 		}
 		if (mt == UINT32_MAX) {
-			kms_destroy_vk_resources(g, k);
+			kms_destroy_staging(g, k);
 			return false;
 		}
 		struct VkMemoryAllocateInfo mai;
@@ -1913,12 +2305,58 @@ kms_ensure_vk_targets(struct guestd_state *g, struct kms_state *k,
 		if (vk->AllocateMemory(g->vk_device, &mai, NULL, &k->stg_mem) != VK_SUCCESS ||
 		    vk->BindBufferMemory(g->vk_device, k->stg_buf, k->stg_mem, 0) != VK_SUCCESS ||
 		    vk->MapMemory(g->vk_device, k->stg_mem, 0, bytes, 0, &k->stg_ptr) != VK_SUCCESS) {
-			kms_destroy_vk_resources(g, k);
+			kms_destroy_staging(g, k);
 			return false;
 		}
 		k->stg_cap = bytes;
 	}
 	return true;
+}
+
+static void
+guestd_kms_emit_hotplug_event(struct guestd_state *g)
+{
+	if (g == NULL || g->kms == NULL)
+		return;
+	struct kms_state *k = g->kms;
+	k->hotplug_seq++;
+
+	uint32_t conn_mask = 0;
+	uint32_t act_mask = 0;
+	for (uint32_t i = 0; i < k->cfg.output_count && i < VENUS_KMS_MAX_OUTPUTS; i++) {
+		if ((k->cfg.outputs[i].flags & VENUS_KMS_OUT_CONNECTED) != 0)
+			conn_mask |= (1U << i);
+		if ((k->cfg.outputs[i].flags & VENUS_KMS_OUT_ACTIVE) != 0)
+			act_mask |= (1U << i);
+	}
+
+	if (g->channels[0].hdr != NULL)
+		venus_atomic_store_rel(&g->channels[0].hdr->kms_hotplug_seq, k->hotplug_seq);
+
+	if (g->channels[0].active) {
+		struct venus_msg_header ev_hdr;
+		struct venus_evt_kms_hotplug ev;
+		memset(&ev_hdr, 0, sizeof(ev_hdr));
+		memset(&ev, 0, sizeof(ev));
+		ev_hdr.opcode = VENUS_EVT_KMS_HOTPLUG;
+		ev_hdr.status = VENUS_OK;
+		ev.hotplug_seq = k->hotplug_seq;
+		ev.output_count = k->cfg.output_count;
+		ev.connected_mask = conn_mask;
+		ev.active_mask = act_mask;
+		ev.primary_output = k->cfg.primary_output;
+		guestd_push_g2h_ch(g, 0, &ev_hdr, &ev, sizeof(ev));
+	}
+}
+
+static void
+guestd_kms_handle_hotplug(struct guestd_state *g)
+{
+	if (g == NULL || g->kms == NULL || !g->kms->drm_active)
+		return;
+	guestd_kms_worker_wait_idle(g);
+	(void)kms_probe_drm_outputs(g, g->kms, true);
+	guestd_kms_emit_hotplug_event(g);
 }
 
 static void
@@ -1935,7 +2373,6 @@ guestd_handle_kms_get_config(struct guestd_state *g, const struct venus_msg_head
 
 	struct venus_msg_header rsp_hdr;
 	memset(&rsp_hdr, 0, sizeof(rsp_hdr));
-	g->kms->cfg.vram_composite_active = g->vk_ready ? 1U : 0U;
 	rsp_hdr.opcode = VENUS_RSP_KMS_GET_CONFIG;
 	rsp_hdr.request_id = req->request_id;
 	rsp_hdr.ctx_id = req->ctx_id;
@@ -1957,74 +2394,82 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 	struct venus_cmd_kms_set_mode cmd;
 	memcpy(&cmd, payload, sizeof(cmd));
 
-	if (cmd.output_id >= g->kms->cfg.output_count) {
+	struct kms_state *k = g->kms;
+	if (cmd.output_id >= k->cfg.output_count || cmd.output_id >= VENUS_KMS_MAX_OUTPUTS ||
+	    !k->outputs[cmd.output_id].active) {
 		send_generic_reply(g, req, VENUS_ERR_INVALID);
 		return;
 	}
-	struct venus_kms_output_info *o = &g->kms->cfg.outputs[cmd.output_id];
+	struct venus_kms_output_info *oi = &k->cfg.outputs[cmd.output_id];
+	struct kms_output *ko = &k->outputs[cmd.output_id];
+	if (cmd.output_id > 0)
+		ko->has_independent_client = true;
+
 	if (cmd.width > 0 && cmd.height > 0) {
 		if (cmd.width < 64 || cmd.width > 8192 || cmd.height < 64 || cmd.height > 8192) {
 			send_generic_reply(g, req, VENUS_ERR_INVALID);
 			return;
 		}
-		struct kms_drm_mode_info prev_mode = g->kms->drm_cur_mode;
+		struct kms_drm_mode_info prev_mode = ko->drm_cur_mode;
 		bool matched = false;
-		for (uint32_t i = 0; i < o->mode_count && i < VENUS_KMS_MAX_MODES; i++) {
-			if (o->modes[i].width == cmd.width && o->modes[i].height == cmd.height &&
-			    (cmd.refresh_mhz == 0 || o->modes[i].refresh_mhz == cmd.refresh_mhz)) {
-				o->current_mode = o->modes[i];
-				if (cmd.output_id == 0 && g->kms->drm_mode_count > 0) {
-					if (i < g->kms->drm_mode_count)
-						g->kms->drm_cur_mode = g->kms->drm_modes[i];
+		for (uint32_t i = 0; i < oi->mode_count && i < VENUS_KMS_MAX_MODES; i++) {
+			if (oi->modes[i].width == cmd.width && oi->modes[i].height == cmd.height &&
+			    (cmd.refresh_mhz == 0 || oi->modes[i].refresh_mhz == cmd.refresh_mhz)) {
+				oi->current_mode = oi->modes[i];
+				if (ko->drm_mode_count > 0) {
+					if (i < ko->drm_mode_count)
+						ko->drm_cur_mode = ko->drm_modes[i];
 					else
-						g->kms->drm_cur_mode = g->kms->drm_modes[0];
+						ko->drm_cur_mode = ko->drm_modes[0];
 				}
 				matched = true;
 				break;
 			}
 		}
 		if (!matched) {
-			o->current_mode.width = cmd.width;
-			o->current_mode.height = cmd.height;
-			o->current_mode.refresh_mhz = cmd.refresh_mhz ? cmd.refresh_mhz : 60000U;
-			if (cmd.output_id == 0 && g->kms->drm_mode_count > 0)
-				g->kms->drm_cur_mode = g->kms->drm_modes[0];
+			oi->current_mode.width = cmd.width;
+			oi->current_mode.height = cmd.height;
+			oi->current_mode.refresh_mhz = cmd.refresh_mhz ? cmd.refresh_mhz : 60000U;
+			if (ko->drm_mode_count > 0)
+				ko->drm_cur_mode = ko->drm_modes[0];
 		}
-		if (cmd.output_id == 0 &&
-		    memcmp(&prev_mode, &g->kms->drm_cur_mode, sizeof(prev_mode)) != 0) {
-			g->kms->drm_atomic_modeset_done = false;
-			g->kms->drm_crtc_set = false;
+		if (memcmp(&prev_mode, &ko->drm_cur_mode, sizeof(prev_mode)) != 0) {
+			ko->drm_atomic_modeset_done = false;
+			ko->drm_crtc_set = false;
 		}
-		g->kms->scanout_initialized = false;
-		g->kms->vk_scanout_dirty = true;
+		ko->scanout_initialized = false;
+		ko->vk_scanout_dirty = true;
 		for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
-			g->kms->dmabuf_slots[si].border_dirty = true;
-			kms_slot_mark_full(&g->kms->dmabuf_slots[si]);
+			ko->dmabuf_slots[si].border_dirty = true;
+			kms_slot_mark_full(&ko->dmabuf_slots[si]);
 		}
-		if (cmd.output_id == 0 && g->kms->drm_active) {
-			if (g->kms->drm_fb_ptr != NULL && g->kms->drm_fb_size > 0) {
-				memset(g->kms->drm_fb_ptr, 0, (size_t)g->kms->drm_fb_size);
-				kms_clflush_rect(g->kms->drm_fb_ptr, (size_t)g->kms->drm_fb_size,
-					g->kms->drm_fb_pitch, 0, 0,
-					g->kms->drm_fb_w, g->kms->drm_fb_h);
+		if (k->drm_active) {
+			if (ko->drm_fb_ptr != NULL && ko->drm_fb_size > 0) {
+				memset(ko->drm_fb_ptr, 0, (size_t)ko->drm_fb_size);
+				kms_clflush_rect(ko->drm_fb_ptr, (size_t)ko->drm_fb_size,
+					ko->drm_fb_pitch, 0, 0, ko->drm_fb_w, ko->drm_fb_h);
 			}
-			kms_update_drm_cursor(g->kms, true);
+			kms_update_drm_cursor(k, ko, true);
 		}
 	}
-	if (cmd.dpms_state != 0)
-		o->dpms_state = cmd.dpms_state;
-	if (cmd.vrr_enable == 1U && (o->flags & VENUS_KMS_OUT_VRR_CAPABLE) != 0)
-		o->flags |= VENUS_KMS_OUT_VRR_ENABLED;
+	if (cmd.dpms_state != 0) {
+		oi->dpms_state = cmd.dpms_state;
+		if (k->drm_active && cmd.dpms_state == VENUS_KMS_DPMS_OFF)
+			kms_blank_output(k, ko);
+	}
+	if (cmd.vrr_enable == 1U && (oi->flags & VENUS_KMS_OUT_VRR_CAPABLE) != 0)
+		oi->flags |= VENUS_KMS_OUT_VRR_ENABLED;
 	else if (cmd.vrr_enable == 0U)
-		o->flags &= ~VENUS_KMS_OUT_VRR_ENABLED;
+		oi->flags &= ~VENUS_KMS_OUT_VRR_ENABLED;
 
-	if (cmd.brightness_milli >= 1U && cmd.brightness_milli <= 1001U &&
-	    g->kms->backlight_max > 0 && g->kms->backlight_path[0] != '\0') {
+	if (cmd.output_id == 0 && cmd.brightness_milli >= 1U &&
+	    cmd.brightness_milli <= 1001U &&
+	    k->backlight_max > 0 && k->backlight_path[0] != '\0') {
 		uint32_t permille = cmd.brightness_milli - 1U;
-		uint32_t level = (uint32_t)(((uint64_t)permille * g->kms->backlight_max + 500ULL) / 1000ULL);
-		if (level > g->kms->backlight_max)
-			level = g->kms->backlight_max;
-		int bfd = open(g->kms->backlight_path, O_WRONLY | O_CLOEXEC);
+		uint32_t level = (uint32_t)(((uint64_t)permille * k->backlight_max + 500ULL) / 1000ULL);
+		if (level > k->backlight_max)
+			level = k->backlight_max;
+		int bfd = open(k->backlight_path, O_WRONLY | O_CLOEXEC);
 		if (bfd >= 0) {
 			char lbuf[32];
 			int ln = snprintf(lbuf, sizeof(lbuf), "%u\n", level);
@@ -2052,33 +2497,241 @@ guestd_handle_kms_set_cursor(struct guestd_state *g, const struct venus_msg_head
 	guestd_kms_worker_wait_idle(g);
 	struct venus_cmd_kms_set_cursor cmd;
 	memcpy(&cmd, payload, sizeof(cmd));
-	if (cmd.output_id >= g->kms->cfg.output_count) {
+
+	struct kms_state *k = g->kms;
+	if (cmd.output_id >= k->cfg.output_count || cmd.output_id >= VENUS_KMS_MAX_OUTPUTS ||
+	    !k->outputs[cmd.output_id].active) {
 		send_generic_reply(g, req, VENUS_ERR_INVALID);
 		return;
 	}
-	struct kms_state *k = g->kms;
-	bool was_visible = k->cursor_visible;
-	k->cursor_visible = (cmd.visible != 0);
-	k->cursor_x = cmd.x;
-	k->cursor_y = cmd.y;
+
+	struct kms_output *o = &k->outputs[cmd.output_id];
+	bool was_visible = o->cursor_visible;
 	bool pixels_changed = false;
-	if (cmd.cursor_resource_id != 0 && cmd.width > 0 && cmd.height > 0 &&
-	    cmd.width <= VENUS_KMS_MAX_CURSOR_DIM && cmd.height <= VENUS_KMS_MAX_CURSOR_DIM) {
-		uint64_t cbytes = (uint64_t)cmd.width * (uint64_t)cmd.height * 4ULL;
-		if (!guestd_shm_range_valid(g, cmd.cursor_shm_offset, cbytes)) {
+	if (cmd.cursor_resource_id != 0) {
+		if (cmd.width == 0 || cmd.height == 0 ||
+		    cmd.width > VENUS_KMS_MAX_CURSOR_DIM ||
+		    cmd.height > VENUS_KMS_MAX_CURSOR_DIM) {
 			send_generic_reply(g, req, VENUS_ERR_INVALID);
 			return;
 		}
-		memcpy(k->cursor_pixels, g->shm_base + cmd.cursor_shm_offset, (size_t)cbytes);
-		k->cursor_w = cmd.width;
-		k->cursor_h = cmd.height;
-		k->cursor_hot_x = cmd.hot_x;
-		k->cursor_hot_y = cmd.hot_y;
+		uint64_t cbytes = (uint64_t)cmd.width * (uint64_t)cmd.height * 4ULL;
+		if (!guestd_shm_range_valid_ch(g, 0, cmd.cursor_shm_offset, cbytes)) {
+			send_generic_reply(g, req, VENUS_ERR_INVALID);
+			return;
+		}
+		memcpy(o->cursor_pixels, g->channels[0].shm_base + cmd.cursor_shm_offset,
+			(size_t)cbytes);
+		o->cursor_w = cmd.width;
+		o->cursor_h = cmd.height;
+		o->cursor_hot_x = cmd.hot_x;
+		o->cursor_hot_y = cmd.hot_y;
 		pixels_changed = true;
 	}
-	if (k->drm_active && cmd.output_id == 0)
-		kms_update_drm_cursor(k, pixels_changed || (!was_visible && k->cursor_visible));
+	o->cursor_visible = (cmd.visible != 0);
+	o->cursor_x = cmd.x;
+	o->cursor_y = cmd.y;
+
+	if (k->drm_active) {
+		kms_update_drm_cursor(k, o, pixels_changed || (!was_visible && o->cursor_visible));
+		/* Mirror cursor to any secondary outputs not driven by an independent client */
+		if (cmd.output_id == 0) {
+			for (uint32_t j = 1; j < k->cfg.output_count && j < VENUS_KMS_MAX_OUTPUTS; j++) {
+				struct kms_output *mo = &k->outputs[j];
+				if (!mo->active || !mo->connected || mo->has_independent_client)
+					continue;
+				bool m_was = mo->cursor_visible;
+				mo->cursor_visible = o->cursor_visible;
+				mo->cursor_x = o->cursor_x;
+				mo->cursor_y = o->cursor_y;
+				if (pixels_changed || mo->cursor_w != o->cursor_w || mo->cursor_h != o->cursor_h) {
+					mo->cursor_w = o->cursor_w;
+					mo->cursor_h = o->cursor_h;
+					mo->cursor_hot_x = o->cursor_hot_x;
+					mo->cursor_hot_y = o->cursor_hot_y;
+					memcpy(mo->cursor_pixels, o->cursor_pixels, sizeof(mo->cursor_pixels));
+				}
+				kms_update_drm_cursor(k, mo, pixels_changed || (!m_was && mo->cursor_visible));
+			}
+		}
+	}
 	send_generic_reply(g, req, VENUS_OK);
+}
+
+/*
+ * Loopback-only TDD command to simulate external display hotplug/unplug
+ * deterministically without requiring physical DRM connectors.
+ * Rejected with VENUS_ERR_PERM on real hardware PCI transport.
+ */
+static void
+guestd_handle_kms_hotplug_test(struct guestd_state *g,
+	const struct venus_msg_header *req, const uint8_t *payload)
+{
+	if (!g->loopback) {
+		send_generic_reply(g, req, VENUS_ERR_PERM);
+		return;
+	}
+	if (g->kms == NULL)
+		guestd_kms_init(g);
+	if (g->kms == NULL || req->payload_size < sizeof(struct venus_cmd_kms_hotplug_test)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+	guestd_kms_worker_wait_idle(g);
+	struct venus_cmd_kms_hotplug_test cmd;
+	memcpy(&cmd, payload, sizeof(cmd));
+
+	struct kms_state *k = g->kms;
+	if (cmd.action == VENUS_KMS_HOTPLUG_TEST_ADD) {
+		if (k->cfg.output_count >= VENUS_KMS_MAX_OUTPUTS) {
+			send_generic_reply(g, req, VENUS_ERR_NOSPC);
+			return;
+		}
+		uint32_t idx = k->cfg.output_count;
+		uint32_t cid = ++k->next_virtual_conn_id;
+		kms_populate_virtual_output_slot(k, idx, cid,
+			cmd.width ? cmd.width : 2560U,
+			cmd.height ? cmd.height : 1440U,
+			cmd.refresh_mhz ? cmd.refresh_mhz : 60000U,
+			cmd.flags);
+		k->cfg.output_count = idx + 1U;
+		guestd_kms_emit_hotplug_event(g);
+		send_generic_reply(g, req, VENUS_OK);
+		return;
+	}
+	if (cmd.action == VENUS_KMS_HOTPLUG_TEST_REMOVE) {
+		if (cmd.output_id == 0 || cmd.output_id >= k->cfg.output_count ||
+		    cmd.output_id >= VENUS_KMS_MAX_OUTPUTS) {
+			send_generic_reply(g, req, VENUS_ERR_INVALID);
+			return;
+		}
+		kms_teardown_output(g, k, &k->outputs[cmd.output_id], false);
+		for (uint32_t i = cmd.output_id; i + 1U < k->cfg.output_count; i++) {
+			k->outputs[i] = k->outputs[i + 1U];
+			k->outputs[i].output_id = i;
+			k->cfg.outputs[i] = k->cfg.outputs[i + 1U];
+			k->cfg.outputs[i].output_id = i;
+		}
+		uint32_t last = k->cfg.output_count - 1U;
+		memset(&k->outputs[last], 0, sizeof(k->outputs[last]));
+		memset(&k->cfg.outputs[last], 0, sizeof(k->cfg.outputs[last]));
+		k->cfg.output_count = last;
+		guestd_kms_emit_hotplug_event(g);
+		send_generic_reply(g, req, VENUS_OK);
+		return;
+	}
+	if (cmd.action == VENUS_KMS_HOTPLUG_TEST_REPROBE) {
+		guestd_kms_emit_hotplug_event(g);
+		send_generic_reply(g, req, VENUS_OK);
+		return;
+	}
+	send_generic_reply(g, req, VENUS_ERR_INVALID);
+}
+
+/* Helper: GPU-scale src_img onto dst_out's next DMA-BUF scanout slot and flip */
+static void
+kms_mirror_vk_to_output(struct guestd_state *g, struct kms_state *k,
+	VkImage src_img, uint32_t src_w, uint32_t src_h,
+	struct kms_output *dst_out, bool want_vsync)
+{
+	if (g == NULL || k == NULL || dst_out == NULL || src_img == 0 ||
+	    src_w == 0 || src_h == 0 || src_w > 8192U || src_h > 8192U ||
+	    !kms_ensure_dmabuf_scanout(g, k, dst_out))
+		return;
+
+	struct kms_dmabuf_slot *slot = &dst_out->dmabuf_slots[dst_out->dmabuf_next];
+	if (dst_out->drm_flip_pending)
+		kms_drain_drm_events_for(k, 50, dst_out);
+
+	struct vk_funcs *vk = &g->vk;
+	if (vk->CmdBlitImage == NULL)
+		return;
+
+	uint32_t vp_x = 0, vp_y = 0, vp_w = dst_out->dmabuf_w, vp_h = dst_out->dmabuf_h;
+	kms_compute_viewport(src_w, src_h, dst_out->dmabuf_w, dst_out->dmabuf_h,
+		&vp_x, &vp_y, &vp_w, &vp_h);
+
+	pthread_mutex_lock(&g->vk_lock);
+	VkCommandBuffer cb = NULL;
+	VkResult vr = guestd_vk_begin_reusable(g, &cb);
+	if (vr == VK_SUCCESS) {
+		struct VkImageMemoryBarrier imb;
+		memset(&imb, 0, sizeof(imb));
+		imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		imb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		imb.oldLayout = slot->initialized
+			? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+		imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		imb.image = slot->img;
+		imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		imb.subresourceRange.levelCount = 1;
+		imb.subresourceRange.layerCount = 1;
+		vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
+
+		if ((!slot->initialized || slot->border_dirty) &&
+		    (vp_x > 0 || vp_y > 0 || vp_w < dst_out->dmabuf_w || vp_h < dst_out->dmabuf_h) &&
+		    vk->CmdClearColorImage != NULL) {
+			union VkClearColorValue black;
+			memset(&black, 0, sizeof(black));
+			black.float32[3] = 1.0f;
+			struct VkImageSubresourceRange rng;
+			memset(&rng, 0, sizeof(rng));
+			rng.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			rng.levelCount = 1;
+			rng.layerCount = 1;
+			vk->CmdClearColorImage(cb, slot->img,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rng);
+			imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			imb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			imb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
+			slot->border_dirty = false;
+		}
+
+		bool exact_1x = (vp_x == 0 && vp_y == 0 && vp_w == src_w && vp_h == src_h);
+		bool exact_2x = (vp_w == src_w * 2U && vp_h == src_h * 2U);
+		int filter = (exact_1x || exact_2x) ? 0 : 1;
+		struct VkImageBlit sblit;
+		memset(&sblit, 0, sizeof(sblit));
+		sblit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		sblit.srcSubresource.layerCount = 1;
+		sblit.srcOffsets[1].x = (int32_t)src_w;
+		sblit.srcOffsets[1].y = (int32_t)src_h;
+		sblit.srcOffsets[1].z = 1;
+		sblit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		sblit.dstSubresource.layerCount = 1;
+		sblit.dstOffsets[0].x = (int32_t)vp_x;
+		sblit.dstOffsets[0].y = (int32_t)vp_y;
+		sblit.dstOffsets[1].x = (int32_t)(vp_x + vp_w);
+		sblit.dstOffsets[1].y = (int32_t)(vp_y + vp_h);
+		sblit.dstOffsets[1].z = 1;
+		vk->CmdBlitImage(cb, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			slot->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &sblit, filter);
+
+		imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		imb.dstAccessMask = 0;
+		imb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		imb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
+		vr = vk->EndCommandBuffer(cb);
+	}
+	if (vr == VK_SUCCESS)
+		vr = guestd_vk_submit_reusable(g);
+	pthread_mutex_unlock(&g->vk_lock);
+
+	if (vr == VK_SUCCESS) {
+		slot->initialized = true;
+		slot->dirty_full = false;
+		slot->dirty_valid = false;
+		if (kms_drm_flip_fb(k, dst_out, slot->fb_id, want_vsync))
+			dst_out->dmabuf_next = (dst_out->dmabuf_next + 1U) % KMS_DMABUF_SLOTS;
+	}
 }
 
 static void
@@ -2089,6 +2742,14 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 	struct kms_state *k = g->kms;
 	struct venus_cmd_kms_present_frame cmd = *cmd_in;
 	const uint8_t *ch0_shm = g->channels[0].shm_base;
+
+	if (cmd.output_id >= VENUS_KMS_MAX_OUTPUTS || !k->outputs[cmd.output_id].active) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+	struct kms_output *o = &k->outputs[cmd.output_id];
+	if (cmd.output_id > 0)
+		o->has_independent_client = true;
 
 	uint32_t dx = cmd.dirty_x;
 	uint32_t dy = cmd.dirty_y;
@@ -2111,46 +2772,51 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 	uint32_t crc = 0;
 	bool drm_flipped = false;
 
-	bool dmabuf_ready = (k->drm_active && cmd.output_id == 0 &&
+	bool dmabuf_ready = (k->drm_active &&
 	    (cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) == 0)
-		? kms_ensure_dmabuf_scanout(g, k) : false;
-	bool drm_ready = (!dmabuf_ready && k->drm_active && cmd.output_id == 0)
-		? kms_ensure_drm_scanout(k) : false;
+		? kms_ensure_dmabuf_scanout(g, k, o) : false;
+	bool drm_ready = (!dmabuf_ready && k->drm_active)
+		? kms_ensure_drm_scanout(k, o) : false;
 	bool want_readback_to_drm = (drm_ready && cmd.overlay_count > 0);
 
-	/*
-	 * Fallback direct 2D dumb-buffer scanout path when DMA-BUF zero-readback
-	 * is unavailable (e.g., software lavapipe or non-PRIME DRM drivers).
-	 */
 	if (!dmabuf_ready && drm_ready && cmd.overlay_count == 0 &&
 	    (cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) == 0) {
-		if (!k->scanout_initialized) {
+		if (!o->scanout_initialized) {
 			dx = 0; dy = 0;
 			dw = cmd.desktop_width;
 			dh = cmd.desktop_height;
 		}
 		const uint8_t *shm_src = ch0_shm + cmd.desktop_shm_offset;
-		drm_flipped = kms_blit_to_drm_fb(k, shm_src,
+		drm_flipped = kms_blit_to_drm_fb(k, o, shm_src,
 			cmd.desktop_width, cmd.desktop_height, cmd.desktop_stride,
 			dx, dy, dw, dh);
-		k->scanout_initialized = true;
-		k->vk_scanout_dirty = true;
-	} else if (kms_ensure_vk_targets(g, k, cmd.desktop_width, cmd.desktop_height)) {
+		o->scanout_initialized = true;
+		o->vk_scanout_dirty = true;
+
+		/* Auto-mirror 2D fallback to secondary outputs without independent clients */
+		if (cmd.output_id == 0) {
+			for (uint32_t j = 1; j < k->cfg.output_count && j < VENUS_KMS_MAX_OUTPUTS; j++) {
+				struct kms_output *mo = &k->outputs[j];
+				if (!mo->active || !mo->connected || mo->has_independent_client)
+					continue;
+				if (kms_ensure_drm_scanout(k, mo)) {
+					(void)kms_blit_to_drm_fb(k, mo, shm_src,
+						cmd.desktop_width, cmd.desktop_height, cmd.desktop_stride,
+						0, 0, cmd.desktop_width, cmd.desktop_height);
+				}
+			}
+		}
+	} else if (kms_ensure_vk_targets(g, k, o, cmd.desktop_width, cmd.desktop_height)) {
 		struct vk_funcs *vk = &g->vk;
 		struct kms_dmabuf_slot *flip_slot = dmabuf_ready
-			? &k->dmabuf_slots[k->dmabuf_next] : NULL;
-		/* If scanout image was just allocated or skipped by 2D fast path, upload full 2D desktop */
-		if (!k->scanout_initialized || k->vk_scanout_dirty) {
+			? &o->dmabuf_slots[o->dmabuf_next] : NULL;
+		if (!o->scanout_initialized || o->vk_scanout_dirty) {
 			dx = 0; dy = 0;
 			dw = cmd.desktop_width;
 			dh = cmd.desktop_height;
 			for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++)
-				kms_slot_mark_full(&k->dmabuf_slots[si]);
+				kms_slot_mark_full(&o->dmabuf_slots[si]);
 		}
-		/*
-		 * Copy dirty rect from BAR2 SHM -> staging buffer BEFORE waiting on
-		 * the previous frame's VBlank so the CPU copy overlaps VBlank for free.
-		 */
 		const uint8_t *shm_src = ch0_shm + cmd.desktop_shm_offset;
 		uint8_t *stg_dst = (uint8_t *)k->stg_ptr;
 		for (uint32_t y = 0; y < dh; y++) {
@@ -2158,22 +2824,17 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				shm_src + (size_t)(dy + y) * cmd.desktop_stride + (size_t)dx * 4U,
 				(size_t)dw * 4U);
 		}
-		/*
-		 * Wait for any in-flight page flip to finish BEFORE the GPU writes
-		 * into flip_slot so we never overwrite a buffer still being scanned out.
-		 */
-		if (flip_slot != NULL && k->drm_flip_pending)
-			kms_drain_drm_events(k, 50);
+		if (flip_slot != NULL && o->drm_flip_pending)
+			kms_drain_drm_events_for(k, 50, o);
 
-		/* Record updated desktop dirty rect across all scanout slots */
 		if (flip_slot != NULL) {
-			bool ov_geom_changed = (cmd.overlay_count != k->last_overlay_count);
+			bool ov_geom_changed = (cmd.overlay_count != o->last_overlay_count);
 			if (!ov_geom_changed) {
 				for (uint32_t oi = 0; oi < cmd.overlay_count; oi++) {
-					if (cmd.overlays[oi].dst_x != k->last_ov_x[oi] ||
-					    cmd.overlays[oi].dst_y != k->last_ov_y[oi] ||
-					    cmd.overlays[oi].dst_w != k->last_ov_w[oi] ||
-					    cmd.overlays[oi].dst_h != k->last_ov_h[oi]) {
+					if (cmd.overlays[oi].dst_x != o->last_ov_x[oi] ||
+					    cmd.overlays[oi].dst_y != o->last_ov_y[oi] ||
+					    cmd.overlays[oi].dst_w != o->last_ov_w[oi] ||
+					    cmd.overlays[oi].dst_h != o->last_ov_h[oi]) {
 						ov_geom_changed = true;
 						break;
 					}
@@ -2181,9 +2842,9 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			}
 			for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
 				if (ov_geom_changed) {
-					kms_slot_mark_full(&k->dmabuf_slots[si]);
+					kms_slot_mark_full(&o->dmabuf_slots[si]);
 				} else {
-					kms_slot_mark_dirty(&k->dmabuf_slots[si], dx, dy, dw, dh);
+					kms_slot_mark_dirty(&o->dmabuf_slots[si], dx, dy, dw, dh);
 					for (uint32_t oi = 0; oi < cmd.overlay_count; oi++) {
 						int64_t ox0 = (int64_t)cmd.overlays[oi].dst_x;
 						int64_t oy0 = (int64_t)cmd.overlays[oi].dst_y;
@@ -2196,19 +2857,19 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						if (oy1 > (int64_t)cmd.desktop_height)
 							oy1 = (int64_t)cmd.desktop_height;
 						if (ox0 < ox1 && oy0 < oy1) {
-							kms_slot_mark_dirty(&k->dmabuf_slots[si],
+							kms_slot_mark_dirty(&o->dmabuf_slots[si],
 								(uint32_t)ox0, (uint32_t)oy0,
 								(uint32_t)(ox1 - ox0), (uint32_t)(oy1 - oy0));
 						}
 					}
 				}
 			}
-			k->last_overlay_count = cmd.overlay_count;
+			o->last_overlay_count = cmd.overlay_count;
 			for (uint32_t oi = 0; oi < cmd.overlay_count && oi < VENUS_KMS_MAX_OVERLAYS; oi++) {
-				k->last_ov_x[oi] = cmd.overlays[oi].dst_x;
-				k->last_ov_y[oi] = cmd.overlays[oi].dst_y;
-				k->last_ov_w[oi] = cmd.overlays[oi].dst_w;
-				k->last_ov_h[oi] = cmd.overlays[oi].dst_h;
+				o->last_ov_x[oi] = cmd.overlays[oi].dst_x;
+				o->last_ov_y[oi] = cmd.overlays[oi].dst_y;
+				o->last_ov_w[oi] = cmd.overlays[oi].dst_w;
+				o->last_ov_h[oi] = cmd.overlays[oi].dst_h;
 			}
 		}
 
@@ -2228,26 +2889,24 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
 					1, &mb, 0, NULL, 0, NULL);
 			}
-			/* Transition scanout VRAM image -> TRANSFER_DST_OPTIMAL */
 			struct VkImageMemoryBarrier imb;
 			memset(&imb, 0, sizeof(imb));
 			imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 			imb.srcAccessMask = 0;
 			imb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			imb.oldLayout = k->scanout_initialized
+			imb.oldLayout = o->scanout_initialized
 				? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
 				: VK_IMAGE_LAYOUT_UNDEFINED;
 			imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 			imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			imb.image = k->scanout_img;
+			imb.image = o->scanout_img;
 			imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 			imb.subresourceRange.levelCount = 1;
 			imb.subresourceRange.layerCount = 1;
 			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 
-			/* 1. Upload dirty rect of 2D desktop SHM -> VRAM scanout image */
 			struct VkBufferImageCopy reg;
 			memset(&reg, 0, sizeof(reg));
 			reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2257,10 +2916,9 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			reg.imageExtent.width = dw;
 			reg.imageExtent.height = dh;
 			reg.imageExtent.depth = 1;
-			vk->CmdCopyBufferToImage(cb, k->stg_buf, k->scanout_img,
+			vk->CmdCopyBufferToImage(cb, k->stg_buf, o->scanout_img,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
-			/* 2. Composite VRAM-resident 3D swapchain overlays directly in GPU VRAM! */
 			if (vk->CmdBlitImage != NULL) {
 				for (uint32_t i = 0; i < cmd.overlay_count; i++) {
 					const struct venus_kms_overlay_rect *ov = &cmd.overlays[i];
@@ -2290,7 +2948,6 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 							copy_buf_off = sb->scanout_offset;
 							if (sb->scanout_shm_map != NULL &&
 							    sb->scanout_vk_buf_ptr != NULL) {
-								/* SHM fallback (e.g. llvmpipe TDD) */
 								const uint8_t *sp = (const uint8_t *)sb->scanout_shm_map
 									+ sb->scanout_offset;
 								uint8_t *dp = (uint8_t *)sb->scanout_vk_buf_ptr;
@@ -2350,7 +3007,6 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 							vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
 								VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
 						} else {
-							/* Zero-copy imported DMA-BUF VkImage from VA-API VPP */
 							oimb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
 							oimb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 							oimb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -2419,16 +3075,15 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 
 					int ov_filter = ((uint32_t)(dx1 - dx0) == (uint32_t)sx1 &&
 						(uint32_t)(dy1 - dy0) == (uint32_t)sy1)
-						? 0 /* VK_FILTER_NEAREST */ : 1 /* VK_FILTER_LINEAR */;
+						? 0 : 1;
 					vk->CmdBlitImage(cb, src_img,
 						src_img_layout,
-						k->scanout_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+						o->scanout_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 						1, &blit, ov_filter);
 					overlays_done++;
 				}
 			}
 
-			/* Transition scanout VRAM image -> TRANSFER_SRC_OPTIMAL */
 			memset(&imb, 0, sizeof(imb));
 			imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 			imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2437,23 +3092,17 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			imb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 			imb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			imb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			imb.image = k->scanout_img;
+			imb.image = o->scanout_img;
 			imb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 			imb.subresourceRange.levelCount = 1;
 			imb.subresourceRange.layerCount = 1;
 			vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 
-			/*
-			 * 3. Zero-Readback VRAM -> DMA-BUF scanout blit with GPU scaling:
-			 *    scales k->scanout_img directly onto the next double-buffered
-			 *    VRAM DMA-BUF scanout slot (nearest for crisp 1x/2x Retina,
-			 *    linear for fractional aspect-preserving resolutions).
-			 */
 			if (flip_slot != NULL && vk->CmdBlitImage != NULL) {
-				uint32_t vp_x = 0, vp_y = 0, vp_w = k->dmabuf_w, vp_h = k->dmabuf_h;
+				uint32_t vp_x = 0, vp_y = 0, vp_w = o->dmabuf_w, vp_h = o->dmabuf_h;
 				kms_compute_viewport(cmd.desktop_width, cmd.desktop_height,
-					k->dmabuf_w, k->dmabuf_h, &vp_x, &vp_y, &vp_w, &vp_h);
+					o->dmabuf_w, o->dmabuf_h, &vp_x, &vp_y, &vp_w, &vp_h);
 
 				memset(&imb, 0, sizeof(imb));
 				imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -2473,7 +3122,7 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 
 				if ((!flip_slot->initialized ||
 				     (flip_slot->border_dirty &&
-				      (vp_x > 0 || vp_y > 0 || vp_w < k->dmabuf_w || vp_h < k->dmabuf_h))) &&
+				      (vp_x > 0 || vp_y > 0 || vp_w < o->dmabuf_w || vp_h < o->dmabuf_h))) &&
 				    vk->CmdClearColorImage != NULL) {
 					union VkClearColorValue black;
 					memset(&black, 0, sizeof(black));
@@ -2485,7 +3134,6 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					rng.layerCount = 1;
 					vk->CmdClearColorImage(cb, flip_slot->img,
 						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rng);
-					/* Serialize clear before blit into same image (WAW hazard) */
 					memset(&imb, 0, sizeof(imb));
 					imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 					imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2505,7 +3153,7 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 
 				bool exact_1x = (vp_x == 0 && vp_y == 0 &&
 				    vp_w == cmd.desktop_width && vp_h == cmd.desktop_height &&
-				    vp_w == k->dmabuf_w && vp_h == k->dmabuf_h);
+				    vp_w == o->dmabuf_w && vp_h == o->dmabuf_h);
 				bool exact_2x = (vp_w == cmd.desktop_width * 2U &&
 				    vp_h == cmd.desktop_height * 2U);
 				uint32_t ux = 0, uy = 0;
@@ -2541,13 +3189,12 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					icopy.extent.width = uw;
 					icopy.extent.height = uh;
 					icopy.extent.depth = 1;
-					vk->CmdCopyImage(cb, k->scanout_img,
+					vk->CmdCopyImage(cb, o->scanout_img,
 						VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 						flip_slot->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 						1, &icopy);
 				} else {
-					int filter = (exact_1x || exact_2x)
-						? 0 /* VK_FILTER_NEAREST */ : 1 /* VK_FILTER_LINEAR */;
+					int filter = (exact_1x || exact_2x) ? 0 : 1;
 					struct VkImageBlit sblit;
 					memset(&sblit, 0, sizeof(sblit));
 					sblit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2575,13 +3222,12 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						sblit.dstOffsets[1].y = (int32_t)(vp_y + vp_h);
 						sblit.dstOffsets[1].z = 1;
 					}
-					vk->CmdBlitImage(cb, k->scanout_img,
+					vk->CmdBlitImage(cb, o->scanout_img,
 						VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 						flip_slot->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 						1, &sblit, filter);
 				}
 
-				/* Flush GPU writes into GENERAL layout for display engine DMA */
 				memset(&imb, 0, sizeof(imb));
 				imb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 				imb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2598,7 +3244,6 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &imb);
 			}
 
-			/* Optional verification readback or DRM dumb-buffer scanout transfer */
 			if ((cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) != 0 ||
 			    want_readback_to_drm) {
 				struct VkBufferImageCopy rb;
@@ -2608,7 +3253,7 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				rb.imageExtent.width = cmd.desktop_width;
 				rb.imageExtent.height = cmd.desktop_height;
 				rb.imageExtent.depth = 1;
-				vk->CmdCopyImageToBuffer(cb, k->scanout_img,
+				vk->CmdCopyImageToBuffer(cb, o->scanout_img,
 					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 					k->stg_buf, 1, &rb);
 			}
@@ -2619,29 +3264,44 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 		pthread_mutex_unlock(&g->vk_lock);
 
 		if (vr == VK_SUCCESS) {
-			k->scanout_initialized = true;
-			k->vk_scanout_dirty = false;
+			o->scanout_initialized = true;
+			o->vk_scanout_dirty = false;
 			used_gpu = 1U;
 			if (flip_slot != NULL) {
 				flip_slot->initialized = true;
 				flip_slot->dirty_full = false;
 				flip_slot->dirty_valid = false;
 				bool want_vsync = (cmd.flags & VENUS_KMS_PRESENT_VSYNC) != 0;
-				drm_flipped = kms_drm_flip_fb(k, flip_slot->fb_id, want_vsync);
+				drm_flipped = kms_drm_flip_fb(k, o, flip_slot->fb_id, want_vsync);
 				if (drm_flipped) {
-					k->dmabuf_next = (k->dmabuf_next + 1U) % KMS_DMABUF_SLOTS;
+					o->dmabuf_next = (o->dmabuf_next + 1U) % KMS_DMABUF_SLOTS;
 				} else {
-					fprintf(stderr, "venus_guestd: DMA-BUF page flip failed; switching to dumb-buffer fallback\n");
-					kms_destroy_dmabuf_scanout(g, k);
-					k->dmabuf_failed = true;
-					k->vk_scanout_dirty = true;
+					fprintf(stderr, "venus_guestd: DMA-BUF page flip failed on out[%u]; using dumb-buffer fallback\n",
+						o->output_id);
+					kms_destroy_output_dmabuf(g, k, o);
+					o->dmabuf_failed = true;
+					o->vk_scanout_dirty = true;
 				}
-			} else if (want_readback_to_drm && k->stg_ptr != NULL && k->drm_fb_ptr != NULL) {
-				drm_flipped = kms_blit_to_drm_fb(k, (const uint8_t *)k->stg_ptr,
+			} else if (want_readback_to_drm && k->stg_ptr != NULL && o->drm_fb_ptr != NULL) {
+				drm_flipped = kms_blit_to_drm_fb(k, o, (const uint8_t *)k->stg_ptr,
 					cmd.desktop_width, cmd.desktop_height,
 					cmd.desktop_width * 4U,
 					0, 0, cmd.desktop_width, cmd.desktop_height);
 			}
+
+			/* Auto-mirror composited VRAM image to secondary DRM outputs */
+			if (cmd.output_id == 0 && k->drm_active &&
+			    (cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) == 0) {
+				bool want_vsync = (cmd.flags & VENUS_KMS_PRESENT_VSYNC) != 0;
+				for (uint32_t j = 1; j < k->cfg.output_count && j < VENUS_KMS_MAX_OUTPUTS; j++) {
+					struct kms_output *mo = &k->outputs[j];
+					if (!mo->active || !mo->connected || mo->has_independent_client)
+						continue;
+					kms_mirror_vk_to_output(g, k, o->scanout_img,
+						cmd.desktop_width, cmd.desktop_height, mo, want_vsync);
+				}
+			}
+
 			if ((cmd.flags & VENUS_KMS_PRESENT_READBACK_CRC) != 0) {
 				VkDeviceSize fb_bytes = (VkDeviceSize)cmd.desktop_width
 					* (VkDeviceSize)cmd.desktop_height * 4ULL;
@@ -2667,7 +3327,7 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 
 	rsp.frame_seq = cmd.frame_seq;
 	rsp.composite_time_ns = (t1 >= t0) ? (t1 - t0) : 0;
-	rsp.vblank_time_ns = (k->last_vblank_ns != 0) ? k->last_vblank_ns : t1;
+	rsp.vblank_time_ns = (o->last_vblank_ns != 0) ? o->last_vblank_ns : t1;
 	rsp.composited_crc32 = crc;
 	rsp.overlays_composited = overlays_done;
 	rsp.used_vram_gpu = used_gpu;
@@ -2699,6 +3359,8 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 	uint64_t row_bytes = (uint64_t)cmd.desktop_width * 4ULL;
 	uint64_t total_shm = (uint64_t)cmd.desktop_stride * (uint64_t)cmd.desktop_height;
 	if (cmd.output_id >= k->cfg.output_count ||
+	    cmd.output_id >= VENUS_KMS_MAX_OUTPUTS ||
+	    !k->outputs[cmd.output_id].active ||
 	    cmd.desktop_width == 0 || cmd.desktop_height == 0 ||
 	    cmd.desktop_width > 8192U || cmd.desktop_height > 8192U ||
 	    (uint64_t)cmd.desktop_stride < row_bytes ||
@@ -2708,14 +3370,6 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 		return;
 	}
 
-	/*
-	 * Offload standard 2D presents and Mode-B scanout-token overlays (whose
-	 * scanout Vk objects are synchronized via g->vk_lock + wait_idle on
-	 * teardown) onto the dedicated KMS worker thread so 60 Hz VBlank waits
-	 * never stall 3D client channels (ch1..ch15). Legacy SRC_VRAM_VK overlays
-	 * access cross-channel rvk state on the main thread, so drain the worker
-	 * first before running synchronously to avoid racing on kms_state.
-	 */
 	bool can_offload = true;
 	for (uint32_t i = 0; i < cmd.overlay_count; i++) {
 		if ((cmd.overlays[i].flags & VENUS_KMS_OVERLAY_SRC_VRAM_VK) != 0) {
@@ -2744,22 +3398,28 @@ guestd_handle_power_state(struct guestd_state *g, const struct venus_msg_header 
 	struct venus_cmd_power_state cmd;
 	memcpy(&cmd, payload, sizeof(cmd));
 
+	struct kms_state *k = g->kms;
 	uint64_t t0 = monotonic_ns();
 	if (cmd.command == VENUS_POWER_CMD_SUSPEND) {
-		if (g->kms->drm_flip_pending)
-			kms_drain_drm_events(g->kms, 25);
+		if (kms_drm_flip_pending(k))
+			kms_drain_drm_events(k, 25);
 		if (g->vk_ready && g->vk.DeviceWaitIdle != NULL)
 			g->vk.DeviceWaitIdle(g->vk_device);
-		g->kms->suspended = true;
+		k->suspended = true;
 	} else if (cmd.command == VENUS_POWER_CMD_RESUME) {
-		g->kms->suspended = false;
-		g->kms->scanout_initialized = false;
-		g->kms->vk_scanout_dirty = true;
-		g->kms->drm_atomic_modeset_done = false;
-		g->kms->drm_crtc_set = false;
-		for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
-			g->kms->dmabuf_slots[si].border_dirty = true;
-			kms_slot_mark_full(&g->kms->dmabuf_slots[si]);
+		k->suspended = false;
+		for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++) {
+			struct kms_output *o = &k->outputs[oi];
+			if (!o->active)
+				continue;
+			o->scanout_initialized = false;
+			o->vk_scanout_dirty = true;
+			o->drm_atomic_modeset_done = false;
+			o->drm_crtc_set = false;
+			for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
+				o->dmabuf_slots[si].border_dirty = true;
+				kms_slot_mark_full(&o->dmabuf_slots[si]);
+			}
 		}
 	} else if (cmd.command != VENUS_POWER_CMD_QUERY) {
 		send_generic_reply(g, req, VENUS_ERR_INVALID);
@@ -2781,7 +3441,7 @@ guestd_handle_power_state(struct guestd_state *g, const struct venus_msg_header 
 	rsp_hdr.request_id = req->request_id;
 	rsp_hdr.ctx_id = req->ctx_id;
 	rsp_hdr.status = VENUS_OK;
-	rsp.suspended = g->kms->suspended ? 1U : 0U;
+	rsp.suspended = k->suspended ? 1U : 0U;
 	rsp.active_contexts = active_ctxs;
 	rsp.transition_ns = (t1 >= t0) ? (t1 - t0) : 0;
 	guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));

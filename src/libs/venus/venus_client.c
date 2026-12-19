@@ -62,6 +62,7 @@ struct venus_client {
 	uint32_t next_ctx_id;
 	uint32_t next_resource_id;
 	uint64_t highest_fence;
+	VENUS_ATOMIC(uint64_t) last_hotplug_seq;
 	uint64_t bounce_offset;
 	uint64_t bounce_size;
 };
@@ -334,6 +335,15 @@ venus_wait_reply_locked(struct venus_client *c, uint64_t request_id,
 				memcpy(&evt, scratch, sizeof(evt));
 				if (evt.fence_id > c->highest_fence)
 					c->highest_fence = evt.fence_id;
+				continue;
+			}
+			if (hdr.opcode == VENUS_EVT_KMS_HOTPLUG &&
+			    hdr.payload_size >= sizeof(struct venus_evt_kms_hotplug)) {
+				struct venus_evt_kms_hotplug evt;
+				memcpy(&evt, scratch, sizeof(evt));
+				uint64_t prev = venus_atomic_load_acq(&c->last_hotplug_seq);
+				if (evt.hotplug_seq > prev)
+					venus_atomic_store_rel(&c->last_hotplug_seq, evt.hotplug_seq);
 				continue;
 			}
 			if (hdr.opcode == VENUS_EVT_GUEST_SHUTDOWN)
@@ -1266,6 +1276,13 @@ venus_client_wait_fence(struct venus_client *c, uint64_t fence_id,
 				memcpy(&evt, scratch, sizeof(evt));
 				if (evt.fence_id > c->highest_fence)
 					c->highest_fence = evt.fence_id;
+			} else if (hdr.opcode == VENUS_EVT_KMS_HOTPLUG &&
+			    hdr.payload_size >= sizeof(struct venus_evt_kms_hotplug)) {
+				struct venus_evt_kms_hotplug evt;
+				memcpy(&evt, scratch, sizeof(evt));
+				uint64_t prev = venus_atomic_load_acq(&c->last_hotplug_seq);
+				if (evt.hotplug_seq > prev)
+					venus_atomic_store_rel(&c->last_hotplug_seq, evt.hotplug_seq);
 			} else if (hdr.opcode == VENUS_EVT_GUEST_SHUTDOWN) {
 				venus_client_unlock(c);
 				return VENUS_ERR_PIPE;
@@ -1541,6 +1558,137 @@ venus_client_power_state(struct venus_client *c, uint32_t command,
 	}
 	if (rc == 0 && out_rsp != NULL)
 		*out_rsp = rsp;
+	venus_client_unlock(c);
+	return rc;
+}
+
+
+uint64_t
+venus_client_kms_hotplug_seq(const struct venus_client *c)
+{
+	if (c == NULL || c->hdr == NULL)
+		return 0;
+	uint64_t shm_seq = venus_atomic_load_acq(&c->hdr->kms_hotplug_seq);
+	uint64_t evt_seq = venus_atomic_load_acq(&c->last_hotplug_seq);
+	return (shm_seq > evt_seq) ? shm_seq : evt_seq;
+}
+
+
+int
+venus_client_kms_wait_hotplug(struct venus_client *c, uint64_t after_seq,
+	uint32_t timeout_ms, uint64_t *out_seq)
+{
+	if (c == NULL || c->hdr == NULL || c->ctrl_fd < 0)
+		return VENUS_ERR_INVALID;
+
+	uint64_t seq = venus_client_kms_hotplug_seq(c);
+	if (seq > after_seq) {
+		if (out_seq != NULL)
+			*out_seq = seq;
+		return VENUS_OK;
+	}
+
+	uint64_t deadline = venus_monotonic_ms() + timeout_ms;
+	for (;;) {
+		uint32_t gstat = venus_atomic_load_acq(&c->hdr->guest_status);
+		if ((gstat & (VENUS_STATUS_GUEST_BLANKED | VENUS_STATUS_ERROR)) != 0)
+			return VENUS_ERR_PIPE;
+
+		seq = venus_client_kms_hotplug_seq(c);
+		if (seq > after_seq) {
+			if (out_seq != NULL)
+				*out_seq = seq;
+			return VENUS_OK;
+		}
+
+		uint64_t now = venus_monotonic_ms();
+		if (now >= deadline)
+			return VENUS_ERR_TIMEDOUT;
+		uint64_t rem = deadline - now;
+		int wait_ms = (rem > 25ULL) ? 25 : (int)rem;
+
+		struct pollfd pfd;
+		pfd.fd = c->ctrl_fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		int prc = poll(&pfd, 1, wait_ms);
+		if (prc < 0) {
+			if (errno == EINTR)
+				continue;
+			return venus_from_errno(errno);
+		}
+		if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+			return VENUS_ERR_PIPE;
+
+		/*
+		 * If the channel is idle (trylock succeeds), drain any pending
+		 * async events on G2H so the ring cannot fill up when the host
+		 * is otherwise idle.
+		 */
+		if (prc > 0 && (pfd.revents & POLLIN) != 0 &&
+		    pthread_mutex_trylock(&c->lock) == 0) {
+			struct venus_ctrl_msg dummy;
+			while (recv(c->ctrl_fd, &dummy, sizeof(dummy),
+				MSG_DONTWAIT) > 0) {
+			}
+			uint8_t scratch[64];
+			for (int i = 0; i < 8; i++) {
+				struct venus_msg_header hdr;
+				int rc = venus_ring_pop(&c->g2h, &hdr, scratch,
+					sizeof(scratch));
+				if (rc != 0)
+					break;
+				if (hdr.opcode == VENUS_EVT_KMS_HOTPLUG &&
+				    hdr.payload_size >= sizeof(struct venus_evt_kms_hotplug)) {
+					struct venus_evt_kms_hotplug evt;
+					memcpy(&evt, scratch, sizeof(evt));
+					uint64_t prev = venus_atomic_load_acq(
+						&c->last_hotplug_seq);
+					if (evt.hotplug_seq > prev) {
+						venus_atomic_store_rel(
+							&c->last_hotplug_seq,
+							evt.hotplug_seq);
+					}
+				} else if (hdr.opcode == VENUS_EVT_FENCE_SIGNAL &&
+				    hdr.payload_size >= sizeof(struct venus_evt_fence_signal)) {
+					struct venus_evt_fence_signal evt;
+					memcpy(&evt, scratch, sizeof(evt));
+					if (evt.fence_id > c->highest_fence)
+						c->highest_fence = evt.fence_id;
+				} else if (hdr.opcode == VENUS_EVT_GUEST_SHUTDOWN) {
+					venus_client_unlock(c);
+					return VENUS_ERR_PIPE;
+				}
+			}
+			venus_client_unlock(c);
+		}
+	}
+}
+
+
+int
+venus_client_kms_hotplug_test(struct venus_client *c,
+	const struct venus_cmd_kms_hotplug_test *cmd)
+{
+	struct venus_msg_header hdr;
+	int rc;
+
+	if (c == NULL || cmd == NULL)
+		return VENUS_ERR_INVALID;
+
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_KMS_HOTPLUG_TEST;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+
+	rc = venus_push_h2g_blocking(c, &hdr, cmd, sizeof(*cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
 	venus_client_unlock(c);
 	return rc;
 }

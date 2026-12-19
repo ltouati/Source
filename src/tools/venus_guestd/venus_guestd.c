@@ -3175,7 +3175,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			rsp.server_features = VENUS_FEAT_BLOB_ZERO_COPY
 				| VENUS_FEAT_TIMELINE_FENCE | VENUS_FEAT_PRESENT_BLIT
 				| VENUS_FEAT_KMS_DISPLAY | VENUS_FEAT_SUSPEND_RESUME
-				| VENUS_FEAT_MULTI_CLIENT;
+				| VENUS_FEAT_MULTI_CLIENT | VENUS_FEAT_KMS_HOTPLUG;
 
 			if (g->virgl.active)
 				rsp.server_features |= VENUS_FEAT_VIRGL_VENUS;
@@ -4000,6 +4000,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				break;
 			}
 			guestd_handle_kms_set_cursor(g, req, payload);
+			break;
+
+		case VENUS_CMD_KMS_HOTPLUG_TEST:
+			if ((g->channels[g->active_ch].flags & VENUS_CHAN_FLAG_KMS) == 0) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
+			guestd_handle_kms_hotplug_test(g, req, payload);
 			break;
 
 		case VENUS_CMD_VIDEO_QUERY_CAPS:
@@ -5067,8 +5075,8 @@ run_event_loop(struct guestd_state *g)
 		if (g->loopback) {
 			poll_loopback_ctrl(g, 10);
 		} else if (g->bar2_has_irq && g->bar2_fd >= 0) {
-			struct pollfd pfds[3 + VENUS_MAX_CHANNELS];
-			uint32_t vctx_ids[3 + VENUS_MAX_CHANNELS];
+			struct pollfd pfds[4 + VENUS_MAX_CHANNELS];
+			uint32_t vctx_ids[4 + VENUS_MAX_CHANNELS];
 			nfds_t nfds = 1;
 			pfds[0].fd = g->bar2_fd;
 			pfds[0].events = POLLIN;
@@ -5096,9 +5104,21 @@ run_event_loop(struct guestd_state *g)
 					nfds++;
 				}
 			}
+			int uevent_idx = -1;
+			if (g->kms != NULL) {
+				int ufd = kms_uevent_fd(g->kms);
+				if (ufd >= 0) {
+					uevent_idx = (int)nfds;
+					pfds[nfds].fd = ufd;
+					pfds[nfds].events = POLLIN;
+					pfds[nfds].revents = 0;
+					vctx_ids[nfds] = 0;
+					nfds++;
+				}
+			}
 			nfds_t virgl_start = nfds;
 			if (g->virgl.active) {
-				for (size_t i = 0; i < GUESTD_MAX_CONTEXTS && nfds < (3 + VENUS_MAX_CHANNELS); i++) {
+				for (size_t i = 0; i < GUESTD_MAX_CONTEXTS && nfds < (4 + VENUS_MAX_CHANNELS); i++) {
 					if (g->contexts[i].in_use && g->contexts[i].use_virgl &&
 					    g->contexts[i].virgl_poll_fd >= 0) {
 						pfds[nfds].fd = g->contexts[i].virgl_poll_fd;
@@ -5122,6 +5142,10 @@ run_event_loop(struct guestd_state *g)
 				if (drm_idx >= 0 && (pfds[drm_idx].revents & POLLIN) != 0 &&
 				    !guestd_kms_worker_is_busy(g))
 					kms_drain_drm_events(g->kms, 0);
+				if (uevent_idx >= 0 && (pfds[uevent_idx].revents & POLLIN) != 0) {
+					if (kms_drain_uevents(g->kms))
+						guestd_kms_handle_hotplug(g);
+				}
 				for (nfds_t vi = virgl_start; vi < nfds; vi++) {
 					if ((pfds[vi].revents & POLLNVAL) != 0) {
 						for (size_t ci = 0; ci < GUESTD_MAX_CONTEXTS; ci++) {
@@ -5139,6 +5163,8 @@ run_event_loop(struct guestd_state *g)
 			if (!guestd_kms_worker_is_busy(g) && g->kms != NULL &&
 			    kms_drm_flip_pending(g->kms))
 				kms_drain_drm_events(g->kms, 0);
+			if (g->kms != NULL && kms_drain_uevents(g->kms))
+				guestd_kms_handle_hotplug(g);
 			usleep(4000);
 		}
 		guestd_set_all_waiting(g, 0U);

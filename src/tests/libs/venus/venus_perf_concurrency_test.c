@@ -1653,6 +1653,301 @@ test_video_bridge_real_h264_decode_and_mode_b_scanout(const char *guestd_path)
 }
 
 
+struct hotplug_wait_ctx {
+	struct venus_client *client;
+	uint64_t after_seq;
+	uint32_t timeout_ms;
+	int rc;
+	uint64_t got_seq;
+};
+
+static void *
+hotplug_wait_thread(void *arg)
+{
+	struct hotplug_wait_ctx *ctx = (struct hotplug_wait_ctx *)arg;
+	ctx->rc = venus_client_kms_wait_hotplug(ctx->client, ctx->after_seq,
+		ctx->timeout_ms, &ctx->got_seq);
+	return NULL;
+}
+
+static int
+test_kms_multi_output_and_live_hotplug(const char *guestd_path)
+{
+	printf("[TEST 15] Phase 3A Multi-Output KMS & Live Hotplug (add/modes/presents/cursors/unplug)...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t15_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	CHECK(pid > 0, "spawn guestd");
+
+	struct venus_client *kms = NULL;
+	CHECK(venus_client_connect_ex(sock, "t15_kms", VENUS_CHAN_CLASS_KMS_REALTIME,
+		&kms) == 0, "connect kms");
+
+	const struct venus_rsp_hello *hi = venus_client_info(kms);
+	CHECK(hi != NULL && (hi->server_features & VENUS_FEAT_KMS_HOTPLUG) != 0,
+		"VENUS_FEAT_KMS_HOTPLUG advertised");
+	CHECK(venus_client_kms_hotplug_seq(kms) == 0, "initial hotplug_seq == 0");
+
+	struct venus_rsp_kms_get_config cfg;
+	CHECK(venus_client_kms_get_config(kms, &cfg) == 0 && cfg.output_count == 1,
+		"initial config has 1 output");
+
+	uint32_t ctx = 0;
+	CHECK(venus_client_ctx_create(kms, VENUS_CAPSET_ID_VENUS, "kms", &ctx) == 0, "kms ctx");
+
+	/* Spawn concurrent watcher thread waiting for hotplug seq > 0 */
+	struct hotplug_wait_ctx wctx;
+	memset(&wctx, 0, sizeof(wctx));
+	wctx.client = kms;
+	wctx.after_seq = 0;
+	wctx.timeout_ms = 3000;
+	pthread_t wtid;
+	CHECK(pthread_create(&wtid, NULL, hotplug_wait_thread, &wctx) == 0, "spawn hotplug waiter");
+	usleep(20000);
+
+	/* Hotplug a 2nd monitor: 2560x1440 @ 120Hz with VRR */
+	struct venus_cmd_kms_hotplug_test hcmd;
+	memset(&hcmd, 0, sizeof(hcmd));
+	hcmd.action = VENUS_KMS_HOTPLUG_TEST_ADD;
+	hcmd.width = 2560;
+	hcmd.height = 1440;
+	hcmd.refresh_mhz = 120000;
+	hcmd.flags = VENUS_KMS_OUT_VRR_CAPABLE;
+	CHECK(venus_client_kms_hotplug_test(kms, &hcmd) == 0, "hotplug add output 1");
+
+	pthread_join(wtid, NULL);
+	CHECK(wctx.rc == 0 && wctx.got_seq == 1, "hotplug waiter woke with seq == 1");
+	CHECK(venus_client_kms_hotplug_seq(kms) == 1, "atomic hotplug_seq == 1");
+
+	CHECK(venus_client_kms_get_config(kms, &cfg) == 0 && cfg.output_count == 2,
+		"config refreshed to 2 outputs");
+	CHECK(cfg.outputs[1].current_mode.width == 2560 &&
+		cfg.outputs[1].current_mode.height == 1440 &&
+		cfg.outputs[1].current_mode.refresh_mhz == 120000 &&
+		(cfg.outputs[1].flags & VENUS_KMS_OUT_VRR_CAPABLE) != 0,
+		"output 1 mode & VRR_CAPABLE match");
+
+	/* Set independent modes on output 0 (320x240) and output 1 (400x300 + VRR) */
+	struct venus_cmd_kms_set_mode m0, m1;
+	memset(&m0, 0, sizeof(m0));
+	m0.output_id = 0;
+	m0.width = 320;
+	m0.height = 240;
+	m0.refresh_mhz = 60000;
+	m0.vrr_enable = 0xFFFFFFFFU;
+	CHECK(venus_client_kms_set_mode(kms, &m0) == 0, "set_mode output 0 (320x240)");
+
+	memset(&m1, 0, sizeof(m1));
+	m1.output_id = 1;
+	m1.width = 400;
+	m1.height = 300;
+	m1.refresh_mhz = 120000;
+	m1.vrr_enable = 1U;
+	CHECK(venus_client_kms_set_mode(kms, &m1) == 0, "set_mode output 1 (400x300 VRR)");
+
+	CHECK(venus_client_kms_get_config(kms, &cfg) == 0, "re-fetch config after independent modes");
+	CHECK(cfg.outputs[0].current_mode.width == 320 && cfg.outputs[0].current_mode.height == 240 &&
+		cfg.outputs[1].current_mode.width == 400 && cfg.outputs[1].current_mode.height == 300 &&
+		(cfg.outputs[1].flags & VENUS_KMS_OUT_VRR_ENABLED) != 0 &&
+		(cfg.outputs[0].flags & VENUS_KMS_OUT_VRR_ENABLED) == 0,
+		"outputs 0 and 1 retain independent mode and VRR state");
+
+	/* Allocate two distinct desktop blobs + cursor blob and present independently */
+	struct venus_blob fb0, fb1, cur_blob;
+	memset(&fb0, 0, sizeof(fb0));
+	memset(&fb1, 0, sizeof(fb1));
+	memset(&cur_blob, 0, sizeof(cur_blob));
+	CHECK(venus_client_blob_create(kms, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 320ULL * 240ULL * 4ULL, &fb0) == 0, "fb0");
+	CHECK(venus_client_blob_create(kms, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 400ULL * 300ULL * 4ULL, &fb1) == 0, "fb1");
+	CHECK(venus_client_blob_create(kms, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 64ULL * 64ULL * 4ULL, &cur_blob) == 0, "cur");
+
+	uint32_t *p0 = (uint32_t *)fb0.host_ptr;
+	for (uint32_t i = 0; i < 320U * 240U; i++)
+		p0[i] = 0xFF112233U;
+	uint32_t *p1 = (uint32_t *)fb1.host_ptr;
+	for (uint32_t i = 0; i < 400U * 300U; i++)
+		p1[i] = 0xFF44CC55U;
+	uint32_t expected_crc0 = venus_crc32(fb0.host_ptr, 320U * 240U * 4U);
+	uint32_t expected_crc1 = venus_crc32(fb1.host_ptr, 400U * 300U * 4U);
+	memset(cur_blob.host_ptr, 0xFF, 16U * 16U * 4U);
+
+	struct venus_cmd_kms_present_frame pf;
+	struct venus_rsp_kms_present_frame pr0, pr1;
+	memset(&pf, 0, sizeof(pf));
+	pf.output_id = 0;
+	pf.flags = VENUS_KMS_PRESENT_READBACK_CRC;
+	pf.desktop_resource_id = fb0.resource_id;
+	pf.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pf.desktop_shm_offset = fb0.shm_offset;
+	pf.desktop_width = 320;
+	pf.desktop_height = 240;
+	pf.desktop_stride = 320 * 4;
+	pf.frame_seq = 1;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr0) == 0, "present output 0");
+
+	memset(&pf, 0, sizeof(pf));
+	pf.output_id = 1;
+	pf.flags = VENUS_KMS_PRESENT_READBACK_CRC;
+	pf.desktop_resource_id = fb1.resource_id;
+	pf.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pf.desktop_shm_offset = fb1.shm_offset;
+	pf.desktop_width = 400;
+	pf.desktop_height = 300;
+	pf.desktop_stride = 400 * 4;
+	pf.frame_seq = 2;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr1) == 0, "present output 1");
+
+	if (pr0.used_vram_gpu && pr1.used_vram_gpu) {
+		CHECK(pr0.composited_crc32 == expected_crc0 &&
+			pr1.composited_crc32 == expected_crc1 &&
+			pr0.composited_crc32 != pr1.composited_crc32,
+			"independent per-output VRAM scanouts match exact CRCs");
+	}
+
+	/* Independent hardware cursors on both outputs */
+	struct venus_cmd_kms_set_cursor cur;
+	memset(&cur, 0, sizeof(cur));
+	cur.output_id = 0;
+	cur.visible = 1;
+	cur.x = 50;
+	cur.y = 60;
+	cur.width = 16;
+	cur.height = 16;
+	cur.cursor_resource_id = cur_blob.resource_id;
+	cur.cursor_shm_offset = cur_blob.shm_offset;
+	CHECK(venus_client_kms_set_cursor(kms, &cur) == 0, "set cursor output 0");
+	cur.output_id = 1;
+	cur.x = 120;
+	cur.y = 140;
+	CHECK(venus_client_kms_set_cursor(kms, &cur) == 0, "set cursor output 1");
+
+	/* Unplug output 1 and verify hotplug_seq bumps + stale output_id=1 rejected */
+	memset(&hcmd, 0, sizeof(hcmd));
+	hcmd.action = VENUS_KMS_HOTPLUG_TEST_REMOVE;
+	hcmd.output_id = 1;
+	CHECK(venus_client_kms_hotplug_test(kms, &hcmd) == 0, "hotplug remove output 1");
+
+	uint64_t seq2 = 0;
+	CHECK(venus_client_kms_wait_hotplug(kms, 1, 2000, &seq2) == 0 && seq2 == 2,
+		"wait_hotplug observes seq == 2 after unplug");
+	CHECK(venus_client_kms_get_config(kms, &cfg) == 0 && cfg.output_count == 1,
+		"config back to 1 output after unplug");
+
+	/* Stale output_id = 1 commands must be rejected cleanly */
+	CHECK(venus_client_kms_set_mode(kms, &m1) == VENUS_ERR_INVALID,
+		"stale set_mode on unplugged output 1 rejected");
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr1) == VENUS_ERR_INVALID,
+		"stale present_frame on unplugged output 1 rejected");
+	CHECK(venus_client_kms_set_cursor(kms, &cur) == VENUS_ERR_INVALID,
+		"stale set_cursor on unplugged output 1 rejected");
+
+	/* Output 0 must survive unplug untouched */
+	memset(&pf, 0, sizeof(pf));
+	pf.output_id = 0;
+	pf.flags = VENUS_KMS_PRESENT_READBACK_CRC;
+	pf.desktop_resource_id = fb0.resource_id;
+	pf.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pf.desktop_shm_offset = fb0.shm_offset;
+	pf.desktop_width = 320;
+	pf.desktop_height = 240;
+	pf.desktop_stride = 320 * 4;
+	pf.frame_seq = 3;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr0) == 0,
+		"output 0 still presents cleanly after output 1 unplug");
+	if (pr0.used_vram_gpu) {
+		CHECK(pr0.composited_crc32 == expected_crc0,
+			"output 0 CRC intact after unplug");
+	}
+
+	CHECK(venus_client_blob_destroy(kms, ctx, &cur_blob) == 0, "cur destroy");
+	CHECK(venus_client_blob_destroy(kms, ctx, &fb1) == 0, "fb1 destroy");
+	CHECK(venus_client_blob_destroy(kms, ctx, &fb0) == 0, "fb0 destroy");
+	CHECK(venus_client_ctx_destroy(kms, ctx) == 0, "ctx destroy");
+	venus_client_disconnect(kms);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Multi-output KMS & live hotplug verified (add, independent modes/presents/cursors, unplug)\n");
+	return 0;
+}
+
+static int
+test_kms_hotplug_security_and_bounds(const char *guestd_path)
+{
+	printf("[TEST 16] Phase 3A Hotplug Security, Privilege Isolation & Bounds...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t16_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", NULL);
+	CHECK(pid > 0, "spawn guestd");
+
+	struct venus_client *kms = NULL, *unpriv = NULL;
+	CHECK(venus_client_connect_ex(sock, "t16_kms", VENUS_CHAN_CLASS_KMS_REALTIME,
+		&kms) == 0, "connect kms");
+	CHECK(venus_client_connect(sock, "t16_unpriv", &unpriv) == 0, "connect unpriv");
+
+	/* Unprivileged CLIENT_NORMAL must be rejected on KMS_HOTPLUG_TEST */
+	struct venus_cmd_kms_hotplug_test hcmd;
+	memset(&hcmd, 0, sizeof(hcmd));
+	hcmd.action = VENUS_KMS_HOTPLUG_TEST_ADD;
+	hcmd.width = 1920;
+	hcmd.height = 1080;
+	CHECK(venus_client_kms_hotplug_test(unpriv, &hcmd) == VENUS_ERR_PERM,
+		"unprivileged client rejected on VENUS_CMD_KMS_HOTPLUG_TEST");
+	CHECK(venus_client_kms_hotplug_seq(kms) == 0,
+		"rejected unpriv hotplug did not bump hotplug_seq");
+
+	/* Bounds checks: removing output 0, out-of-range output_id, exceeding MAX_OUTPUTS */
+	hcmd.action = VENUS_KMS_HOTPLUG_TEST_REMOVE;
+	hcmd.output_id = 0;
+	CHECK(venus_client_kms_hotplug_test(kms, &hcmd) == VENUS_ERR_INVALID,
+		"removing primary output 0 rejected");
+	hcmd.output_id = 0xFFFFFFFFU;
+	CHECK(venus_client_kms_hotplug_test(kms, &hcmd) == VENUS_ERR_INVALID,
+		"removing UINT32_MAX output rejected");
+
+	hcmd.action = VENUS_KMS_HOTPLUG_TEST_ADD;
+	for (uint32_t i = 1; i < VENUS_KMS_MAX_OUTPUTS; i++) {
+		CHECK(venus_client_kms_hotplug_test(kms, &hcmd) == 0,
+			"add output up to VENUS_KMS_MAX_OUTPUTS");
+	}
+	CHECK(venus_client_kms_hotplug_test(kms, &hcmd) == VENUS_ERR_NOSPC,
+		"exceeding VENUS_KMS_MAX_OUTPUTS rejected with NOSPC");
+
+	/* Out-of-bounds set_mode & unknown hotplug action */
+	struct venus_cmd_kms_set_mode bad_mode;
+	memset(&bad_mode, 0, sizeof(bad_mode));
+	bad_mode.output_id = VENUS_KMS_MAX_OUTPUTS;
+	bad_mode.width = 1280;
+	bad_mode.height = 720;
+	CHECK(venus_client_kms_set_mode(kms, &bad_mode) == VENUS_ERR_INVALID,
+		"set_mode output_id == MAX_OUTPUTS rejected");
+	bad_mode.output_id = 0xFFFFFFFFU;
+	CHECK(venus_client_kms_set_mode(kms, &bad_mode) == VENUS_ERR_INVALID,
+		"set_mode output_id == UINT32_MAX rejected");
+
+	hcmd.action = 99;
+	CHECK(venus_client_kms_hotplug_test(kms, &hcmd) == VENUS_ERR_INVALID,
+		"unknown hotplug test action rejected");
+
+	/* wait_hotplug times out cleanly when no further hotplug occurs */
+	uint64_t cur_seq = venus_client_kms_hotplug_seq(kms);
+	uint64_t dummy_seq = 0;
+	CHECK(venus_client_kms_wait_hotplug(kms, cur_seq, 60, &dummy_seq) == VENUS_ERR_TIMEDOUT,
+		"wait_hotplug returns TIMEDOUT cleanly when idle");
+
+	venus_client_disconnect(unpriv);
+	venus_client_disconnect(kms);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Hotplug privilege isolation, bounds, and timeout verified\n");
+	return 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -1684,6 +1979,8 @@ main(int argc, char **argv)
 		(void)test_kms_channel_permission_enforcement(guestd_path);
 		(void)test_video_bridge_security_and_isolation(guestd_path);
 		(void)test_video_bridge_real_h264_decode_and_mode_b_scanout(guestd_path);
+		(void)test_kms_multi_output_and_live_hotplug(guestd_path);
+		(void)test_kms_hotplug_security_and_bounds(guestd_path);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}

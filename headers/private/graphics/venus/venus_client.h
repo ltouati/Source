@@ -137,6 +137,14 @@ int venus_client_kms_set_cursor(struct venus_client *client,
 int venus_client_power_state(struct venus_client *client, uint32_t command,
 	struct venus_rsp_power_state *out_rsp);
 
+uint64_t venus_client_kms_hotplug_seq(const struct venus_client *client);
+
+int venus_client_kms_wait_hotplug(struct venus_client *client,
+	uint64_t after_seq, uint32_t timeout_ms, uint64_t *out_seq);
+
+int venus_client_kms_hotplug_test(struct venus_client *client,
+	const struct venus_cmd_kms_hotplug_test *cmd);
+
 /*
  * Hardware Video Decode Bridge API (VA-API in Linux guest -> RenkuOS host).
  */

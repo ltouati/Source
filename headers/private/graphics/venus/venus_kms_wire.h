@@ -185,6 +185,33 @@ struct venus_rsp_power_state {
 VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_power_state) == 16,
 	"venus_rsp_power_state size mismatch");
 
+/* Asynchronous KMS hotplug notification (Guest -> Host Channel 0) */
+struct venus_evt_kms_hotplug {
+	uint64_t hotplug_seq;	/* Monotonic hotplug sequence number */
+	uint32_t output_count;	/* Number of outputs in updated config (0..4) */
+	uint32_t connected_mask;/* Bitmask of connected output_ids */
+	uint32_t active_mask;	/* Bitmask of active output_ids */
+	uint32_t primary_output;/* Primary output_id */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_evt_kms_hotplug) == 24,
+	"venus_evt_kms_hotplug size mismatch");
+
+/* Loopback-only TDD hotplug simulation command (rejected on PCI transport) */
+#define VENUS_KMS_HOTPLUG_TEST_ADD	1U
+#define VENUS_KMS_HOTPLUG_TEST_REMOVE	2U
+#define VENUS_KMS_HOTPLUG_TEST_REPROBE	3U
+
+struct venus_cmd_kms_hotplug_test {
+	uint32_t action;	/* VENUS_KMS_HOTPLUG_TEST_* */
+	uint32_t output_id;	/* Target output_id (for REMOVE) */
+	uint32_t width;		/* Preferred mode width (for ADD) */
+	uint32_t height;	/* Preferred mode height (for ADD) */
+	uint32_t refresh_mhz;	/* Preferred refresh in mHz (0 = 60000) */
+	uint32_t flags;		/* Optional VENUS_KMS_OUT_* flags */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_hotplug_test) == 24,
+	"venus_cmd_kms_hotplug_test size mismatch");
+
 #ifdef __cplusplus
 }
 #endif

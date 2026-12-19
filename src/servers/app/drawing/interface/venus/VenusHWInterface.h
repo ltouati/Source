@@ -38,6 +38,7 @@ public:
 	virtual	status_t			SetRotation(int32 degrees);
 
 	virtual	status_t			GetDeviceInfo(accelerant_device_info* info);
+	virtual	status_t			GetMonitorInfo(monitor_info* info);
 	virtual	status_t			GetModeList(display_mode** _modeList,
 									uint32* _count);
 	virtual	status_t			GetPixelClockLimits(display_mode* mode,
@@ -102,6 +103,10 @@ private:
 									uint32 w, uint32 h, bool vsync);
 			void				_NotifyObserversRegion(const BRegion& region);
 			void				_UpdateRefreshInterval(uint32 refreshMhz);
+			void				_StartHotplugWatcher();
+			void				_StopHotplugWatcher();
+	static	status_t			_HotplugWatcherEntry(void* data);
+			status_t			_HotplugWatcher();
 	static	void				_KmsModeToDisplayMode(
 									const struct venus_kms_mode& kms,
 									display_mode& out);
@@ -125,7 +130,11 @@ private:
 			int32				fClientDead;
 			bigtime_t			fRefreshIntervalUs;
 			bigtime_t			fLastPresentTime;
+			mutable BLocker		fConfigLock;
 			BLocker				fOverlayLock;
+			thread_id			fHotplugThread;
+			int32				fStopHotplugWatcher;
+			int32				fHotplugPending;
 
 	inline	bool				_IsClientDead() const
 								{
