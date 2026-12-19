@@ -32,13 +32,12 @@ static const uint32 kTargetWidth = 4100;
 static const uint32 kMaxRawFingers = 16;
 
 // Palm rejection thresholds on Wellspring tool_major / touch_major (max 2048).
-// Contacts near the outer left/right 8% edge use stricter thresholds so resting
-// palms or thumb bases do not trigger false multi-finger clicks or jumps while
-// normal fingertips can still reach the edges.
-static const int16 kPalmToolMajorThreshold = 1400;
-static const int16 kPalmTouchMajorThreshold = 1200;
-static const int16 kEdgePalmToolMajorThreshold = 900;
-static const int16 kEdgePalmTouchMajorThreshold = 750;
+// Keep the main pad threshold conservative so hard-pressed clickpad fingers
+// are never dropped; contacts near the outer left/right 8% edge use stricter
+// thresholds so resting palms or thumb bases do not trigger false contacts.
+static const int16 kPalmToolMajorThreshold = 1500;
+static const int16 kEdgePalmToolMajorThreshold = 1100;
+static const int16 kEdgePalmTouchMajorThreshold = 1000;
 static const int32 kEdgePalmZonePercent = 8;
 
 // Coalesce pure mid-gesture motion packets to ~125 Hz (matching
@@ -477,7 +476,7 @@ AppleTouchpadProtocolHandler::_ParsePacket(const uint8* data, size_t length)
 		memcpy(&finger, record, sizeof(finger));
 
 		int16 touchMajor = (int16)B_LENDIAN_TO_HOST_INT16(finger.touchMajor);
-		if (touchMajor <= 0 || touchMajor > kPalmTouchMajorThreshold)
+		if (touchMajor <= 0)
 			continue;
 
 		int16 toolMajor = (int16)B_LENDIAN_TO_HOST_INT16(finger.toolMajor);

@@ -112,18 +112,43 @@ test_multi_finger_clicks_preserve_finger_count_for_userspace()
 	TouchpadContactTracker tracker;
 	tracker.SetGeometry(4100, 2812, 1);
 
-	// Two fingers in main area -> preserves 2 fingers for movement_maker
+	// Hover with 2 fingers first, then press clickpad: triggers re-anchor from
+	// midpoint to anchor finger. BOTH the re-anchor frame and the queued frame
+	// must preserve 2 fingers so movement_maker latches a right-click!
 	touchpad_contact two[2] = { { 1, 1500, 1400 }, { 2, 2200, 1450 } };
 	touchpad_movement mov;
 
 	int count = tracker.AssignSlotsByProximity(two, 2);
-	check(tracker.ProcessFrame(count, TOUCHPAD_BUTTON_LEFT, &mov),
-		"2-finger click emits");
-	check(mov.buttons == TOUCHPAD_BUTTON_LEFT && popcount(mov.fingers) == 2,
-		"2-finger click passes 2 fingers to userspace finger_click");
+	check(tracker.ProcessFrame(count, 0, &mov), "2-finger hover emits");
 	tracker.CommitMovement(mov);
 
+	count = tracker.AssignSlotsByProximity(two, 2);
+	check(tracker.ProcessFrame(count, TOUCHPAD_BUTTON_LEFT, &mov),
+		"2-finger click after hover emits");
+	check(mov.buttons == TOUCHPAD_BUTTON_LEFT && popcount(mov.fingers) == 2,
+		"2-finger re-anchor frame preserves 2 fingers for userspace");
+	tracker.CommitMovement(mov);
+
+	if (tracker.PopPendingMovement(&mov)) {
+		check(mov.buttons == TOUCHPAD_BUTTON_LEFT && popcount(mov.fingers) == 2,
+			"2-finger queued frame preserves 2 fingers for userspace");
+	}
+
 	// Release all fingers
+	count = tracker.AssignSlotsByProximity(NULL, 0);
+	tracker.ProcessFrame(count, 0, &mov);
+	tracker.CommitMovement(mov);
+
+	// Adjacent 2-finger click near bottom edge (index below 20%, middle just
+	// above 20%, vertical gap < 25%) must NOT be masked to 1 finger.
+	touchpad_contact twoLow[2] = { { 1, 1800, 420 }, { 2, 2100, 650 } };
+	count = tracker.AssignSlotsByProximity(twoLow, 2);
+	check(tracker.ProcessFrame(count, TOUCHPAD_BUTTON_LEFT, &mov),
+		"adjacent bottom-area 2-finger click emits");
+	check(mov.buttons == TOUCHPAD_BUTTON_LEFT && popcount(mov.fingers) == 2,
+		"adjacent bottom-area 2-finger click preserves 2 fingers");
+	tracker.CommitMovement(mov);
+
 	count = tracker.AssignSlotsByProximity(NULL, 0);
 	tracker.ProcessFrame(count, 0, &mov);
 	tracker.CommitMovement(mov);

@@ -263,9 +263,12 @@ TouchpadContactTracker::ProcessFrame(int count, uint32 buttons,
 			fQueuedMovement = *movement;
 			fHasQueuedMovement = true;
 			uint8 heldButtons = movement->buttons;
+			uint8 heldFingers = movement->fingers;
+			uint8 heldWidth = movement->fingerWidth;
 			memset(movement, 0, sizeof(*movement));
 			movement->buttons = heldButtons;
-			movement->fingerWidth = 4;
+			movement->fingers = heldFingers;
+			movement->fingerWidth = heldWidth;
 			fLastMovement = *movement;
 			if (_immediate != NULL)
 				*_immediate = true;
@@ -412,21 +415,29 @@ TouchpadContactTracker::_TrackPosition(touchpad_movement* movement, int count)
 
 
 /*!	Counts the fingers of a click. A thumb pressing the bottom of the pad
-	while another finger rests higher up is a one finger click, so that a
-	thumb can click and the other finger drag.
+	while another finger rests well above it (separated by at least 1/4 of the
+	pad height) is a one finger click, so that a thumb can click and the other
+	finger drag. Adjacent two-finger clicks near the bottom edge stay two
+	fingers so right-clicking works reliably across the whole pad.
 */
 int
 TouchpadContactTracker::_ClickFingers(int count) const
 {
 	int low = 0;
+	uint32 minY = UINT32_MAX;
+	uint32 maxY = 0;
 	for (int i = 0; i < HID_TOUCHPAD_MAX_CONTACTS; i++) {
 		if ((fFingerMask & (1u << i)) == 0)
 			continue;
 		if (fContacts[i].y < fMaxY / 5)
 			low++;
+		if (fContacts[i].y < minY)
+			minY = fContacts[i].y;
+		if (fContacts[i].y > maxY)
+			maxY = fContacts[i].y;
 	}
 
-	if (count == 2 && low == 1)
+	if (count == 2 && low == 1 && maxY > minY + fMaxY / 4)
 		return 1;
 	return count;
 }
