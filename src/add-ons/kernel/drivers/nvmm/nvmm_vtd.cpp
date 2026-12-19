@@ -986,14 +986,12 @@ nvmm_vtd_detach_device(struct nvmm_vtd_domain *dom, uint16_t segment,
 
 	if (u->attached_devices > 0)
 		u->attached_devices--;
-	if (!u->caps.passthrough && u->attached_devices == 0 &&
-	    u->translation_enabled) {
-		uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS)
-			& VTD_GSTS_PRESERVE_MASK;
-		vtd_mmio_write32(u, VTD_REG_GCMD, gsts & ~VTD_GCMD_TE);
-		(void)vtd_wait_gsts(u, VTD_GCMD_TE, 0);
-		u->translation_enabled = false;
-	}
+	/*
+	 * Do NOT disable VTD_GCMD_TE on dedicated (!ECAP.PT) DRHD units while
+	 * detaching a device: keeping translation enabled with a cleared
+	 * (non-present) context entry hardware-blocks any in-flight stray DMA
+	 * until the next VM attaches or nvmm_vtd_fini() runs.
+	 */
 	mutex_unlock(&sVtdLock);
 	return 0;
 }
