@@ -270,7 +270,7 @@ platform_init_video(void)
 		int curDepth = depth_from_mode_info(sGraphicsOutput->Mode->Info);
 		if (curDepth > 0) {
 			gKernelArgs.frame_buffer.physical_buffer.start =
-				sGraphicsOutput->Mode->FrameBufferBase;
+				sGraphicsOutput->Mode->FrameBufferBase + gFrameBufferAliasOffset;
 			gKernelArgs.frame_buffer.physical_buffer.size =
 				sGraphicsOutput->Mode->FrameBufferSize;
 			gKernelArgs.frame_buffer.width = sGraphicsOutput->Mode->Info->HorizontalResolution;
