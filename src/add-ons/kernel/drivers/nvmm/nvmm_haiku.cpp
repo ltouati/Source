@@ -691,33 +691,11 @@ os_vmobj_rel(os_vmobj_t *vmobj)
 	if (previous != 0)
 		return;
 
-	while (true) {
-		vmobj->cache->Lock();
-		VMArea *area = vmobj->cache->areas.First();
-		if (area == NULL) {
-			vmobj->cache->Unlock();
-			break;
-		}
-		vaddr_t start = area->Base();
-		VMAddressSpace *address_space = area->address_space;
-		address_space->Get();
-		vmobj->cache->Unlock();
-		
-		address_space->WriteLock();
-		if (address_space->LookupArea(start) != area
-				|| area->cache != vmobj->cache) {
-			// Something changed; restart.
-			address_space->WriteUnlock();
-			address_space->Put();
-			continue;
-		}
-
-		vm_unmap_address_range(address_space, start, area->Size(), true);
-
-		address_space->WriteUnlock();
-		address_space->Put();
-	}
-
+	// Drop NVMM's reference to the backing VMCache without forcibly unmapping
+	// areas belonging to other teams (e.g., clone_area() shared-memory peers
+	// such as app_server). Each remaining VMArea holds its own VMCache
+	// reference and releases the cache when unmapped or on team exit,
+	// matching NetBSD/DragonFly os_vmobj_rel() semantics.
 	vmobj->cache->ReleaseRef();
 	os_mem_free(vmobj, sizeof(os_vmobj_t));
 }
