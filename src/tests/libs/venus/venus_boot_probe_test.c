@@ -380,6 +380,20 @@ test_hybrid_policy_and_ac(void)
 	CHECK(venus_host_query_ac_online_at(ac_line));
 	CHECK(venus_host_query_ac_online_at(ac_missing));
 
+	// Live dGPU state file for Deskbar PowerStatus visibility gating
+	char statef[256], statelink[256];
+	snprintf(statef, sizeof(statef), "%s/dgpu.state", root);
+	snprintf(statelink, sizeof(statelink), "%s/dgpu_link.state", root);
+	CHECK(!venus_dgpu_is_present_at(statef));
+	CHECK(venus_dgpu_write_state_file(statef, true, true, "Intel iGPU",
+		"NVIDIA dGPU") == 0);
+	CHECK(venus_dgpu_is_present_at(statef));
+	CHECK(symlink(statef, statelink) == 0);
+	CHECK(!venus_dgpu_is_present_at(statelink));
+	CHECK(venus_dgpu_write_state_file(statef, false, false, NULL, NULL) == 0);
+	CHECK(!venus_dgpu_is_present_at(statef));
+
+	CHECK(unlink(statelink) == 0);
 	CHECK(unlink(linkp) == 0);
 	CHECK(unlink(conf) == 0);
 	CHECK(unlink(ac_bat) == 0);

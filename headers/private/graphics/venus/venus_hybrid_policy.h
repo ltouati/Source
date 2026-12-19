@@ -24,6 +24,7 @@ extern "C" {
 
 #define VENUS_DGPU_CONF_DIR	"/boot/system/settings/venus"
 #define VENUS_DGPU_CONF_PATH	"/boot/system/settings/venus/dgpu.conf"
+#define VENUS_DGPU_STATE_PATH	"/tmp/renku-venus.dgpu"
 #define VENUS_ACPI_AC_PATH	"/dev/power/acpi_ac/0"
 
 enum venus_dgpu_policy {
@@ -248,6 +249,116 @@ static inline bool
 venus_host_query_ac_online(void)
 {
 	return venus_host_query_ac_online_at(VENUS_ACPI_AC_PATH);
+}
+
+
+/*
+ * Publish or remove live hybrid dGPU presence state for UI consumers
+ * (e.g. Deskbar PowerStatus hides the Discrete GPU menu when no dGPU exists).
+ */
+static inline int
+venus_dgpu_write_state_file(const char *path, bool has_dgpu, bool dgpu_active,
+	const char *igpu_name, const char *dgpu_name)
+{
+	if (path == NULL || path[0] == '\0')
+		path = VENUS_DGPU_STATE_PATH;
+
+	if (!has_dgpu) {
+		struct stat st;
+		if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)
+			&& st.st_uid == geteuid()) {
+			(void)unlink(path);
+		}
+		return 0;
+	}
+
+	char tmp[544];
+	int tlen = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+	if (tlen <= 0 || (size_t)tlen >= sizeof(tmp))
+		return -ENAMETOOLONG;
+
+	(void)unlink(tmp);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+		0644);
+	if (fd < 0)
+		return -errno;
+
+	char content[256];
+	int clen = snprintf(content, sizeof(content),
+		"HAS_DGPU=1\nACTIVE=%u\nIGPU=%.63s\nDGPU=%.63s\n",
+		dgpu_active ? 1U : 0U,
+		igpu_name != NULL ? igpu_name : "",
+		dgpu_name != NULL ? dgpu_name : "");
+	if (clen <= 0 || (size_t)clen >= sizeof(content)) {
+		close(fd);
+		(void)unlink(tmp);
+		return -EINVAL;
+	}
+	ssize_t wn = write(fd, content, (size_t)clen);
+	int werr = (wn == (ssize_t)clen) ? 0 : (errno != 0 ? -errno : -EIO);
+	if (close(fd) != 0 && werr == 0)
+		werr = -errno;
+	if (werr != 0) {
+		(void)unlink(tmp);
+		return werr;
+	}
+	if (rename(tmp, path) != 0) {
+		int rerr = -errno;
+		(void)unlink(tmp);
+		return rerr;
+	}
+	return 0;
+}
+
+
+/*
+ * Check whether the live GPU microVM reported a physical discrete GPU.
+ * Symlink-safe, bounded, non-blocking; returns false if absent or untrusted.
+ */
+static inline bool
+venus_dgpu_is_present_at(const char *path)
+{
+	if (path == NULL || path[0] == '\0')
+		path = VENUS_DGPU_STATE_PATH;
+
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return false;
+
+	struct stat st;
+	char buf[512];
+	ssize_t n = -1;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+		&& (st.st_uid == 0 || st.st_uid == geteuid())
+		&& st.st_size > 0 && st.st_size < (off_t)sizeof(buf)) {
+		n = read(fd, buf, sizeof(buf) - 1);
+	}
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+
+	char *cursor = buf;
+	while (*cursor != '\0') {
+		char *line = cursor;
+		char *nl = strchr(cursor, '\n');
+		if (nl != NULL) {
+			*nl = '\0';
+			cursor = nl + 1;
+		} else {
+			cursor += strlen(cursor);
+		}
+		if (strcmp(line, "HAS_DGPU=1") == 0)
+			return true;
+	}
+	return false;
+}
+
+
+static inline bool
+venus_dgpu_is_present(void)
+{
+	return venus_dgpu_is_present_at(VENUS_DGPU_STATE_PATH);
 }
 
 #ifdef __cplusplus

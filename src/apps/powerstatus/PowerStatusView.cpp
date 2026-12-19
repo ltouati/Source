@@ -959,7 +959,7 @@ PowerStatusReplicant::_SetChargeLimit(const acpi_battery_charge_thresholds& limi
 BMenu*
 PowerStatusReplicant::_DiscreteGpuMenu()
 {
-	if (access("/boot/system/bin/gpu_microvm", X_OK) != 0)
+	if (!venus_dgpu_is_present())
 		return NULL;
 
 	enum venus_dgpu_policy current = venus_dgpu_read_policy_file(

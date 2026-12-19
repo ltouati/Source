@@ -258,6 +258,12 @@ vm_power_thread(void *opaque)
 								dgpu_policy_synced = true;
 								last_dgpu_policy = cur_policy;
 								last_ac_online = cur_ac;
+								(void)venus_dgpu_write_state_file(
+									VENUS_DGPU_STATE_PATH,
+									prsp.has_dgpu != 0,
+									prsp.dgpu_active != 0,
+									prsp.igpu_name,
+									prsp.dgpu_name);
 								fprintf(stderr,
 									"gpu_microvm: dGPU policy=%s AC=%s -> "
 									"has_dgpu=%u dgpu_active=%u pm_d3=%u\n",
@@ -1647,6 +1653,8 @@ out:
 		pthread_mutex_unlock(&vm.power_lock);
 		pthread_join(vm.power_thread, NULL);
 	}
+	(void)venus_dgpu_write_state_file(VENUS_DGPU_STATE_PATH, false, false,
+		NULL, NULL);
 	if (venus_dev_init)
 		venus_pci_dev_destroy(&vm.venus_dev);
 	pci_bus_destroy(&vm.pci);

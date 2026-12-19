@@ -12,6 +12,7 @@ set -e
 
 CONF_DIR="/boot/system/settings/venus"
 CONF="${VENUS_DGPU_CONF:-$CONF_DIR/dgpu.conf}"
+STATE="${VENUS_DGPU_STATE:-/tmp/renku-venus.dgpu}"
 AC_DEV="${VENUS_ACPI_AC_DEV:-/dev/power/acpi_ac/0}"
 
 usage() {
@@ -76,6 +77,10 @@ load_conf
 case "$CMD" in
 	status)
 		AC="$(query_ac)"
+		HAS_DGPU=0
+		if [ -f "$STATE" ] && [ ! -L "$STATE" ] && grep -qx "HAS_DGPU=1" "$STATE" 2>/dev/null; then
+			HAS_DGPU=1
+		fi
 		EFF="inactive"
 		case "$MODE" in
 			on) EFF="active" ;;
@@ -88,7 +93,7 @@ case "$CMD" in
 				fi
 				;;
 		esac
-		echo "MODE=${MODE} AC=${AC} DGPU_TARGET=${EFF}"
+		echo "MODE=${MODE} AC=${AC} HAS_DGPU=${HAS_DGPU} DGPU_TARGET=${EFF}"
 		;;
 	auto|ac|ac_only)
 		MODE="auto"
