@@ -119,6 +119,7 @@ Compositor::Compositor(Desktop* desktop)
 	:
 	fDesktop(desktop),
 	fLock("compositor"),
+	fPresentLock("compositor present"),
 	fDamageLock("compositor damage"),
 	fFrame(0),
 	fWakePending(false),
@@ -235,8 +236,10 @@ void
 Compositor::ScreenTaken()
 {
 	{
-		// _Composite() looks at the owner of the screen with this held.
+		// _Composite() and _Present() look at the owner of the screen with
+		// these held. Lock order: fLock then fPresentLock.
 		BAutolock _(fLock);
+		BAutolock presentLocker(fPresentLock);
 	}
 
 	// The application draws to the first page; clear any Mode-B 3D overlays.
@@ -393,7 +396,7 @@ Compositor::_Present(const BRegion& region)
 	if (region.CountRects() == 0)
 		return;
 
-	BAutolock _(fLock);
+	BAutolock _(fPresentLock);
 
 	::HWInterface* interface = fDesktop->HWInterface();
 	if (!interface->LockParallelAccess())
@@ -714,17 +717,30 @@ Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.LastWindow(); window != NULL;
 			window = window->PreviousWindow(workspace)) {
-		if (window->IsHidden() || !window->IsBufferReady())
+		if (window->IsHidden() || !window->IsBufferReady()) {
+			window->SetHardwareOverlay3DActive(false);
 			continue;
-		if (window->TopLayerStackWindow() != window)
+		}
+		if (window->TopLayerStackWindow() != window) {
+			window->SetHardwareOverlay3DActive(false);
 			continue;
+		}
 
 		Wobble* wobble = _WobbleFor(window);
 		bool isWobbling = (wobble != NULL && wobble->ready && !wobble->flat);
-		if (wobble != NULL && wobble->isLamp && !wobble->ready)
+		if (wobble != NULL && wobble->isLamp && !wobble->ready) {
+			window->SetHardwareOverlay3DActive(false);
 			continue;
+		}
 
-		uint32 imageId = window->HardwareOverlay3DImageId();
+		uint32 imageId = 0;
+		uint32 srcW = 0;
+		uint32 srcH = 0;
+		uint32 ovFlags = 0;
+		BRect viewFrame;
+		window->GetHardwareOverlay3D(imageId, srcW, srcH, ovFlags, viewFrame);
+
+		bool promoted = false;
 		if (imageId != 0 && count < kMaxHardwareOverlays
 			&& !isWobbling
 			&& window->CompositeAlpha() == 255
@@ -733,6 +749,11 @@ Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
 			const BRegion& content = window->CompositeContentRegion();
 			if (content.CountRects() == 1) {
 				BRect dst = content.Frame();
+				if (viewFrame.IsValid()) {
+					BRect sub = viewFrame;
+					sub.OffsetBy(window->Frame().LeftTop());
+					dst = dst & sub;
+				}
 				if (dst.IsValid() && screenBounds.Contains(dst)
 					&& !occluded.Intersects(dst)) {
 					::HWInterface::HardwareOverlay3D& ov = frontToBack[count++];
@@ -741,13 +762,15 @@ Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
 					ov.dstY = (int32)dst.top;
 					ov.dstW = (uint32)(dst.IntegerWidth() + 1);
 					ov.dstH = (uint32)(dst.IntegerHeight() + 1);
-					ov.srcW = window->HardwareOverlay3DWidth();
-					ov.srcH = window->HardwareOverlay3DHeight();
+					ov.srcW = srcW;
+					ov.srcH = srcH;
 					ov.zOrder = 0;
-					ov.flags = 0;
+					ov.flags = ovFlags;
+					promoted = true;
 				}
 			}
 		}
+		window->SetHardwareOverlay3DActive(promoted);
 
 		// Record this window (and its shadow) as occluding anything behind it.
 		if (isWobbling) {

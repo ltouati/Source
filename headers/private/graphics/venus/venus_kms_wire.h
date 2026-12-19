@@ -39,8 +39,10 @@ extern "C" {
 #define VENUS_KMS_DPMS_OFF		8U
 
 /* Overlay flags */
-#define VENUS_KMS_OVERLAY_ALPHA_BLEND	(1U << 0)
-#define VENUS_KMS_OVERLAY_SRC_VRAM_VK	(1U << 1) /* vk_image_id resides in VRAM */
+#define VENUS_KMS_OVERLAY_ALPHA_BLEND		(1U << 0)
+#define VENUS_KMS_OVERLAY_SRC_VRAM_VK		(1U << 1) /* vk_image_id resides in VRAM */
+#define VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN	(1U << 2) /* vk_image_id is blob scanout_token */
+#define VENUS_KMS_OVERLAY_FMT_RGBA8888		(1U << 3) /* source is RGBA8888 (swizzle to BGRA8888) */
 
 /* Present flags */
 #define VENUS_KMS_PRESENT_VSYNC		(1U << 0)

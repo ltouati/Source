@@ -145,11 +145,16 @@ Window::Window(const BRect& frame, const char *name,
 	fDecoratorGeneration(0),
 	fUpdatingLock("window updating"),
 	fUpdatingSince(0),
+	fUpdatingHeldCount(0),
 	fDeferredUpdate(kNoUpdateDeferred),
 	fUpdateFrame(0),
+	fOverlay3DLock("window 3d overlay"),
 	fHardwareOverlay3DImageId(0),
 	fHardwareOverlay3DWidth(0),
-	fHardwareOverlay3DHeight(0)
+	fHardwareOverlay3DHeight(0),
+	fHardwareOverlay3DFlags(0),
+	fHardwareOverlay3DFrame(),
+	fHardwareOverlay3DActive(0)
 {
 	_InitWindowStack();
 
@@ -444,10 +449,14 @@ Window::GetUpdatingRegion(BRegion* region)
 {
 	BAutolock _(fUpdatingLock);
 	if (fUpdatingRegion.CountRects() == 0
+		|| fUpdatingHeldCount >= 1
 		|| system_time() - fUpdatingSince > kMaxUpdatingTime) {
+		fUpdatingHeldCount = 0;
 		region->MakeEmpty();
-	} else
+	} else {
+		fUpdatingHeldCount++;
 		*region = fUpdatingRegion;
+	}
 }
 
 
@@ -2758,11 +2767,50 @@ WindowStack::MoveToTopLayer(Window* window)
 
 
 void
-Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight)
+Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight,
+	uint32 flags, const BRect& viewFrame)
 {
-	fHardwareOverlay3DImageId = imageId;
-	fHardwareOverlay3DWidth = srcWidth;
-	fHardwareOverlay3DHeight = srcHeight;
+	{
+		BAutolock _(fOverlay3DLock);
+		fHardwareOverlay3DImageId = imageId;
+		fHardwareOverlay3DWidth = srcWidth;
+		fHardwareOverlay3DHeight = srcHeight;
+		fHardwareOverlay3DFlags = flags;
+		fHardwareOverlay3DFrame = viewFrame;
+		if (imageId == 0)
+			atomic_set(&fHardwareOverlay3DActive, 0);
+	}
+	if (fDesktop != NULL) {
+		if (Compositor* compositor = fDesktop->GetCompositor()) {
+			BRect dirty = fCompositeContentRegion.Frame();
+			if (viewFrame.IsValid()) {
+				BRect sub = viewFrame;
+				sub.OffsetBy(fFrame.LeftTop());
+				dirty = dirty & sub;
+			}
+			if (dirty.IsValid())
+				compositor->Composite(BRegion(dirty));
+			else
+				compositor->Composite(fCompositeContentRegion);
+		}
+	}
+}
+
+
+void
+Window::ClearHardwareOverlay3D()
+{
+	{
+		BAutolock _(fOverlay3DLock);
+		if (fHardwareOverlay3DImageId == 0)
+			return;
+		fHardwareOverlay3DImageId = 0;
+		fHardwareOverlay3DWidth = 0;
+		fHardwareOverlay3DHeight = 0;
+		fHardwareOverlay3DFlags = 0;
+		fHardwareOverlay3DFrame = BRect();
+		atomic_set(&fHardwareOverlay3DActive, 0);
+	}
 	if (fDesktop != NULL) {
 		if (Compositor* compositor = fDesktop->GetCompositor())
 			compositor->Composite(fCompositeContentRegion);
@@ -2771,17 +2819,29 @@ Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight)
 
 
 void
-Window::ClearHardwareOverlay3D()
+Window::GetHardwareOverlay3D(uint32& imageId, uint32& srcWidth,
+	uint32& srcHeight, uint32& flags, BRect& viewFrame) const
 {
-	if (fHardwareOverlay3DImageId == 0)
-		return;
-	fHardwareOverlay3DImageId = 0;
-	fHardwareOverlay3DWidth = 0;
-	fHardwareOverlay3DHeight = 0;
-	if (fDesktop != NULL) {
-		if (Compositor* compositor = fDesktop->GetCompositor())
-			compositor->Composite(fCompositeContentRegion);
-	}
+	BAutolock _(fOverlay3DLock);
+	imageId = fHardwareOverlay3DImageId;
+	srcWidth = fHardwareOverlay3DWidth;
+	srcHeight = fHardwareOverlay3DHeight;
+	flags = fHardwareOverlay3DFlags;
+	viewFrame = fHardwareOverlay3DFrame;
+}
+
+
+void
+Window::SetHardwareOverlay3DActive(bool active)
+{
+	atomic_set(&fHardwareOverlay3DActive, active ? 1 : 0);
+}
+
+
+bool
+Window::IsHardwareOverlay3DActive() const
+{
+	return atomic_get(const_cast<int32*>(&fHardwareOverlay3DActive)) != 0;
 }
 
 
