@@ -404,6 +404,8 @@ struct kms_state {
 
 	char backlight_path[300];
 	uint32_t backlight_max;
+	uint32_t saved_backlight;
+	bool backlight_saved;
 
 	struct kms_output outputs[VENUS_KMS_MAX_OUTPUTS];
 	struct venus_rsp_kms_get_config cfg;
@@ -1368,19 +1370,87 @@ kms_blank_output(struct kms_state *k, struct kms_output *o)
 }
 
 static void
+kms_write_backlight_raw(struct kms_state *k, uint32_t level)
+{
+	if (k == NULL || k->backlight_path[0] == '\0' || k->backlight_max == 0)
+		return;
+	if (level > k->backlight_max)
+		level = k->backlight_max;
+	int bfd = open(k->backlight_path, O_WRONLY | O_CLOEXEC);
+	if (bfd >= 0) {
+		char lbuf[32];
+		int ln = snprintf(lbuf, sizeof(lbuf), "%u\n", level);
+		if (ln > 0 && (size_t)ln < sizeof(lbuf)) {
+			ssize_t wn = write(bfd, lbuf, (size_t)ln);
+			(void)wn;
+		}
+		close(bfd);
+	}
+}
+
+static bool
+kms_read_backlight_raw(const struct kms_state *k, uint32_t *out_level)
+{
+	if (k == NULL || out_level == NULL || k->backlight_path[0] == '\0')
+		return false;
+	FILE *bf = fopen(k->backlight_path, "r");
+	if (bf == NULL)
+		return false;
+	unsigned int val = 0;
+	bool ok = (fscanf(bf, "%u", &val) == 1);
+	fclose(bf);
+	if (ok)
+		*out_level = (uint32_t)val;
+	return ok;
+}
+
+static void
+kms_save_and_blank_backlight(struct kms_state *k)
+{
+	if (k == NULL || k->backlight_path[0] == '\0' || k->backlight_max == 0)
+		return;
+	if (!k->backlight_saved) {
+		uint32_t cur = k->backlight_max;
+		if (kms_read_backlight_raw(k, &cur))
+			k->saved_backlight = cur;
+		else
+			k->saved_backlight = k->backlight_max;
+		k->backlight_saved = true;
+	}
+	kms_write_backlight_raw(k, 0);
+}
+
+static void
+kms_restore_backlight(struct kms_state *k)
+{
+	if (k == NULL || !k->backlight_saved)
+		return;
+	kms_write_backlight_raw(k, k->saved_backlight);
+	k->backlight_saved = false;
+}
+
+static void
+kms_mark_output_for_modeset(struct kms_output *o)
+{
+	if (o == NULL || !o->active)
+		return;
+	o->scanout_initialized = false;
+	o->vk_scanout_dirty = true;
+	o->drm_atomic_modeset_done = false;
+	o->drm_crtc_set = false;
+	for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
+		o->dmabuf_slots[si].border_dirty = true;
+		kms_slot_mark_full(&o->dmabuf_slots[si]);
+	}
+}
+
+static void
 kms_blank_for_shutdown(struct kms_state *k)
 {
 	if (k == NULL)
 		return;
 	/* Turn off panel backlight first so display goes cleanly black */
-	if (k->backlight_path[0] != '\0') {
-		int bfd = open(k->backlight_path, O_WRONLY | O_CLOEXEC);
-		if (bfd >= 0) {
-			ssize_t wn = write(bfd, "0\n", 2);
-			(void)wn;
-			close(bfd);
-		}
-	}
+	kms_write_backlight_raw(k, 0);
 	/* Disable hardware cursor and CRTC scanout on ALL active outputs */
 	for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++) {
 		if (k->outputs[i].active)
@@ -2453,9 +2523,45 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 		}
 	}
 	if (cmd.dpms_state != 0) {
+		uint32_t prev_dpms = oi->dpms_state;
 		oi->dpms_state = cmd.dpms_state;
-		if (k->drm_active && cmd.dpms_state == VENUS_KMS_DPMS_OFF)
-			kms_blank_output(k, ko);
+		bool turning_off = (cmd.dpms_state == VENUS_KMS_DPMS_OFF ||
+			cmd.dpms_state == VENUS_KMS_DPMS_SUSPEND ||
+			cmd.dpms_state == VENUS_KMS_DPMS_STAND_BY);
+		if (turning_off) {
+			if (cmd.output_id == 0)
+				kms_save_and_blank_backlight(k);
+			if (k->drm_active) {
+				kms_blank_output(k, ko);
+				if (cmd.output_id == 0) {
+					for (uint32_t j = 1; j < k->cfg.output_count && j < VENUS_KMS_MAX_OUTPUTS; j++) {
+						struct kms_output *mo = &k->outputs[j];
+						if (mo->active && !mo->has_independent_client)
+							kms_blank_output(k, mo);
+					}
+				}
+			}
+		} else if (cmd.dpms_state == VENUS_KMS_DPMS_REDUCED_ON) {
+			/* Clamshell mode: power off internal panel (output 0), keep external outputs ON */
+			if (cmd.output_id == 0) {
+				kms_save_and_blank_backlight(k);
+				if (k->drm_active)
+					kms_blank_output(k, ko);
+			}
+		} else if (cmd.dpms_state == VENUS_KMS_DPMS_ON) {
+			if (prev_dpms != VENUS_KMS_DPMS_ON) {
+				kms_mark_output_for_modeset(ko);
+				if (cmd.output_id == 0) {
+					for (uint32_t j = 1; j < k->cfg.output_count && j < VENUS_KMS_MAX_OUTPUTS; j++) {
+						struct kms_output *mo = &k->outputs[j];
+						if (mo->active && !mo->has_independent_client)
+							kms_mark_output_for_modeset(mo);
+					}
+				}
+			}
+			if (cmd.output_id == 0 && cmd.brightness_milli == 0)
+				kms_restore_backlight(k);
+		}
 	}
 	if (cmd.vrr_enable == 1U && (oi->flags & VENUS_KMS_OUT_VRR_CAPABLE) != 0)
 		oi->flags |= VENUS_KMS_OUT_VRR_ENABLED;
@@ -2467,18 +2573,8 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 	    k->backlight_max > 0 && k->backlight_path[0] != '\0') {
 		uint32_t permille = cmd.brightness_milli - 1U;
 		uint32_t level = (uint32_t)(((uint64_t)permille * k->backlight_max + 500ULL) / 1000ULL);
-		if (level > k->backlight_max)
-			level = k->backlight_max;
-		int bfd = open(k->backlight_path, O_WRONLY | O_CLOEXEC);
-		if (bfd >= 0) {
-			char lbuf[32];
-			int ln = snprintf(lbuf, sizeof(lbuf), "%u\n", level);
-			if (ln > 0 && (size_t)ln < sizeof(lbuf)) {
-				ssize_t wn = write(bfd, lbuf, (size_t)ln);
-				(void)wn;
-			}
-			close(bfd);
-		}
+		k->backlight_saved = false;
+		kms_write_backlight_raw(k, level);
 	}
 
 	send_generic_reply(g, req, VENUS_OK);
@@ -2532,8 +2628,13 @@ guestd_handle_kms_set_cursor(struct guestd_state *g, const struct venus_msg_head
 	o->cursor_x = cmd.x;
 	o->cursor_y = cmd.y;
 
-	if (k->drm_active) {
-		kms_update_drm_cursor(k, o, pixels_changed || (!was_visible && o->cursor_visible));
+	if (k->drm_active && !k->suspended) {
+		bool out0_reduced = (cmd.output_id == 0 &&
+			k->cfg.outputs[0].dpms_state == VENUS_KMS_DPMS_REDUCED_ON);
+		if (!out0_reduced) {
+			kms_update_drm_cursor(k, o,
+				pixels_changed || (!was_visible && o->cursor_visible));
+		}
 		/* Mirror cursor to any secondary outputs not driven by an independent client */
 		if (cmd.output_id == 0) {
 			for (uint32_t j = 1; j < k->cfg.output_count && j < VENUS_KMS_MAX_OUTPUTS; j++) {
@@ -3267,7 +3368,9 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 			o->scanout_initialized = true;
 			o->vk_scanout_dirty = false;
 			used_gpu = 1U;
-			if (flip_slot != NULL) {
+			bool clamshell_blank_out0 = (cmd.output_id == 0 &&
+				k->cfg.outputs[0].dpms_state == VENUS_KMS_DPMS_REDUCED_ON);
+			if (!clamshell_blank_out0 && flip_slot != NULL) {
 				flip_slot->initialized = true;
 				flip_slot->dirty_full = false;
 				flip_slot->dirty_valid = false;
@@ -3282,7 +3385,7 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					o->dmabuf_failed = true;
 					o->vk_scanout_dirty = true;
 				}
-			} else if (want_readback_to_drm && k->stg_ptr != NULL && o->drm_fb_ptr != NULL) {
+			} else if (!clamshell_blank_out0 && want_readback_to_drm && k->stg_ptr != NULL && o->drm_fb_ptr != NULL) {
 				drm_flipped = kms_blit_to_drm_fb(k, o, (const uint8_t *)k->stg_ptr,
 					cmd.desktop_width, cmd.desktop_height,
 					cmd.desktop_width * 4U,
@@ -3299,6 +3402,8 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						continue;
 					kms_mirror_vk_to_output(g, k, o->scanout_img,
 						cmd.desktop_width, cmd.desktop_height, mo, want_vsync);
+					if (clamshell_blank_out0)
+						drm_flipped = true;
 				}
 			}
 
@@ -3401,25 +3506,27 @@ guestd_handle_power_state(struct guestd_state *g, const struct venus_msg_header 
 	struct kms_state *k = g->kms;
 	uint64_t t0 = monotonic_ns();
 	if (cmd.command == VENUS_POWER_CMD_SUSPEND) {
-		if (kms_drm_flip_pending(k))
-			kms_drain_drm_events(k, 25);
-		if (g->vk_ready && g->vk.DeviceWaitIdle != NULL)
-			g->vk.DeviceWaitIdle(g->vk_device);
-		k->suspended = true;
+		if (!k->suspended) {
+			if (kms_drm_flip_pending(k))
+				kms_drain_drm_events(k, 25);
+			if (g->vk_ready && g->vk.DeviceWaitIdle != NULL)
+				g->vk.DeviceWaitIdle(g->vk_device);
+			kms_save_and_blank_backlight(k);
+			if (k->drm_active) {
+				for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++) {
+					if (k->outputs[oi].active)
+						kms_blank_output(k, &k->outputs[oi]);
+				}
+			}
+			k->suspended = true;
+		}
 	} else if (cmd.command == VENUS_POWER_CMD_RESUME) {
 		k->suspended = false;
-		for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++) {
-			struct kms_output *o = &k->outputs[oi];
-			if (!o->active)
-				continue;
-			o->scanout_initialized = false;
-			o->vk_scanout_dirty = true;
-			o->drm_atomic_modeset_done = false;
-			o->drm_crtc_set = false;
-			for (uint32_t si = 0; si < KMS_DMABUF_SLOTS; si++) {
-				o->dmabuf_slots[si].border_dirty = true;
-				kms_slot_mark_full(&o->dmabuf_slots[si]);
-			}
+		for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++)
+			kms_mark_output_for_modeset(&k->outputs[oi]);
+		if (k->cfg.output_count > 0 &&
+		    k->cfg.outputs[0].dpms_state == VENUS_KMS_DPMS_ON) {
+			kms_restore_backlight(k);
 		}
 	} else if (cmd.command != VENUS_POWER_CMD_QUERY) {
 		send_generic_reply(g, req, VENUS_ERR_INVALID);

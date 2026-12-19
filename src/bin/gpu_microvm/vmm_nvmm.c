@@ -46,6 +46,7 @@
 #define MSR_IA32_PAT		0x00000277U
 #define MSR_IA32_EFER		0xC0000080U
 #define MSR_PAT_DEFAULT		0x0007040600070406ULL
+#define MICROVM_PID_FILE	"/var/run/gpu_microvm.pid"
 
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_power_req = 0; /* 1=suspend, 2=resume */
@@ -83,6 +84,7 @@ struct microvm_state {
 	pthread_mutex_t halt_lock;
 	pthread_cond_t halt_cond;
 	bool wakeup_pending;
+	bool vcpu_paused;
 	bool running;
 	bool verbose;
 
@@ -137,6 +139,8 @@ vm_power_thread(void *opaque)
 	sigemptyset(&sigmask);
 	sigaddset(&sigmask, SIGINT);
 	sigaddset(&sigmask, SIGTERM);
+	sigaddset(&sigmask, SIGUSR1);
+	sigaddset(&sigmask, SIGUSR2);
 	sigaddset(&sigmask, SIGALRM);
 	(void)pthread_sigmask(SIG_BLOCK, &sigmask, NULL);
 
@@ -171,6 +175,16 @@ vm_power_thread(void *opaque)
 		if (req == 1 || req == 2) {
 			uint32_t target = (req == 1) ? VENUS_POWER_CMD_SUSPEND
 				: VENUS_POWER_CMD_RESUME;
+
+			/* On RESUME, unpark vCPU FIRST so venus_guestd can handle the RPC */
+			if (target == VENUS_POWER_CMD_RESUME) {
+				pthread_mutex_lock(&vm->halt_lock);
+				vm->vcpu_paused = false;
+				vm->wakeup_pending = true;
+				pthread_cond_broadcast(&vm->halt_cond);
+				pthread_mutex_unlock(&vm->halt_lock);
+			}
+
 			struct venus_client *vc = NULL;
 			int err = venus_client_connect_ex(vm->venus_dev.socket_path,
 				"gpu_microvm_power", VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
@@ -181,16 +195,29 @@ vm_power_thread(void *opaque)
 				venus_client_disconnect(vc);
 				if (err == 0) {
 					vm->suspended = (rsp.suspended != 0);
-					if (!vm->suspended)
+					if (vm->suspended) {
+						/* Park vCPU after guest quiesced DRM/Vulkan -> ~0% CPU */
+						pthread_mutex_lock(&vm->halt_lock);
+						vm->vcpu_paused = true;
+						vm->wakeup_pending = true;
+						pthread_cond_broadcast(&vm->halt_cond);
+						pthread_mutex_unlock(&vm->halt_lock);
+						(void)pthread_kill(vm->vcpu_thread, SIGALRM);
+					} else {
+						hb_armed = false;
 						last_hb_sec = vm_monotonic_sec();
+					}
 				}
-				fprintf(stderr, "gpu_microvm: host power %s -> %s (suspended=%u)\n",
+				fprintf(stderr, "gpu_microvm: host power %s -> %s (suspended=%u, vcpu_paused=%d)\n",
 					(target == VENUS_POWER_CMD_SUSPEND) ? "SUSPEND" : "RESUME",
-					(err == 0) ? "ok" : venus_strerror(err), rsp.suspended);
+					(err == 0) ? "ok" : venus_strerror(err),
+					rsp.suspended, vm->suspended ? 1 : 0);
+				fflush(stderr);
 			} else {
 				fprintf(stderr, "gpu_microvm: host power %s connect failed: %s\n",
 					(target == VENUS_POWER_CMD_SUSPEND) ? "SUSPEND" : "RESUME",
 					venus_strerror(err));
+				fflush(stderr);
 			}
 		}
 
@@ -1238,6 +1265,23 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	if (pthread_create(&vm.power_thread, NULL, vm_power_thread, &vm) == 0)
 		vm.power_thread_started = true;
 
+	/* Publish PID file safely so power_daemon / venus-ctl can signal suspend/resume */
+	(void)mkdir("/var/run", 0755);
+	(void)unlink(MICROVM_PID_FILE);
+	{
+		int pfd = open(MICROVM_PID_FILE,
+			O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+		if (pfd >= 0) {
+			char pbuf[32];
+			int pn = snprintf(pbuf, sizeof(pbuf), "%d\n", (int)getpid());
+			if (pn > 0 && (size_t)pn < sizeof(pbuf)) {
+				ssize_t wn = write(pfd, pbuf, (size_t)pn);
+				(void)wn;
+			}
+			close(pfd);
+		}
+	}
+
 	fprintf(stderr, "gpu_microvm: booting Linux (proto 0x%04x, RAM %llu MiB, "
 		"BAR2 SHM %llu MiB area_id=%d, socket=%s, watchdog=%us)\n",
 		boot_info.boot_protocol_version,
@@ -1259,6 +1303,24 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 				pthread_mutex_unlock(&vm.power_lock);
 			}
 		}
+
+		/* Park vCPU in deep idle while host is suspended (~0% CPU) */
+		pthread_mutex_lock(&vm.halt_lock);
+		if (vm.vcpu_paused && !g_stop_requested && !g_watchdog_stop &&
+		    g_power_req == 0) {
+			struct timespec pts;
+			clock_gettime(CLOCK_REALTIME, &pts);
+			pts.tv_nsec += 250000000L; /* 250 ms fallback for SIGTERM/SIGUSR2 */
+			if (pts.tv_nsec >= 1000000000L) {
+				pts.tv_sec++;
+				pts.tv_nsec -= 1000000000L;
+			}
+			(void)pthread_cond_timedwait(&vm.halt_cond, &vm.halt_lock, &pts);
+		}
+		bool paused_now = vm.vcpu_paused;
+		pthread_mutex_unlock(&vm.halt_lock);
+		if (paused_now)
+			continue;
 		if (nvmm_vcpu_run(&vm.mach, &vm.vcpu) == -1) {
 			if (errno == EINTR)
 				continue;
@@ -1387,8 +1449,8 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	 * scanout before we tear down VT-d/PCI (avoids scrambled framebuffer
 	 * noise right before reboot).
 	 */
-	if (g_stop_requested && vm.running && vm.pt_active_count > 0 &&
-	    vm.shm_hva != NULL) {
+	if (g_stop_requested && vm.running && !vm.vcpu_paused &&
+	    vm.pt_active_count > 0 && vm.shm_hva != NULL) {
 		struct venus_shm_header *hdr =
 			(struct venus_shm_header *)vm.shm_hva;
 		if ((venus_atomic_load_acq(&hdr->guest_status)
@@ -1466,6 +1528,10 @@ out:
 		if (lstat("/tmp/renku-venus.booting", &mst) == 0 &&
 		    S_ISREG(mst.st_mode) && mst.st_uid == geteuid()) {
 			unlink("/tmp/renku-venus.booting");
+		}
+		if (lstat(MICROVM_PID_FILE, &mst) == 0 &&
+		    S_ISREG(mst.st_mode) && mst.st_uid == geteuid()) {
+			unlink(MICROVM_PID_FILE);
 		}
 	}
 	if (vm.power_thread_started) {

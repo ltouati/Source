@@ -2079,6 +2079,152 @@ test_kms_heartbeat_and_sigkill_crash_recovery(const char *guestd_path)
 }
 
 
+/* -------------------------------------------------------------------------- */
+/* Test 18: Phase 3C Suspend/Resume, Privilege Isolation & Clamshell DPMS     */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_phase3c_suspend_resume_and_clamshell_dpms(const char *guestd_path)
+{
+	printf("[TEST 18] Phase 3C Host Suspend/Resume, Power Isolation & Clamshell DPMS...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t18_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	CHECK(pid > 0, "spawn_guestd failed");
+
+	struct venus_client *kms = NULL;
+	struct venus_client *app3d = NULL;
+	CHECK(venus_client_connect_ex(sock, "t18-kms",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &kms) == 0, "KMS ch0 connect");
+	CHECK(venus_client_connect_ex(sock, "t18-3d",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &app3d) == 0, "3D ch1 connect");
+
+	uint32_t ctx = 0;
+	CHECK(venus_client_ctx_create(kms, VENUS_CAPSET_ID_VENUS, "t18", &ctx) == 0,
+		"ctx create");
+
+	/* Allocate desktop & cursor blobs */
+	struct venus_blob fb;
+	memset(&fb, 0, sizeof(fb));
+	CHECK(venus_client_blob_create(kms, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 320U * 240U * 4U, &fb) == 0, "fb create");
+	uint32_t *px = (uint32_t *)fb.host_ptr;
+	for (uint32_t i = 0; i < 320U * 240U; i++)
+		px[i] = 0xFF000000U | ((i * 19U) & 0x00FFFFFFU);
+
+	struct venus_cmd_kms_present_frame pf;
+	struct venus_rsp_kms_present_frame pr;
+	memset(&pf, 0, sizeof(pf));
+	memset(&pr, 0, sizeof(pr));
+	pf.output_id = 0;
+	pf.flags = VENUS_KMS_PRESENT_READBACK_CRC;
+	pf.desktop_resource_id = fb.resource_id;
+	pf.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pf.desktop_shm_offset = fb.shm_offset;
+	pf.desktop_width = 320;
+	pf.desktop_height = 240;
+	pf.desktop_stride = 320 * 4;
+	pf.frame_seq = 1;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr) == 0, "baseline present");
+	uint32_t baseline_crc = pr.composited_crc32;
+
+	/* Unprivileged 3D channel 1 must NOT be allowed to suspend/resume GPU */
+	struct venus_rsp_power_state pwr;
+	memset(&pwr, 0, sizeof(pwr));
+	CHECK(venus_client_power_state(app3d, VENUS_POWER_CMD_SUSPEND, &pwr)
+		== VENUS_ERR_PERM, "unprivileged ch1 suspend rejected");
+	CHECK(venus_client_power_state(app3d, VENUS_POWER_CMD_RESUME, &pwr)
+		== VENUS_ERR_PERM, "unprivileged ch1 resume rejected");
+
+	/* Idempotent host suspend on KMS ch0 */
+	CHECK(venus_client_power_state(kms, VENUS_POWER_CMD_SUSPEND, &pwr) == 0 &&
+		pwr.suspended == 1U, "suspend 1 succeeds");
+	CHECK(venus_client_power_state(kms, VENUS_POWER_CMD_SUSPEND, &pwr) == 0 &&
+		pwr.suspended == 1U, "suspend 2 idempotent");
+	CHECK(venus_client_power_state(kms, VENUS_POWER_CMD_QUERY, &pwr) == 0 &&
+		pwr.suspended == 1U, "query confirms suspended");
+
+	/* Presents while suspended return VENUS_ERR_AGAIN; cursor updates stay safe */
+	pf.frame_seq = 2;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr) == VENUS_ERR_AGAIN,
+		"present while suspended returns EAGAIN");
+	struct venus_cmd_kms_set_cursor cur;
+	memset(&cur, 0, sizeof(cur));
+	cur.output_id = 0;
+	cur.visible = 1;
+	cur.x = 50;
+	cur.y = 60;
+	CHECK(venus_client_kms_set_cursor(kms, &cur) == 0,
+		"cursor move while suspended safe");
+
+	/* Resume and verify pixel-exact CRC restored on first post-resume present */
+	CHECK(venus_client_power_state(kms, VENUS_POWER_CMD_RESUME, &pwr) == 0 &&
+		pwr.suspended == 0U, "resume succeeds");
+	memset(&pr, 0, sizeof(pr));
+	pf.frame_seq = 3;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr) == 0,
+		"post-resume present succeeds");
+	if (pr.used_vram_gpu)
+		CHECK(pr.composited_crc32 == baseline_crc, "post-resume CRC matches baseline");
+
+	/* Clamshell DPMS (VENUS_KMS_DPMS_REDUCED_ON) with dual outputs */
+	struct venus_cmd_kms_hotplug_test hp;
+	memset(&hp, 0, sizeof(hp));
+	hp.action = VENUS_KMS_HOTPLUG_TEST_ADD;
+	hp.output_id = 1;
+	hp.width = 1920;
+	hp.height = 1080;
+	hp.refresh_mhz = 60000;
+	CHECK(venus_client_kms_hotplug_test(kms, &hp) == 0,
+		"add secondary output for clamshell");
+
+	struct venus_cmd_kms_set_mode sm;
+	memset(&sm, 0, sizeof(sm));
+	sm.output_id = 0;
+	sm.dpms_state = VENUS_KMS_DPMS_REDUCED_ON;
+	sm.vrr_enable = 0xFFFFFFFFU;
+	CHECK(venus_client_kms_set_mode(kms, &sm) == 0, "set clamshell REDUCED_ON");
+
+	struct venus_rsp_kms_get_config cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	CHECK(venus_client_kms_get_config(kms, &cfg) == 0 && cfg.output_count == 2U,
+		"get_config shows 2 outputs");
+	CHECK(cfg.outputs[0].dpms_state == VENUS_KMS_DPMS_REDUCED_ON,
+		"output 0 in REDUCED_ON");
+	CHECK(cfg.outputs[1].dpms_state == VENUS_KMS_DPMS_ON,
+		"output 1 remains DPMS_ON in clamshell");
+
+	/* Output 1 continues presenting cleanly while output 0 is blanked */
+	memset(&pr, 0, sizeof(pr));
+	pf.output_id = 1;
+	pf.frame_seq = 4;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr) == 0,
+		"external output 1 presents during clamshell");
+
+	/* Lid open -> DPMS ON restores output 0 cleanly */
+	sm.dpms_state = VENUS_KMS_DPMS_ON;
+	CHECK(venus_client_kms_set_mode(kms, &sm) == 0, "restore output 0 DPMS_ON");
+	memset(&pr, 0, sizeof(pr));
+	pf.output_id = 0;
+	pf.frame_seq = 5;
+	CHECK(venus_client_kms_present_frame(kms, &pf, &pr) == 0,
+		"output 0 presents after lid open");
+	if (pr.used_vram_gpu)
+		CHECK(pr.composited_crc32 == baseline_crc, "post-clamshell CRC matches baseline");
+
+	CHECK(venus_client_blob_destroy(kms, ctx, &fb) == 0, "fb destroy");
+	CHECK(venus_client_ctx_destroy(kms, ctx) == 0, "ctx destroy");
+	venus_client_disconnect(app3d);
+	venus_client_disconnect(kms);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Phase 3C suspend/resume, power isolation & clamshell DPMS verified (CRC=0x%08x)\n",
+		baseline_crc);
+	return 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -2113,6 +2259,7 @@ main(int argc, char **argv)
 		(void)test_kms_multi_output_and_live_hotplug(guestd_path);
 		(void)test_kms_hotplug_security_and_bounds(guestd_path);
 		(void)test_kms_heartbeat_and_sigkill_crash_recovery(guestd_path);
+		(void)test_phase3c_suspend_resume_and_clamshell_dpms(guestd_path);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}

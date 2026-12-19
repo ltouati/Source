@@ -919,27 +919,59 @@ VenusHWInterface::WaitForRetrace(bigtime_t timeout)
 status_t
 VenusHWInterface::SetDPMSMode(uint32 state)
 {
-	AutoReadLocker clientRead(fClientLock);
-	if (fClient == NULL)
-		return B_NO_INIT;
-	if (_IsClientDead()) {
+	if (state == 0 || (state & (state - 1)) != 0
+		|| (state & DPMSCapabilities()) != state)
+		return B_BAD_VALUE;
+
+	uint32 prevState = fDPMSState;
+	bool wakingUp = (state == B_DPMS_ON && prevState != B_DPMS_ON);
+
+	{
+		AutoReadLocker clientRead(fClientLock);
+		if (fClient == NULL)
+			return B_NO_INIT;
+		if (_IsClientDead()) {
+			fDPMSState = state;
+			return B_OK;
+		}
+		struct venus_cmd_kms_set_mode cmd;
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.output_id = fOutputIndex;
+		cmd.dpms_state = state;
+		cmd.vrr_enable = 0xFFFFFFFFU;
+		if (wakingUp) {
+			cmd.brightness_milli = 1U + (uint32_t)(fBrightness * 1000.0f + 0.5f);
+			if (cmd.brightness_milli > 1001U)
+				cmd.brightness_milli = 1001U;
+		}
+		int rc = venus_client_kms_set_mode(fClient, &cmd);
+		if (rc == VENUS_ERR_PIPE) {
+			_MarkClientDead();
+			fDPMSState = state;
+			return B_OK;
+		}
+		if (rc != 0)
+			return B_ERROR;
 		fDPMSState = state;
-		return B_OK;
 	}
-	struct venus_cmd_kms_set_mode cmd;
-	memset(&cmd, 0, sizeof(cmd));
-	cmd.output_id = fOutputIndex;
-	cmd.dpms_state = state;
-	cmd.vrr_enable = 0xFFFFFFFFU;
-	int rc = venus_client_kms_set_mode(fClient, &cmd);
-	if (rc == VENUS_ERR_PIPE) {
-		_MarkClientDead();
-		fDPMSState = state;
-		return B_OK;
+
+	if (wakingUp) {
+		ServerCursorReference cursor = Cursor();
+		if (cursor.IsSet())
+			SetCursor(cursor.Get());
+
+		if (LockParallelAccess()) {
+			BAutolock _(fFloatingOverlaysLock);
+			if (fRotation != 0 && fBackBuffer.IsSet()) {
+				_PresentRotatedFrame(fBackBuffer->Bounds(), false);
+			} else if (fFrontBuffer.InitCheck() == B_OK) {
+				_PresentWithOptionalCursor(0, 0, fFrontBuffer.Width(),
+					fFrontBuffer.Height(), false);
+			}
+			UnlockParallelAccess();
+		}
 	}
-	if (rc != 0)
-		return B_ERROR;
-	fDPMSState = state;
+
 	return B_OK;
 }
 
@@ -954,7 +986,11 @@ VenusHWInterface::DPMSMode()
 uint32
 VenusHWInterface::DPMSCapabilities()
 {
-	return B_DPMS_ON | B_DPMS_STAND_BY | B_DPMS_SUSPEND | B_DPMS_OFF;
+	uint32 caps = B_DPMS_ON | B_DPMS_STAND_BY | B_DPMS_SUSPEND | B_DPMS_OFF;
+	BAutolock locker(fConfigLock);
+	if (fOutputIndex == 0 && fKmsConfig.output_count > 1)
+		caps |= B_DPMS_REDUCED_ON;
+	return caps;
 }
 
 
@@ -1276,6 +1312,10 @@ VenusHWInterface::_PresentDirtyRect(int32 x, int32 y, uint32 w, uint32 h,
 		return B_NO_INIT;
 	if (_IsClientDead())
 		return B_OK;
+	if (fDPMSState == B_DPMS_OFF || fDPMSState == B_DPMS_SUSPEND
+		|| fDPMSState == B_DPMS_STAND_BY) {
+		return B_OK;
+	}
 
 	if (x < 0)
 		x = 0;

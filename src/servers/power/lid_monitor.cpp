@@ -23,10 +23,55 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <scheduler.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <syslog.h>
 #include <unistd.h>
+
+
+static bool
+signal_gpu_microvm_power(bool suspend)
+{
+	int fd = open("/var/run/gpu_microvm.pid", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0
+		|| st.st_size <= 0 || st.st_size > 32) {
+		close(fd);
+		return false;
+	}
+
+	char buf[33];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+
+	char* end = NULL;
+	long pid = strtol(buf, &end, 10);
+	if (end == buf || pid <= 1)
+		return false;
+
+	team_info info;
+	if (get_team_info((team_id)pid, &info) != B_OK
+		|| strstr(info.args, "gpu_microvm") == NULL) {
+		return false;
+	}
+
+	int sig = suspend ? SIGUSR1 : SIGUSR2;
+	if (kill((pid_t)pid, sig) != 0)
+		return false;
+
+	syslog(LOG_INFO, "power_daemon: signaled gpu_microvm (pid %ld) %s\n",
+		pid, suspend ? "SUSPEND" : "RESUME");
+	return true;
+}
 
 
 /*!	Switches the screen on or off. The daemon starts without a connection to
@@ -155,6 +200,7 @@ LidMonitor::_LidClosed()
 
 	fClamshell = false;
 	set_screen_power(false);
+	(void)signal_gpu_microvm_power(true);
 
 	fSchedulerMode = get_scheduler_mode();
 	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
@@ -203,6 +249,10 @@ LidMonitor::_LidOpened()
 		interface.AutoConfigure(AF_INET);
 	}
 	fInterfacesDown.MakeEmpty();
+
+	// Wake Reverse Venus GPU microVM before turning the screen back on
+	if (signal_gpu_microvm_power(false))
+		snooze(100000);
 
 	// last, as it waits for the app_server
 	set_screen_power(true);

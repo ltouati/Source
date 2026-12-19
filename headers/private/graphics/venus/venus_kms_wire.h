@@ -37,6 +37,7 @@ extern "C" {
 #define VENUS_KMS_DPMS_STAND_BY		2U
 #define VENUS_KMS_DPMS_SUSPEND		4U
 #define VENUS_KMS_DPMS_OFF		8U
+#define VENUS_KMS_DPMS_REDUCED_ON	16U	/* Clamshell: internal panel off, external active */
 
 /* Overlay flags */
 #define VENUS_KMS_OVERLAY_ALPHA_BLEND		(1U << 0)
