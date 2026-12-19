@@ -37,6 +37,7 @@ struct amdvi_page_pool {
 struct amdvi_unit {
 	bool present;
 	bool translation_enabled;
+	bool faulted;
 	uint16_t segment;
 	phys_addr_t reg_pa;
 	area_id reg_area;
@@ -299,6 +300,8 @@ amdvi_drain_events(struct amdvi_unit *u)
 static int
 amdvi_enable_unit_translation(struct amdvi_unit *u)
 {
+	if (u->faulted)
+		return EIO;
 	if (u->translation_enabled)
 		return 0;
 
@@ -340,7 +343,7 @@ amdvi_enable_unit_translation(struct amdvi_unit *u)
 	if (err == 0)
 		err = amdvi_cmd_wait_completion(u);
 	if (err != 0) {
-		amdvi_mmio_write64(u, AMDVI_REG_CONTROL, 0);
+		u->faulted = true;
 		return err;
 	}
 
@@ -557,7 +560,8 @@ nvmm_amdvi_get_info(struct nvmm_ioc_iommu_info *info)
 	for (uint32_t i = 0; i < AMDVI_IVRS_MAX_IVHD; i++) {
 		if (!sUnits[i].present)
 			continue;
-		amdvi_drain_events(&sUnits[i]);
+		if (!sUnits[i].faulted)
+			amdvi_drain_events(&sUnits[i]);
 		if (sUnits[i].translation_enabled)
 			info->enabled = 1U;
 	}
@@ -641,21 +645,35 @@ nvmm_amdvi_domain_unmap_page(struct nvmm_amdvi_domain *dom, gpaddr_t gpa)
 }
 
 
-extern "C" void
+extern "C" int
 nvmm_amdvi_domain_flush(struct nvmm_amdvi_domain *dom)
 {
 	if (dom == NULL)
-		return;
+		return EINVAL;
 	mutex_lock(&sAmdviLock);
 	struct amdvi_cmd inv = amdvi_cmd_inv_iommu_pages(dom->domain_id, 0,
 		true, true);
+	int error = 0;
 	for (uint32_t i = 0; i < AMDVI_IVRS_MAX_IVHD; i++) {
-		if (!sUnits[i].present || !sUnits[i].translation_enabled)
+		struct amdvi_unit *u = &sUnits[i];
+		if (!u->present)
 			continue;
-		if (amdvi_cmd_enqueue(&sUnits[i], &inv) == 0)
-			(void)amdvi_cmd_wait_completion(&sUnits[i]);
+		if (u->faulted) {
+			error = EIO;
+			break;
+		}
+		if (!u->translation_enabled)
+			continue;
+		error = amdvi_cmd_enqueue(u, &inv);
+		if (error == 0)
+			error = amdvi_cmd_wait_completion(u);
+		if (error != 0) {
+			u->faulted = true;
+			break;
+		}
 	}
 	mutex_unlock(&sAmdviLock);
+	return error;
 }
 
 
@@ -677,6 +695,25 @@ amdvi_write_dte_safe(struct amdvi_unit *u, uint16_t devid,
 
 
 static int
+amdvi_invalidate_requester(struct amdvi_unit *u, uint16_t devid, uint16_t domain)
+{
+	if (u->faulted)
+		return EIO;
+
+	struct amdvi_cmd inv_dte = amdvi_cmd_inv_devtab_entry(devid);
+	struct amdvi_cmd inv_pg = amdvi_cmd_inv_iommu_pages(domain, 0, true, true);
+	int error = amdvi_cmd_enqueue(u, &inv_dte);
+	if (error == 0)
+		error = amdvi_cmd_enqueue(u, &inv_pg);
+	if (error == 0)
+		error = amdvi_cmd_wait_completion(u);
+	if (error != 0)
+		u->faulted = true;
+	return error;
+}
+
+
+static int
 amdvi_check_device_locked(uint16_t segment, uint8_t bus, uint8_t dev,
 	uint8_t func, struct amdvi_unit **unit, uint16_t *effective_devid)
 {
@@ -692,6 +729,8 @@ amdvi_check_device_locked(uint16_t segment, uint8_t bus, uint8_t dev,
 		return EPERM;
 
 	struct amdvi_unit *u = &sUnits[index];
+	if (u->faulted)
+		return EIO;
 	if (!u->translation_enabled
 		&& (amdvi_mmio_read64(u, AMDVI_REG_CONTROL) & AMDVI_CTRL_IOMMU_EN) != 0) {
 		return EBUSY; // Do not replace firmware-owned translation.
@@ -721,8 +760,9 @@ nvmm_amdvi_check_device(uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func
 extern "C" int
 nvmm_amdvi_attach_device(struct nvmm_amdvi_domain *dom, uint16_t segment,
 	uint8_t bus, uint8_t dev, uint8_t func, nvmm_iommu_quiesce_func quiesce,
-	void *cookie)
+	void *cookie, bool *uncertain)
 {
+	*uncertain = false;
 	if (dom == NULL || quiesce == NULL)
 		return EINVAL;
 
@@ -732,34 +772,27 @@ nvmm_amdvi_attach_device(struct nvmm_amdvi_domain *dom, uint16_t segment,
 	int err = amdvi_check_device_locked(segment, bus, dev, func, &u, &eff_devid);
 	if (err == 0)
 		err = quiesce(cookie);
-	if (err == 0)
-		err = amdvi_enable_unit_translation(u);
 	if (err != 0) {
 		mutex_unlock(&sAmdviLock);
 		return err;
 	}
 
-	struct amdvi_dte dte = amdvi_encode_dte_translated(
-		dom->iopt.root_pa, dom->domain_id);
-	amdvi_write_dte_safe(u, eff_devid, &dte);
-
-	struct amdvi_cmd inv_dte = amdvi_cmd_inv_devtab_entry(eff_devid);
-	struct amdvi_cmd inv_pg = amdvi_cmd_inv_iommu_pages(dom->domain_id, 0,
-		true, true);
-	(void)amdvi_cmd_enqueue(u, &inv_dte);
-	(void)amdvi_cmd_enqueue(u, &inv_pg);
-	err = amdvi_cmd_wait_completion(u);
-	if (err != 0) {
-		struct amdvi_dte pt = amdvi_encode_dte_passthrough(
-			AMDVI_DOMAIN_ID_PASSTHROUGH);
-		amdvi_write_dte_safe(u, eff_devid, &pt);
-		mutex_unlock(&sAmdviLock);
-		return err;
+	*uncertain = true;
+	err = amdvi_enable_unit_translation(u);
+	if (err == 0) {
+		struct amdvi_dte dte = amdvi_encode_dte_translated(
+			dom->iopt.root_pa, dom->domain_id);
+		amdvi_write_dte_safe(u, eff_devid, &dte);
+		err = amdvi_invalidate_requester(u, eff_devid, dom->domain_id);
 	}
+	if (err == 0) {
+		u->attached_devices++;
+		*uncertain = false;
+	} else
+		u->faulted = true;
 
-	u->attached_devices++;
 	mutex_unlock(&sAmdviLock);
-	return 0;
+	return err;
 }
 
 
@@ -780,16 +813,27 @@ nvmm_amdvi_detach_device(struct nvmm_amdvi_domain *dom, uint16_t segment,
 	}
 
 	struct amdvi_unit *u = &sUnits[unitIdx];
-	struct amdvi_dte pt = amdvi_encode_dte_passthrough(
-		AMDVI_DOMAIN_ID_PASSTHROUGH);
-	amdvi_write_dte_safe(u, eff_devid, &pt);
+	if (u->faulted || !u->translation_enabled) {
+		mutex_unlock(&sAmdviLock);
+		return EIO;
+	}
 
-	struct amdvi_cmd inv_dte = amdvi_cmd_inv_devtab_entry(eff_devid);
-	struct amdvi_cmd inv_pg = amdvi_cmd_inv_iommu_pages(dom->domain_id, 0,
-		true, true);
-	(void)amdvi_cmd_enqueue(u, &inv_dte);
-	(void)amdvi_cmd_enqueue(u, &inv_pg);
-	(void)amdvi_cmd_wait_completion(u);
+	// Revoke and confirm the VM context before publishing host passthrough.
+	struct amdvi_dte deny = {};
+	deny.q[0] = AMDVI_DTE0_V;
+	amdvi_write_dte_safe(u, eff_devid, &deny);
+	int error = amdvi_invalidate_requester(u, eff_devid, dom->domain_id);
+	if (error == 0) {
+		struct amdvi_dte pt = amdvi_encode_dte_passthrough(
+			AMDVI_DOMAIN_ID_PASSTHROUGH);
+		amdvi_write_dte_safe(u, eff_devid, &pt);
+		error = amdvi_invalidate_requester(u, eff_devid,
+			AMDVI_DOMAIN_ID_PASSTHROUGH);
+	}
+	if (error != 0) {
+		mutex_unlock(&sAmdviLock);
+		return error;
+	}
 
 	if (u->attached_devices > 0)
 		u->attached_devices--;

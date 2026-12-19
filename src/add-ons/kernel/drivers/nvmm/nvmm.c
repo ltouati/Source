@@ -114,8 +114,8 @@ nvmm_machine_free(struct nvmm_machine *mach)
 }
 
 static int
-nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
-    struct nvmm_machine **ret, bool writer)
+nvmm_machine_get_internal(struct nvmm_owner *owner, nvmm_machid_t machid,
+    struct nvmm_machine **ret, bool writer, bool allow_quarantined)
 {
 	struct nvmm_machine *mach;
 
@@ -138,14 +138,25 @@ nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
 		os_rwl_unlock(&mach->lock);
 		return ENOENT;
 	}
-	if (__predict_false(mach->owner != owner &&
-	    owner != &nvmm_root_owner)) {
+	if (__predict_false(mach->owner == NULL ||
+	    (mach->owner != owner && owner != &nvmm_root_owner))) {
 		os_rwl_unlock(&mach->lock);
 		return EPERM;
+	}
+	if (!allow_quarantined && nvmm_pt_machine_is_quarantined(mach)) {
+		os_rwl_unlock(&mach->lock);
+		return EIO;
 	}
 	*ret = mach;
 
 	return 0;
+}
+
+static int
+nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
+    struct nvmm_machine **ret, bool writer)
+{
+	return nvmm_machine_get_internal(owner, machid, ret, writer, false);
 }
 
 static void
@@ -334,7 +345,7 @@ fail_vm:
 	return error;
 }
 
-static void
+static int
 nvmm_do_machine_destroy(struct nvmm_machine *mach)
 {
 	struct nvmm_cpu *vcpu;
@@ -345,7 +356,17 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 	 * Quiesce passthrough PCI devices, hardware MSI ISRs, and IOMMU domain
 	 * FIRST so no real hardware can DMA or fire ISRs during teardown.
 	 */
-	nvmm_pt_machine_destroy(mach);
+	error = nvmm_pt_machine_destroy(mach);
+	if (error != 0) {
+		// Retire the owner, but keep the slot, VM/cache references and
+		// domain ID. A device or stale IOTLB entry may still reference them.
+		if (mach->vpit != NULL) {
+			nvmm_vpit_destroy(mach->vpit);
+			mach->vpit = NULL;
+		}
+		__atomic_store_n(&mach->owner, NULL, __ATOMIC_RELEASE);
+		return error;
+	}
 
 	/*
 	 * Stop timer-driven IRQ sources FIRST so no asynchronous timer or
@@ -394,6 +415,7 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 	}
 
 	nvmm_machine_free(mach);
+	return 0;
 }
 
 static int
@@ -403,15 +425,15 @@ nvmm_machine_destroy(struct nvmm_owner *owner,
 	struct nvmm_machine *mach;
 	int error;
 
-	error = nvmm_machine_get(owner, args->machid, &mach, true);
+	error = nvmm_machine_get_internal(owner, args->machid, &mach, true, true);
 	if (error)
 		return error;
 
-	nvmm_do_machine_destroy(mach);
+	error = nvmm_do_machine_destroy(mach);
 
 	nvmm_machine_put(mach);
 
-	return 0;
+	return error;
 }
 
 static int
@@ -923,7 +945,7 @@ nvmm_gpa_map(struct nvmm_owner *owner, struct nvmm_ioc_gpa_map *args)
 	size_t off;
 	int error;
 
-	error = nvmm_machine_get(owner, args->machid, &mach, false);
+	error = nvmm_machine_get(owner, args->machid, &mach, true);
 	if (error)
 		return error;
 
@@ -962,6 +984,11 @@ nvmm_gpa_map(struct nvmm_owner *owner, struct nvmm_ioc_gpa_map *args)
 		goto out;
 	}
 
+	if (nvmm_pt_gpa_is_pinned(mach, gpa, args->size)) {
+		error = EBUSY;
+		goto out;
+	}
+
 	vmobj = nvmm_hmapping_getvmobj(mach, args->hva, args->size, &off);
 	if (vmobj == NULL) {
 		error = EINVAL;
@@ -988,7 +1015,7 @@ nvmm_gpa_unmap(struct nvmm_owner *owner, struct nvmm_ioc_gpa_unmap *args)
 	gpaddr_t gpa_end;
 	int error;
 
-	error = nvmm_machine_get(owner, args->machid, &mach, false);
+	error = nvmm_machine_get(owner, args->machid, &mach, true);
 	if (error)
 		return error;
 
@@ -1301,7 +1328,11 @@ nvmm_pt_dispatch_mach(struct nvmm_owner *owner, nvmm_machid_t machid,
 		return EPERM;
 #endif
 
-	error = nvmm_machine_get(owner, machid, &mach, false);
+	// Operations that can quarantine a VM must run with all vCPUs out.
+	bool writer = cmd == NVMM_IOC_PCI_ATTACH || cmd == NVMM_IOC_PCI_DETACH
+		|| cmd == NVMM_IOC_PCI_MSI_UNMAP || cmd == NVMM_IOC_IOMMU_MAP
+		|| cmd == NVMM_IOC_IOMMU_UNMAP;
+	error = nvmm_machine_get(owner, machid, &mach, writer);
 	if (error)
 		return error;
 
@@ -1476,9 +1507,16 @@ nvmm_shutdown_quiesce(void)
 	size_t i;
 
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
-		if (machines[i].present)
-			nvmm_pt_machine_quiesce(&machines[i]);
+		struct nvmm_machine *mach = &machines[i];
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE)
+		    || rw_lock_read_lock_with_timeout(&mach->lock, B_RELATIVE_TIMEOUT, 0) != B_OK) {
+			continue;
+		}
+		if (mach->present)
+			nvmm_pt_machine_quiesce(mach);
+		rw_lock_read_unlock(&mach->lock);
 	}
-	nvmm_vtd_quiesce_all();
+	// Keep active IOMMU tables armed until platform reset. A best-effort
+	// shutdown quiesce is not proof that outstanding DMA has drained.
 #endif
 }
