@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 
+#include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
 
@@ -195,6 +196,25 @@ AutoconfigLooper::_ReadyToRun()
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
 		fLastMediaStatus |= IFM_ACTIVE;
+	} else {
+		// If an initial fast scan already completed before we began watching
+		// WLAN events, kick off auto-join from the cached scan results now.
+		BNetworkDevice device(fDevice.String());
+		if (device.IsWireless()) {
+			wireless_network* networks = NULL;
+			uint32 count = 0;
+			if (device.GetNetworks(networks, count) == B_OK) {
+				delete[] networks;
+				uint32_t sequence = 0;
+				if (count > 0 && fAutoJoin.OnScan(system_time(), false,
+						sequence)) {
+					BMessage join(kMsgAutoJoinNetwork);
+					join.AddString("device", fDevice);
+					join.AddUInt32("sequence", (uint32)sequence);
+					fTarget.SendMessage(&join, this);
+				}
+			}
+		}
 	}
 }
 

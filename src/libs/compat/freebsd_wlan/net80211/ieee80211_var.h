@@ -619,7 +619,13 @@ struct ieee80211vap {
 	struct ieee80211_rx_histogram	*rx_histogram;
 	struct ieee80211_tx_histogram	*tx_histogram;
 
+#ifdef __HAIKU__
+	uint16_t		iv_scan_hint_freq;
+	uint16_t		iv_scan_hint_pad[3];
+	uint64_t		iv_spare[35];
+#else
 	uint64_t		iv_spare[36];
+#endif
 };
 MALLOC_DECLARE(M_80211_VAP);
 
