@@ -276,6 +276,228 @@ test_high_rate_diagonal_motion()
 }
 
 
+static void
+test_mac_trackpad_gestures()
+{
+	touchpad_specs specs;
+	memset(&specs, 0, sizeof(specs));
+	specs.areaStartX = 0;
+	specs.areaEndX = 4100;
+	specs.areaStartY = 0;
+	specs.areaEndY = 2812;
+	specs.realMaxPressure = 50;
+	specs.maxPressure = 255;
+
+	touchpad_settings settings = kDefaultTouchpadSettings;
+	settings.scroll_rightrange = 0.0f;
+	settings.scroll_bottomrange = 0.0f;
+	settings.finger_click = true;
+	settings.software_button_areas = false;
+	settings.scroll_twofinger = true;
+	settings.scroll_twofinger_horizontal = true;
+	settings.scroll_twofinger_natural_scrolling = true;
+
+	// 1. Click stabilization absorbs tiny finger-roll jitter right on press,
+	//    while larger deliberate motion breaks out cleanly into a drag.
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+		tm.click_speed = 500000;
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x01;
+		ev.fingerWidth = 5;
+		ev.xPosition = 2000;
+		ev.yPosition = 1400;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		tm.EventToMovement(&ev, &res, timeout);
+
+		// Press clickpad with a tiny 20-unit fingertip roll (~1-2 px)
+		ev.buttons = 1;
+		ev.xPosition = 2020;
+		ev.yPosition = 1415;
+		tm.EventToMovement(&ev, &res, timeout);
+		report(res.buttons == 1 && res.xdelta == 0 && res.ydelta == 0,
+			"click stabilization suppresses small press jitter", "");
+
+		// Large drag breaks through stabilization immediately
+		ev.xPosition = 2200;
+		ev.yPosition = 1415;
+		tm.EventToMovement(&ev, &res, timeout);
+		report(res.buttons == 1 && res.xdelta > 5,
+			"deliberate drag breaks out of click stabilization", "");
+	}
+
+	// 2. Latched 2-finger click stays right-button even if one finger lifts
+	//    slightly before the physical switch releases.
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x03;
+		ev.fingerWidth = 0;
+		ev.buttons = 1;
+		ev.xPosition = 2000;
+		ev.yPosition = 1400;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool pressedRight = (res.buttons == 2);
+
+		// Lift one finger while switch is still pressed
+		ev.fingers = 0x01;
+		ev.fingerWidth = 5;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool stayedRight = (res.buttons == 2);
+
+		report(pressedRight && stayedRight,
+			"latched 2-finger click stays right-button while held", "");
+	}
+
+	// 3. Crisp 1-finger tap emits down then schedules 10 ms release (not 200 ms).
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+		tm.click_speed = 500000;
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x01;
+		ev.fingerWidth = 5;
+		ev.xPosition = 2000;
+		ev.yPosition = 1400;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		tm.EventToMovement(&ev, &res, timeout);
+
+		// Lift finger
+		memset(&ev, 0, sizeof(ev));
+		ev.fingerWidth = 4;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool tappedDown = (res.buttons == 1 && timeout <= 15000);
+
+		// Next tick emits crisp button release
+		tm.EventToMovement(&ev, &res, timeout);
+		bool tappedUp = (res.buttons == 0 && timeout == B_INFINITE_TIMEOUT);
+
+		report(tappedDown && tappedUp,
+			"crisp tap emits immediate press and 10ms release", "");
+	}
+
+	// 4. Two-finger flick launches inertial scroll and touch stops it dead.
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x03;
+		ev.fingerWidth = 0;
+		ev.xPosition = 2000;
+		ev.yPosition = 1000;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		for (int i = 0; i < 8; i++) {
+			ev.yPosition = 1000 + i * 160;
+			tm.EventToMovement(&ev, &res, timeout);
+			snooze(8000);
+		}
+
+		// Lift fingers to trigger inertial coasting
+		memset(&ev, 0, sizeof(ev));
+		ev.fingerWidth = 4;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool launched = (timeout > 0 && timeout <= 20000);
+
+		int32 coastSteps = 0;
+		for (int i = 0; i < 6; i++) {
+			snooze(16000);
+			tm.EventToMovement(&ev, &res, timeout);
+			coastSteps += abs(res.wheel_ydelta);
+		}
+
+		// Touching down cancels inertia immediately
+		ev.zPressure = 40;
+		ev.fingers = 0x01;
+		ev.fingerWidth = 5;
+		ev.xPosition = 2000;
+		ev.yPosition = 1400;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool stoppedOnTouch = (res.wheel_ydelta == 0
+			&& timeout == B_INFINITE_TIMEOUT);
+
+		report(launched && coastSteps > 0 && stoppedOnTouch,
+			"inertial 2-finger scroll coasts on flick and stops on touch", "");
+	}
+
+	// 5. Three-finger slide enters 3-finger drag (left button held) and releases
+	//    on lift, while 4-finger horizontal swipe triggers workspace switch.
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x07;
+		ev.fingerWidth = 1;
+		ev.xPosition = 1500;
+		ev.yPosition = 1400;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		tm.EventToMovement(&ev, &res, timeout);
+
+		bool dragged = false;
+		for (int i = 1; i <= 10; i++) {
+			ev.xPosition = 1500 + i * 40;
+			tm.EventToMovement(&ev, &res, timeout);
+			if (res.buttons == 1 && res.xdelta > 0)
+				dragged = true;
+		}
+		memset(&ev, 0, sizeof(ev));
+		ev.fingerWidth = 4;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool released = (res.buttons == 0);
+		report(dragged && released,
+			"3-finger slide performs left-button drag and releases on lift", "");
+
+		// 4-finger horizontal swipe
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x0f;
+		ev.fingerWidth = 1;
+		ev.xPosition = 2500;
+		ev.yPosition = 1400;
+		tm.EventToMovement(&ev, &res, timeout);
+
+		ev.xPosition = 2000;
+		tm.EventToMovement(&ev, &res, timeout);
+		int32 sx = 0, sy = 0;
+		bool swiped = tm.ConsumeWorkspaceSwipe(sx, sy);
+		report(swiped && sx == 1 && sy == 0 && res.buttons == 0,
+			"4-finger swipe left triggers next workspace once", "");
+	}
+}
+
+
 int
 main()
 {
@@ -283,6 +505,7 @@ main()
 	test_touchpad_area("touchpad area of width 5000", 0, 5000);
 	test_touchpad_area("touchpad area of width 40000", 0, 40000);
 	test_high_rate_diagonal_motion();
+	test_mac_trackpad_gestures();
 	test_short_mouse_map();
 	test_method_lock();
 
