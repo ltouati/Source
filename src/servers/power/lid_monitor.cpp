@@ -10,7 +10,6 @@
 #include "lid_monitor.h"
 
 #include <Accelerant.h>
-#include <add-ons/network_settings/NetworkSettings.h>
 #include <FindDirectory.h>
 #include <NetworkAddress.h>
 #include <NetworkDevice.h>
@@ -73,30 +72,6 @@ signal_gpu_microvm_power(bool suspend)
 
 	syslog(LOG_INFO, "power_daemon: signaled gpu_microvm (pid %ld) %s\n",
 		pid, suspend ? "SUSPEND" : "RESUME");
-	return true;
-}
-
-
-static bool
-is_saved_rejoinable_network(const wireless_network& network, BString& outName)
-{
-	size_t length = strnlen(network.name, sizeof(network.name));
-	if (length == 0)
-		return false;
-
-	BString name(network.name, length);
-	BNetworkKit::BNetworkSettings settings;
-	BMessage saved;
-	if (settings.GetNetwork(name.String(), saved) != B_OK)
-		return false;
-
-	if (network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE
-		&& !saved.HasUInt32("authentication_mode")
-		&& !saved.HasString("password")) {
-		return false;
-	}
-
-	outName = name;
 	return true;
 }
 
@@ -269,7 +244,7 @@ LidMonitor::_LidClosed()
 	fSchedulerMode = get_scheduler_mode();
 	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 
-	fInterfacesDown.clear();
+	fInterfacesDown.MakeEmpty();
 	if (fDisableWifi) {
 		BNetworkRoster& roster = BNetworkRoster::Default();
 		BNetworkInterface interface;
@@ -282,24 +257,18 @@ LidMonitor::_LidClosed()
 			if (!device.IsWireless())
 				continue;
 
-			DownInterface saved;
-			saved.interfaceName = interface.Name();
-			wireless_network network;
-			uint32 networkCookie = 0;
-			if (device.GetNextAssociatedNetwork(networkCookie, network) == B_OK)
-				is_saved_rejoinable_network(network, saved.networkName);
-
 			leave_wireless_network(device);
 			if (interface.SetFlags(flags
 					& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING))
 					== B_OK) {
-				fInterfacesDown.push_back(saved);
+				fInterfacesDown.Add(interface.Name());
 			}
 		}
 	}
 
 	syslog(LOG_INFO, "power_daemon: lid closed: screen off, power saving, "
-		"%" B_PRIuSIZE " wireless interfaces down\n", fInterfacesDown.size());
+		"%" B_PRId32 " wireless interfaces down\n",
+		fInterfacesDown.CountStrings());
 }
 
 
@@ -317,21 +286,16 @@ LidMonitor::_LidOpened()
 		fSchedulerMode = -1;
 	}
 
-	// Bring wireless interfaces back up and trigger an immediate rejoin for
-	// remembered saved networks instead of waiting for a full initial scan.
-	for (size_t i = 0; i < fInterfacesDown.size(); i++) {
-		const DownInterface& saved = fInterfacesDown[i];
-		BNetworkInterface interface(saved.interfaceName.String());
+	// Bring wireless interfaces back up; net_server restores auto-join and
+	// DHCP (using its cached channel/SSID hint when available).
+	for (int32 i = 0; i < fInterfacesDown.CountStrings(); i++) {
+		BNetworkInterface interface(fInterfacesDown.StringAt(i).String());
 		if (interface.AutoConfigure(AF_INET) != B_OK
 			|| (interface.Flags() & IFF_UP) == 0) {
 			interface.SetFlags(interface.Flags() | IFF_UP);
 		}
-		if (!saved.networkName.IsEmpty()) {
-			BNetworkDevice device(saved.interfaceName.String());
-			device.JoinNetwork(saved.networkName.String());
-		}
 	}
-	fInterfacesDown.clear();
+	fInterfacesDown.MakeEmpty();
 
 	// Wake Reverse Venus GPU microVM before turning the screen back on
 	if (signal_gpu_microvm_power(false))

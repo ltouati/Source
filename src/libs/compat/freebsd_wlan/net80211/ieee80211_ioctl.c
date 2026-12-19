@@ -3187,7 +3187,10 @@ ieee80211_ioctl_set80211(struct ieee80211vap *vap, u_long cmd, struct ieee80211r
 	case IEEE80211_IOC_HAIKU_SCAN_HINT: {
 		struct ieee80211_haiku_scan_hint hint;
 		struct ieee80211_scan_state *ss;
+		uint16_t valid_freq = 0;
 
+		if (vap->iv_opmode != IEEE80211_M_STA)
+			return EOPNOTSUPP;
 		if (ireq->i_len != sizeof(hint))
 			return EINVAL;
 		error = copyin(ireq->i_data, &hint, sizeof(hint));
@@ -3197,7 +3200,16 @@ ieee80211_ioctl_set80211(struct ieee80211vap *vap, u_long cmd, struct ieee80211r
 			return EINVAL;
 
 		IEEE80211_LOCK(ic);
-		vap->iv_scan_hint_freq = hint.i_freq;
+		if (hint.i_freq != 0) {
+			int j;
+			for (j = 0; j < ic->ic_nchans; j++) {
+				if (ic->ic_channels[j].ic_freq == hint.i_freq) {
+					valid_freq = hint.i_freq;
+					break;
+				}
+			}
+		}
+		vap->iv_scan_hint_freq = valid_freq;
 		if (vap->iv_state == IEEE80211_S_INIT && hint.i_ssid_len > 0) {
 			vap->iv_scanreq_flags = IEEE80211_SCAN_ACTIVE |
 			    IEEE80211_SCAN_ONCE | IEEE80211_SCAN_NOJOIN |
@@ -3205,25 +3217,23 @@ ieee80211_ioctl_set80211(struct ieee80211vap *vap, u_long cmd, struct ieee80211r
 			vap->iv_scanreq_duration = IEEE80211_SCAN_FOREVER;
 			vap->iv_scanreq_mindwell = 0;
 			vap->iv_scanreq_maxdwell = 0;
-			vap->iv_scanreq_nssid = 1;
 			vap->iv_scanreq_ssid[0].len = hint.i_ssid_len;
 			memcpy(vap->iv_scanreq_ssid[0].ssid, hint.i_ssid,
 			    hint.i_ssid_len);
+			vap->iv_scanreq_nssid = 1;
 			vap->iv_flags_ext |= IEEE80211_FEXT_SCANREQ;
 		} else if ((ic->ic_flags & IEEE80211_F_SCAN) != 0 &&
 		    (ss = ic->ic_scan) != NULL && ss->ss_vap == vap &&
 		    (ss->ss_flags & IEEE80211_SCAN_BGSCAN) == 0 &&
 		    ss->ss_nssid == 0 && hint.i_ssid_len > 0) {
 			int k;
-			ss->ss_nssid = 1;
+			/* Populate SSID entry before exposing ss_nssid/PICK1ST. */
 			ss->ss_ssid[0].len = hint.i_ssid_len;
 			memcpy(ss->ss_ssid[0].ssid, hint.i_ssid,
 			    hint.i_ssid_len);
-			ss->ss_flags |= IEEE80211_SCAN_PICK1ST |
-			    IEEE80211_SCAN_NOJOIN;
-			if (hint.i_freq != 0) {
+			if (valid_freq != 0) {
 				for (k = ss->ss_next; k < ss->ss_last; k++) {
-					if (ss->ss_chans[k]->ic_freq == hint.i_freq) {
+					if (ss->ss_chans[k]->ic_freq == valid_freq) {
 						if (k > ss->ss_next) {
 							struct ieee80211_channel *c =
 							    ss->ss_chans[k];
@@ -3237,6 +3247,9 @@ ieee80211_ioctl_set80211(struct ieee80211vap *vap, u_long cmd, struct ieee80211r
 					}
 				}
 			}
+			ss->ss_nssid = 1;
+			ss->ss_flags |= IEEE80211_SCAN_PICK1ST |
+			    IEEE80211_SCAN_NOJOIN;
 		}
 		IEEE80211_UNLOCK(ic);
 		error = 0;

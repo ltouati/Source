@@ -1010,6 +1010,10 @@ scan_done(struct ieee80211_scan_state *ss, int scandone)
 	ss_priv->ss_iflags &= ~(ISCAN_PAUSE | ISCAN_ABORT | ISCAN_DEFAULT_MAXDWELL);
 	ss_priv->ss_scanend = 0;
 	ss->ss_flags &= ~(IEEE80211_SCAN_ONCE | IEEE80211_SCAN_PICK1ST);
+#ifdef __HAIKU__
+	if (vap != NULL)
+		vap->iv_scan_hint_freq = 0;
+#endif
 	IEEE80211_UNLOCK(ic);
 #undef ISCAN_REP
 }
