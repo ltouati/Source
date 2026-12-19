@@ -267,6 +267,18 @@ renku_vn_winsys_bo_sync(struct renku_vn_winsys *ws,
 }
 
 static inline int
+renku_vn_winsys_bo_sync_dirty(struct renku_vn_winsys *ws,
+	const struct renku_vn_bo *bo, uint32_t direction,
+	uint64_t offset, uint64_t size,
+	uint64_t *dirty_start_out, uint64_t *dirty_end_out)
+{
+	if (ws == NULL || ws->client == NULL || bo == NULL)
+		return VENUS_ERR_INVALID;
+	return venus_client_blob_sync_range(ws->client, ws->ctx_id, &bo->blob,
+		direction, offset, size, dirty_start_out, dirty_end_out);
+}
+
+static inline int
 renku_vn_winsys_bo_get_map_info(struct renku_vn_winsys *ws,
 	const struct renku_vn_bo *bo, struct venus_rsp_blob_map_info *out_info)
 {

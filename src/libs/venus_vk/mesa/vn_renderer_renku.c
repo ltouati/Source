@@ -48,6 +48,9 @@ struct renku_bo {
 	uint32_t blob_flags;
 	VkMemoryPropertyFlags mem_flags;
 	bool mapped;
+	bool explicit_coherency;
+	uint64_t flush_lo;
+	uint64_t flush_hi;
 	uint8_t *shadow;
 	struct list_head mapped_head;
 };
@@ -124,16 +127,25 @@ renku_sync_bo_to_device_dirty_locked(struct renku_renderer *renku,
 			continue;
 		}
 		size_t run_start = off;
+		size_t run_end = off + chunk;
+		size_t clean_gap = 0;
 		off += chunk;
 		while (off < total) {
 			size_t c2 = total - off;
 			if (c2 > RENKU_PAGE_SIZE)
 				c2 = RENKU_PAGE_SIZE;
-			if (memcmp(src + off, bo->shadow + off, c2) == 0)
-				break;
+			if (memcmp(src + off, bo->shadow + off, c2) == 0) {
+				clean_gap += c2;
+				off += c2;
+				if (clean_gap >= 4U * RENKU_PAGE_SIZE)
+					break;
+				continue;
+			}
+			clean_gap = 0;
 			off += c2;
+			run_end = off;
 		}
-		size_t run_len = off - run_start;
+		size_t run_len = run_end - run_start;
 		if (renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
 				VENUS_BLOB_SYNC_TO_DEVICE, run_start, run_len) == 0) {
 			memcpy(bo->shadow + run_start, src + run_start, run_len);
@@ -148,18 +160,35 @@ renku_sync_mapped_bos_locked(struct renku_renderer *renku, bool to_device)
 		renku->gpu_submit_seq++;
 		list_for_each_entry(struct renku_bo, bo, &renku->mapped_bos,
 				mapped_head) {
-			renku_sync_bo_to_device_dirty_locked(renku, bo);
+			if (bo->explicit_coherency) {
+				if (bo->flush_hi > bo->flush_lo) {
+					uint64_t fl = bo->flush_lo;
+					uint64_t len = bo->flush_hi - fl;
+					bo->flush_lo = 0;
+					bo->flush_hi = 0;
+					(void)renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+						VENUS_BLOB_SYNC_TO_DEVICE, fl, len);
+				}
+			} else {
+				renku_sync_bo_to_device_dirty_locked(renku, bo);
+			}
 		}
 	} else {
 		list_for_each_entry(struct renku_bo, bo, &renku->mapped_bos,
 				mapped_head) {
+			if (bo->explicit_coherency)
+				continue;
 			if (bo->base.mmap_size > 0 && bo->base.mmap_ptr != NULL) {
-				if (renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+				uint64_t dstart = 0;
+				uint64_t dend = bo->base.mmap_size;
+				if (renku_vn_winsys_bo_sync_dirty(renku->ws, &bo->rbo,
 						VENUS_BLOB_SYNC_FROM_DEVICE, 0,
-						bo->base.mmap_size) == 0 &&
-				    bo->shadow != NULL) {
-					memcpy(bo->shadow, bo->base.mmap_ptr,
-						bo->base.mmap_size);
+						bo->base.mmap_size, &dstart, &dend) == 0 &&
+				    bo->shadow != NULL && dend > dstart &&
+				    dend <= bo->base.mmap_size) {
+					memcpy(bo->shadow + dstart,
+						(const uint8_t *)bo->base.mmap_ptr + dstart,
+						(size_t)(dend - dstart));
 				}
 			}
 		}
@@ -467,12 +496,31 @@ renku_bo_flush(struct vn_renderer *renderer, struct vn_renderer_bo *_bo,
 	if (size == 0)
 		return;
 
+	uint64_t lo = (uint64_t)offset;
+	uint64_t hi = lo + (uint64_t)size;
+
 	mtx_lock(&renku->lock);
-	if (renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
-			VENUS_BLOB_SYNC_TO_DEVICE, offset, size) == 0 &&
-	    bo->shadow != NULL && bo->base.mmap_ptr != NULL) {
-		memcpy(bo->shadow + offset,
-			(const uint8_t *)bo->base.mmap_ptr + offset, (size_t)size);
+	if (!bo->explicit_coherency) {
+		bo->explicit_coherency = true;
+		free(bo->shadow);
+		bo->shadow = NULL;
+	}
+	if (bo->flush_hi == 0) {
+		bo->flush_lo = lo;
+		bo->flush_hi = hi;
+	} else if ((lo <= bo->flush_hi || lo - bo->flush_hi <= 65536ULL) &&
+	           (hi >= bo->flush_lo || bo->flush_lo - hi <= 65536ULL)) {
+		if (lo < bo->flush_lo)
+			bo->flush_lo = lo;
+		if (hi > bo->flush_hi)
+			bo->flush_hi = hi;
+	} else {
+		/* Disjoint range > 64 KiB apart: push prior range immediately. */
+		(void)renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+			VENUS_BLOB_SYNC_TO_DEVICE, bo->flush_lo,
+			bo->flush_hi - bo->flush_lo);
+		bo->flush_lo = lo;
+		bo->flush_hi = hi;
 	}
 	mtx_unlock(&renku->lock);
 }
@@ -491,12 +539,21 @@ renku_bo_invalidate(struct vn_renderer *renderer, struct vn_renderer_bo *_bo,
 		return;
 
 	mtx_lock(&renku->lock);
-	if (renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
-			VENUS_BLOB_SYNC_FROM_DEVICE, offset, size) == 0 &&
-	    bo->shadow != NULL && bo->base.mmap_ptr != NULL) {
-		memcpy(bo->shadow + offset,
-			(const uint8_t *)bo->base.mmap_ptr + offset, (size_t)size);
+	if (!bo->explicit_coherency) {
+		bo->explicit_coherency = true;
+		free(bo->shadow);
+		bo->shadow = NULL;
 	}
+	if (bo->flush_hi > bo->flush_lo) {
+		uint64_t fl = bo->flush_lo;
+		uint64_t len = bo->flush_hi - fl;
+		bo->flush_lo = 0;
+		bo->flush_hi = 0;
+		(void)renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+			VENUS_BLOB_SYNC_TO_DEVICE, fl, len);
+	}
+	(void)renku_vn_winsys_bo_sync(renku->ws, &bo->rbo,
+		VENUS_BLOB_SYNC_FROM_DEVICE, offset, size);
 	mtx_unlock(&renku->lock);
 }
 

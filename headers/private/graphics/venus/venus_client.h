@@ -75,6 +75,11 @@ int venus_client_blob_sync(struct venus_client *client, uint32_t ctx_id,
 	const struct venus_blob *blob, uint32_t direction,
 	uint64_t offset, uint64_t size);
 
+int venus_client_blob_sync_range(struct venus_client *client, uint32_t ctx_id,
+	const struct venus_blob *blob, uint32_t direction,
+	uint64_t offset, uint64_t size,
+	uint64_t *dirty_start_out, uint64_t *dirty_end_out);
+
 int venus_client_blob_get_map_info(struct venus_client *client, uint32_t ctx_id,
 	uint32_t resource_id, struct venus_rsp_blob_map_info *out_info);
 

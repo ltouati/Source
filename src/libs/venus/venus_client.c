@@ -33,8 +33,12 @@
 #include <graphics/venus/venus_ring.h>
 
 #define VENUS_DEFAULT_TIMEOUT_MS	5000U
+#define VENUS_PAUSE_ITERS		8000U
+#define VENUS_YIELD_ITERS		16U
 #define VENUS_SPIN_ITERS		200U
 #define VENUS_MAX_CLIENT_SLOTS		4U
+#define VENUS_BAR4_DIRECT_MAX_BO	(4ULL << 20)
+#define VENUS_BAR4_HEADROOM_MIN		(12ULL << 20)
 
 struct venus_client {
 	int ctrl_fd;
@@ -218,7 +222,7 @@ venus_wait_guest_activity(struct venus_client *c, uint64_t deadline_ms)
 	struct pollfd pfd;
 
 	/* Short user-space spin before blocking in poll() for fast GPU frames */
-	for (unsigned int i = 0; i < 4000; i++) {
+	for (unsigned int i = 0; i < 2000; i++) {
 		if (venus_ring_used(&c->g2h) > 0)
 			return 0;
 #if defined(__x86_64__) || defined(__i386__)
@@ -309,13 +313,15 @@ venus_wait_reply_locked(struct venus_client *c, uint64_t request_id,
 {
 	uint64_t deadline = venus_monotonic_ms() + timeout_ms;
 	uint8_t scratch[VENUS_MAX_MSG_PAYLOAD];
-	unsigned int spins = 0;
+	unsigned int pauses = 0;
+	unsigned int yields = 0;
 
 	for (;;) {
 		struct venus_msg_header hdr;
 		int rc = venus_ring_pop(&c->g2h, &hdr, scratch, sizeof(scratch));
 		if (rc == 0) {
-			spins = 0;
+			pauses = 0;
+			yields = 0;
 			if (hdr.opcode == VENUS_EVT_FENCE_SIGNAL &&
 			    hdr.payload_size >= sizeof(struct venus_evt_fence_signal)) {
 				struct venus_evt_fence_signal evt;
@@ -347,7 +353,15 @@ venus_wait_reply_locked(struct venus_client *c, uint64_t request_id,
 		if (rc != VENUS_ERR_AGAIN)
 			return rc;
 
-		if (spins++ < VENUS_SPIN_ITERS) {
+		if (pauses < VENUS_PAUSE_ITERS) {
+			pauses++;
+#if defined(__x86_64__) || defined(__i386__)
+			__builtin_ia32_pause();
+#endif
+			continue;
+		}
+		if (yields < VENUS_YIELD_ITERS) {
+			yields++;
 			sched_yield();
 			continue;
 		}
@@ -783,7 +797,15 @@ venus_client_blob_create(struct venus_client *c, uint32_t ctx_id,
 	bool want_host_shadow = (blob_mem == VENUS_BLOB_MEM_HOST3D &&
 		(blob_flags & VENUS_BLOB_FLAG_HOST_SHADOW) != 0);
 	uint32_t wire_flags = blob_flags & ~VENUS_BLOB_FLAG_HOST_SHADOW;
-	if (want_host_shadow && aligned_size <= (1ULL << 30)) {
+	/*
+	 * Prefer direct BAR4 WB placement for active <= 4 MiB HOST3D BOs while
+	 * keeping >= 12 MiB BAR4 headroom for rings, shmems, and the bounce
+	 * window; spill larger or overflow BOs cleanly into host RAM.
+	 */
+	bool prefer_direct_bar4 = (want_host_shadow &&
+		aligned_size <= VENUS_BAR4_DIRECT_MAX_BO &&
+		venus_arena_free_bytes(&c->arena) >= aligned_size + VENUS_BAR4_HEADROOM_MIN);
+	if (want_host_shadow && !prefer_direct_bar4 && aligned_size <= (1ULL << 30)) {
 		void *host_buf = calloc(1, (size_t)aligned_size);
 		if (host_buf != NULL) {
 			res_id = venus_alloc_resource_id(c);
@@ -912,9 +934,10 @@ venus_client_blob_destroy(struct venus_client *c, uint32_t ctx_id,
 
 
 int
-venus_client_blob_sync(struct venus_client *c, uint32_t ctx_id,
+venus_client_blob_sync_range(struct venus_client *c, uint32_t ctx_id,
 	const struct venus_blob *blob, uint32_t direction,
-	uint64_t offset, uint64_t size)
+	uint64_t offset, uint64_t size,
+	uint64_t *dirty_start_out, uint64_t *dirty_end_out)
 {
 	struct venus_msg_header hdr;
 	struct venus_cmd_blob_sync cmd;
@@ -927,6 +950,11 @@ venus_client_blob_sync(struct venus_client *c, uint32_t ctx_id,
 		return VENUS_ERR_INVALID;
 	if (offset > blob->size || size > blob->size - offset)
 		return VENUS_ERR_INVALID;
+
+	if (dirty_start_out != NULL)
+		*dirty_start_out = offset;
+	if (dirty_end_out != NULL)
+		*dirty_end_out = offset + size;
 
 	venus_client_lock(c);
 	if (blob->shm_offset == 0) {
@@ -1003,6 +1031,9 @@ venus_client_blob_sync(struct venus_client *c, uint32_t ctx_id,
 		return rc;
 	}
 
+	bool want_dirty = (direction == VENUS_BLOB_SYNC_FROM_DEVICE &&
+		dirty_start_out != NULL && dirty_end_out != NULL);
+
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.opcode = VENUS_CMD_BLOB_SYNC;
 	hdr.flags = VENUS_MSG_FLAG_SYNC;
@@ -1011,19 +1042,42 @@ venus_client_blob_sync(struct venus_client *c, uint32_t ctx_id,
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.resource_id = blob->resource_id;
-	cmd.direction = direction;
+	cmd.direction = direction | (want_dirty ? VENUS_BLOB_SYNC_FLAG_DIRTY_RANGE : 0U);
 	cmd.offset = offset;
 	cmd.size = size;
+
+	uint64_t dirty_rsp[2] = { offset, offset + size };
+	uint32_t rsp_len = 0;
 
 	rc = venus_push_h2g_blocking(c, &hdr, &cmd, sizeof(cmd), NULL, 0,
 		VENUS_DEFAULT_TIMEOUT_MS);
 	if (rc == 0) {
 		rc = venus_wait_reply_locked(c, hdr.request_id,
-			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_RSP_GENERIC, want_dirty ? dirty_rsp : NULL,
+			want_dirty ? (uint32_t)sizeof(dirty_rsp) : 0U,
+			want_dirty ? &rsp_len : NULL,
 			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	if (rc == 0 && want_dirty && rsp_len >= sizeof(dirty_rsp)) {
+		uint64_t ds = dirty_rsp[0];
+		uint64_t de = dirty_rsp[1];
+		if (ds <= de && de <= blob->size) {
+			*dirty_start_out = ds;
+			*dirty_end_out = de;
+		}
 	}
 	venus_client_unlock(c);
 	return rc;
+}
+
+
+int
+venus_client_blob_sync(struct venus_client *c, uint32_t ctx_id,
+	const struct venus_blob *blob, uint32_t direction,
+	uint64_t offset, uint64_t size)
+{
+	return venus_client_blob_sync_range(c, ctx_id, blob, direction,
+		offset, size, NULL, NULL);
 }
 
 
@@ -1169,7 +1223,8 @@ venus_client_wait_fence(struct venus_client *c, uint64_t fence_id,
 {
 	uint64_t deadline;
 	uint8_t scratch[VENUS_MAX_MSG_PAYLOAD];
-	unsigned int spins = 0;
+	unsigned int pauses = 0;
+	unsigned int yields = 0;
 
 	if (c == NULL)
 		return VENUS_ERR_INVALID;
@@ -1197,7 +1252,8 @@ venus_client_wait_fence(struct venus_client *c, uint64_t fence_id,
 		struct venus_msg_header hdr;
 		int rc = venus_ring_pop(&c->g2h, &hdr, scratch, sizeof(scratch));
 		if (rc == 0) {
-			spins = 0;
+			pauses = 0;
+			yields = 0;
 			if (hdr.opcode == VENUS_EVT_FENCE_SIGNAL &&
 			    hdr.payload_size >= sizeof(struct venus_evt_fence_signal)) {
 				struct venus_evt_fence_signal evt;
@@ -1215,7 +1271,15 @@ venus_client_wait_fence(struct venus_client *c, uint64_t fence_id,
 			return rc;
 		}
 
-		if (spins++ < VENUS_SPIN_ITERS) {
+		if (pauses < VENUS_PAUSE_ITERS) {
+			pauses++;
+#if defined(__x86_64__) || defined(__i386__)
+			__builtin_ia32_pause();
+#endif
+			continue;
+		}
+		if (yields < VENUS_YIELD_ITERS) {
+			yields++;
 			sched_yield();
 			continue;
 		}

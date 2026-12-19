@@ -1,0 +1,203 @@
+--- a/src/HGL/GLView.cpp
++++ b/src/HGL/GLView.cpp
+@@ -22,6 +22,7 @@
+ #include <string.h>
+ #include <dlfcn.h>
+ #include <algorithm>
++#include <atomic>
+ 
+ #include <DirectWindow.h>
+ #include <Referenceable.h>
+@@ -73,7 +74,7 @@
+ private:
+     status_t Init();
+ 
+-    pthread_mutex_t fLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
++    pthread_mutex_t fLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+     status_t fStatus = B_NO_INIT;
+     void *libEgl {};
+ 
+@@ -96,8 +97,8 @@
+ 
+     EGLContext eglCtx = EGL_NO_CONTEXT;
+     EGLSurface eglSurf = EGL_NO_SURFACE;
+-    uint32_t width = 0;
+-    uint32_t height = 0;
++    std::atomic<uint32_t> width{0};
++    std::atomic<uint32_t> height{0};
+ 
+     class BitmapHook: public ::BitmapHook {
+     private:
+@@ -108,7 +109,11 @@
+         void GetSize(uint32_t &width, uint32_t &height) override;
+         BBitmap *SetBitmap(BBitmap *bmp) override;
+     } fBmpHook;
+-    pthread_mutex_t fLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
++    pthread_mutex_t fLock = PTHREAD_MUTEX_INITIALIZER;
++    pthread_cond_t fDrawDoneCond = PTHREAD_COND_INITIALIZER;
++    BBitmap *fDrawingBitmap = NULL;
++    std::atomic<bool> fInvalidatePending{false};
++    std::atomic<bigtime_t> fLastInvalidateUs{0};
+     ObjectDeleter<BBitmap> fBitmap;
+ 
+     ~Renderer();
+@@ -204,17 +209,38 @@
+ 
+ void BGLView::Renderer::BitmapHook::GetSize(uint32_t &width, uint32_t &height)
+ {
+-    PthreadMutexLocker lock(&Base()->fLock);
+-    width = Base()->width;
+-    height = Base()->height;
++    width = Base()->width.load(std::memory_order_acquire);
++    height = Base()->height.load(std::memory_order_acquire);
+ }
+ 
+ BBitmap *BGLView::Renderer::BitmapHook::SetBitmap(BBitmap *bmp)
+ {
+-    PthreadMutexLocker lock(&Base()->fLock);
+-    BBitmap* oldBmp = Base()->fBitmap.Detach();
+-    Base()->fBitmap.SetTo(bmp);
+-    BMessenger(Base()->view).SendMessage(B_INVALIDATE);
++    Renderer *base = Base();
++    BBitmap *oldBmp = NULL;
++    pthread_mutex_lock(&base->fLock);
++    if (bmp == NULL) {
++        while (base->fDrawingBitmap != NULL)
++            pthread_cond_wait(&base->fDrawDoneCond, &base->fLock);
++    } else {
++        while (base->fDrawingBitmap == bmp)
++            pthread_cond_wait(&base->fDrawDoneCond, &base->fLock);
++    }
++    oldBmp = base->fBitmap.Detach();
++    base->fBitmap.SetTo(bmp);
++    pthread_mutex_unlock(&base->fLock);
++
++    if (bmp != NULL) {
++        bigtime_t now = system_time();
++        bigtime_t last = base->fLastInvalidateUs.load(std::memory_order_relaxed);
++        bool send = !base->fInvalidatePending.exchange(true, std::memory_order_acq_rel);
++        if (!send && (now - last) >= 16000)
++            send = true;
++        if (send) {
++            base->fLastInvalidateUs.store(now, std::memory_order_relaxed);
++            if (BMessenger(base->view).SendMessage(B_INVALIDATE) != B_OK)
++                base->fInvalidatePending.store(false, std::memory_order_release);
++        }
++    }
+     return oldBmp;
+ }
+ 
+@@ -242,8 +268,8 @@
+     }
+ 
+     BRect viewFrame = view->Frame();
+-    width = (uint32_t)viewFrame.Width() + 1;
+-    height = (uint32_t)viewFrame.Height() + 1;
++    width.store((uint32_t)viewFrame.Width() + 1, std::memory_order_release);
++    height.store((uint32_t)viewFrame.Height() + 1, std::memory_order_release);
+ 
+     eglSurf = display->eglCreateWindowSurface(display->eglDpy, display->eglCfg,
+             (EGLNativeWindowType)&fBmpHook, NULL);
+@@ -328,7 +354,8 @@
+ BGLView::LockGL()
+ {
+     fDisplayLock.Lock();
+-    if (fDisplayLock.CountLocks() == 1) {
++
++    if (fRenderer != NULL && fDisplayLock.CountLocks() == 1) {
+         fRenderer->display->eglMakeCurrent(fRenderer->display->eglDpy, fRenderer->eglSurf,
+             fRenderer->eglSurf, fRenderer->eglCtx);
+     }
+@@ -345,7 +372,7 @@
+             (int)lockerThread, (int)callerThread);
+     }
+ 
+-    if (fDisplayLock.CountLocks() == 1) {
++    if (fRenderer != NULL && fDisplayLock.CountLocks() == 1) {
+         fRenderer->display->eglMakeCurrent(fRenderer->display->eglDpy, EGL_NO_SURFACE,
+             EGL_NO_SURFACE, EGL_NO_CONTEXT);
+     }
+@@ -362,7 +389,8 @@
+ BGLView::SwapBuffers(bool vSync)
+ {
+     _LockDraw();
+-    fRenderer->SwapBuffers();
++    if (fRenderer != NULL)
++        fRenderer->SwapBuffers();
+     _UnlockDraw();
+ }
+ 
+@@ -376,7 +404,9 @@
+ void*
+ BGLView::GetGLProcAddress(const char* procName)
+ {
+-    return (void*)fRenderer->display->eglGetProcAddress(procName);
++    if (fRenderer != NULL)
++        return (void*)fRenderer->display->eglGetProcAddress(procName);
++    return NULL;
+ }
+ 
+ status_t
+@@ -415,12 +445,29 @@
+ BGLView::Draw(BRect updateRect)
+ {
+     BRegion region(updateRect);
+-    PthreadMutexLocker lock(&fRenderer->fLock);
+-    if (fRenderer->fBitmap.IsSet()) {
+-        DrawBitmap(fRenderer->fBitmap.Get(), B_ORIGIN);
+-        region.Exclude(fRenderer->fBitmap->Bounds());
++    if (fRenderer != NULL) {
++        fRenderer->fInvalidatePending.store(false, std::memory_order_release);
++        pthread_mutex_lock(&fRenderer->fLock);
++        BBitmap *bmp = fRenderer->fBitmap.Get();
++        fRenderer->fDrawingBitmap = bmp;
++        pthread_mutex_unlock(&fRenderer->fLock);
++
++        if (bmp != NULL) {
++            DrawBitmap(bmp, B_ORIGIN);
++            region.Exclude(bmp->Bounds());
++        }
++
++        pthread_mutex_lock(&fRenderer->fLock);
++        fRenderer->fDrawingBitmap = NULL;
++        pthread_cond_broadcast(&fRenderer->fDrawDoneCond);
++        pthread_mutex_unlock(&fRenderer->fLock);
+     }
+     FillRegion(&region, B_SOLID_LOW);
++
++	if (fRenderer == NULL) {
++		MovePenTo(8, 32);
++		DrawString("No EGL renderer available!");
++	}
+ }
+ 
+ void
+@@ -428,10 +475,9 @@
+ {
+     BView::AttachedToWindow();
+ 
+-    {
+-        PthreadMutexLocker lock(&fRenderer->fLock);
+-        fRenderer->width = Bounds().IntegerWidth() + 1;
+-        fRenderer->height = Bounds().IntegerHeight() + 1;
++    if (fRenderer != NULL) {
++        fRenderer->width.store(Bounds().IntegerWidth() + 1, std::memory_order_release);
++        fRenderer->height.store(Bounds().IntegerHeight() + 1, std::memory_order_release);
+     }
+ 
+     // Set default OpenGL viewport:
+@@ -462,9 +508,11 @@
+ void BGLView::FrameResized(float width, float height)
+ {
+     BView::FrameResized(width, height);
+-    PthreadMutexLocker lock(&fRenderer->fLock);
+-    fRenderer->width = (uint32_t)width + 1;
+-    fRenderer->height = (uint32_t)height + 1;
++
++    if (fRenderer != NULL) {
++        fRenderer->width.store((uint32_t)width + 1, std::memory_order_release);
++        fRenderer->height.store((uint32_t)height + 1, std::memory_order_release);
++    }
+ }
+ 
+ 
