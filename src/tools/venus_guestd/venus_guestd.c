@@ -1045,6 +1045,12 @@ struct guestd_state;
 struct rvk_exec_state;
 struct rvk_img_entry;
 struct kms_state;
+struct guest_video_state;
+static bool guestd_video_token_in_use(struct guestd_state *g, uint32_t tok);
+static bool guestd_video_find_scanout(struct guestd_state *g, uint32_t scanout_token,
+	VkBuffer *out_buf, VkImage *out_img, uint32_t *out_w, uint32_t *out_h,
+	uint32_t *out_stride);
+static void guestd_video_cleanup_channel(struct guestd_state *g, uint32_t ch);
 static bool guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset, uint64_t len);
 static bool guestd_shm_range_valid_ch(const struct guestd_state *g, uint32_t ch, uint64_t offset, uint64_t len);
 static void guestd_push_g2h(struct guestd_state *g, const struct venus_msg_header *hdr,
@@ -1170,6 +1176,7 @@ struct guestd_state {
 	struct VkPhysicalDeviceMemoryProperties vk_mem_props;
 	struct rvk_exec_state *rvk;
 	struct kms_state *kms;
+	struct guest_video_state *video;
 	struct guestd_kms_worker kms_worker;
 	int kms_wake_pipe[2];
 	pthread_mutex_t bar0_lock;
@@ -2689,8 +2696,8 @@ guestd_alloc_scanout_token(struct guestd_state *g)
 			if (tok == 0)
 				tok = 1U;
 		}
-		bool collision = false;
-		for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
+		bool collision = guestd_video_token_in_use(g, tok);
+		for (size_t i = 0; !collision && i < GUESTD_MAX_BLOBS; i++) {
 			if (g->blobs[i].scanout_token == tok) {
 				collision = true;
 				break;
@@ -2703,8 +2710,8 @@ guestd_alloc_scanout_token(struct guestd_state *g)
 	for (uint32_t i = 0; i < GUESTD_MAX_BLOBS + 2U; i++) {
 		if (++g->next_scanout_token == 0)
 			g->next_scanout_token = 1U;
-		bool collision = false;
-		for (size_t j = 0; j < GUESTD_MAX_BLOBS; j++) {
+		bool collision = guestd_video_token_in_use(g, g->next_scanout_token);
+		for (size_t j = 0; !collision && j < GUESTD_MAX_BLOBS; j++) {
 			if (g->blobs[j].scanout_token == g->next_scanout_token) {
 				collision = true;
 				break;
@@ -2715,6 +2722,8 @@ guestd_alloc_scanout_token(struct guestd_state *g)
 	}
 	return 0;
 }
+
+#include "venus_guestd_video.h"
 
 
 static struct guest_blob_entry *
@@ -3038,6 +3047,8 @@ guestd_cleanup_channel_resources(struct guestd_state *g, uint32_t ch)
 {
 	if (ch >= VENUS_MAX_CHANNELS)
 		return;
+
+	guestd_video_cleanup_channel(g, ch);
 
 	for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
 		if (g->blobs[i].in_use && g->blobs[i].owner_ch == ch)
@@ -3938,6 +3949,22 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				break;
 			}
 			guestd_handle_kms_set_cursor(g, req, payload);
+			break;
+
+		case VENUS_CMD_VIDEO_QUERY_CAPS:
+			guestd_handle_video_query_caps(g, req);
+			break;
+
+		case VENUS_CMD_VIDEO_SESSION_CREATE:
+			guestd_handle_video_session_create(g, req, payload);
+			break;
+
+		case VENUS_CMD_VIDEO_DECODE:
+			guestd_handle_video_decode(g, req, payload);
+			break;
+
+		case VENUS_CMD_VIDEO_SESSION_DESTROY:
+			guestd_handle_video_session_destroy(g, req, payload);
 			break;
 
 		case VENUS_CMD_POWER_STATE:
@@ -5166,6 +5193,7 @@ main(int argc, char **argv)
 	/* Probe KMS before Vulkan so DRM is ready before GPU allocations */
 	guestd_kms_init(&g);
 	(void)guestd_init_vulkan(&g);
+	(void)guestd_video_init(&g);
 	(void)guestd_init_virgl(&g);
 
 	int rc;
@@ -5184,6 +5212,7 @@ main(int argc, char **argv)
 	run_event_loop(&g);
 
 	guestd_kms_worker_stop(&g);
+	guestd_video_shutdown(&g);
 	guestd_kms_destroy(&g);
 	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++) {
 		guestd_teardown_channel(&g, ch);

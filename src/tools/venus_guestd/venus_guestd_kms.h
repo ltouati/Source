@@ -2271,27 +2271,43 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					uint32_t src_img_w = 0, src_img_h = 0;
 
 					if ((ov->flags & VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN) != 0) {
+						VkBuffer copy_vk_buf = 0;
+						VkImage copy_vk_img = 0;
+						uint32_t copy_w = 0, copy_h = 0, copy_row_pixels = 0;
+						VkDeviceSize copy_buf_off = 0;
+
 						struct guest_blob_entry *sb =
 							guestd_find_scanout_blob(g, ov->vk_image_id);
-						if (sb == NULL || sb->scanout_vk_buf == 0 ||
-						    sb->scanout_vk_img == 0 ||
-						    sb->scanout_width == 0 || sb->scanout_height == 0)
-							continue;
-
-						uint32_t copy_row_pixels = sb->scanout_stride / 4U;
-						VkDeviceSize copy_buf_off = sb->scanout_offset;
-						if (sb->scanout_shm_map != NULL &&
-						    sb->scanout_vk_buf_ptr != NULL) {
-							/* SHM fallback (e.g. llvmpipe TDD) */
-							const uint8_t *sp = (const uint8_t *)sb->scanout_shm_map
-								+ sb->scanout_offset;
-							uint8_t *dp = (uint8_t *)sb->scanout_vk_buf_ptr;
-							size_t rb = (size_t)sb->scanout_width * 4U;
-							for (uint32_t y = 0; y < sb->scanout_height; y++) {
-								memcpy(dp + (size_t)y * rb,
-									sp + (size_t)y * sb->scanout_stride, rb);
+						if (sb != NULL && sb->scanout_vk_buf != 0 &&
+						    sb->scanout_vk_img != 0 &&
+						    sb->scanout_width > 0 && sb->scanout_height > 0) {
+							copy_vk_buf = sb->scanout_vk_buf;
+							copy_vk_img = sb->scanout_vk_img;
+							copy_w = sb->scanout_width;
+							copy_h = sb->scanout_height;
+							copy_row_pixels = sb->scanout_stride / 4U;
+							copy_buf_off = sb->scanout_offset;
+							if (sb->scanout_shm_map != NULL &&
+							    sb->scanout_vk_buf_ptr != NULL) {
+								/* SHM fallback (e.g. llvmpipe TDD) */
+								const uint8_t *sp = (const uint8_t *)sb->scanout_shm_map
+									+ sb->scanout_offset;
+								uint8_t *dp = (uint8_t *)sb->scanout_vk_buf_ptr;
+								size_t rb = (size_t)sb->scanout_width * 4U;
+								for (uint32_t y = 0; y < sb->scanout_height; y++) {
+									memcpy(dp + (size_t)y * rb,
+										sp + (size_t)y * sb->scanout_stride, rb);
+								}
+								copy_row_pixels = sb->scanout_width;
+								copy_buf_off = 0;
 							}
-							copy_row_pixels = sb->scanout_width;
+						} else {
+							uint32_t vstride = 0;
+							if (!guestd_video_find_scanout(g, ov->vk_image_id,
+							    &copy_vk_buf, &copy_vk_img, &copy_w, &copy_h,
+							    &vstride))
+								continue;
+							copy_row_pixels = vstride / 4U;
 							copy_buf_off = 0;
 						}
 
@@ -2304,7 +2320,7 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 						oimb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 						oimb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-						oimb.image = sb->scanout_vk_img;
+						oimb.image = copy_vk_img;
 						oimb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 						oimb.subresourceRange.levelCount = 1;
 						oimb.subresourceRange.layerCount = 1;
@@ -2317,11 +2333,11 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						oreg.bufferRowLength = copy_row_pixels;
 						oreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 						oreg.imageSubresource.layerCount = 1;
-						oreg.imageExtent.width = sb->scanout_width;
-						oreg.imageExtent.height = sb->scanout_height;
+						oreg.imageExtent.width = copy_w;
+						oreg.imageExtent.height = copy_h;
 						oreg.imageExtent.depth = 1;
-						vk->CmdCopyBufferToImage(cb, sb->scanout_vk_buf,
-							sb->scanout_vk_img,
+						vk->CmdCopyBufferToImage(cb, copy_vk_buf,
+							copy_vk_img,
 							VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &oreg);
 
 						oimb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2331,9 +2347,9 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
 							VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
 
-						src_img = sb->scanout_vk_img;
-						src_img_w = sb->scanout_width;
-						src_img_h = sb->scanout_height;
+						src_img = copy_vk_img;
+						src_img_w = copy_w;
+						src_img_h = copy_h;
 					} else if ((ov->flags & VENUS_KMS_OVERLAY_SRC_VRAM_VK) != 0) {
 						struct rvk_img_entry *im = guestd_find_overlay_img(
 							g, ov->owner_ch, ov->vk_image_id);
