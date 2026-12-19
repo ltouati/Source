@@ -230,19 +230,14 @@ LidMonitor::HandleEvent(int fd)
 void
 LidMonitor::_LidClosed()
 {
-	if (enter_clamshell_mode()) {
-		fClamshell = true;
-		syslog(LOG_INFO, "power_daemon: lid closed: clamshell mode "
-			"(internal panel off, external display and wireless active)\n");
-		return;
+	fClamshell = enter_clamshell_mode();
+	if (!fClamshell) {
+		set_screen_power(false);
+		(void)signal_gpu_microvm_power(true);
+
+		fSchedulerMode = get_scheduler_mode();
+		set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 	}
-
-	fClamshell = false;
-	set_screen_power(false);
-	(void)signal_gpu_microvm_power(true);
-
-	fSchedulerMode = get_scheduler_mode();
-	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 
 	fInterfacesDown.MakeEmpty();
 	if (fDisableWifi) {
@@ -266,8 +261,9 @@ LidMonitor::_LidClosed()
 		}
 	}
 
-	syslog(LOG_INFO, "power_daemon: lid closed: screen off, power saving, "
-		"%" B_PRId32 " wireless interfaces down\n",
+	syslog(LOG_INFO, "power_daemon: lid closed: %s, %" B_PRId32
+		" wireless interfaces down\n",
+		fClamshell ? "clamshell mode" : "screen off, power saving",
 		fInterfacesDown.CountStrings());
 }
 
@@ -275,11 +271,8 @@ LidMonitor::_LidClosed()
 void
 LidMonitor::_LidOpened()
 {
-	if (fClamshell) {
-		fClamshell = false;
-		set_screen_power(true);
-		return;
-	}
+	bool wasClamshell = fClamshell;
+	fClamshell = false;
 
 	if (fSchedulerMode >= 0) {
 		set_scheduler_mode(fSchedulerMode);
@@ -298,7 +291,7 @@ LidMonitor::_LidOpened()
 	fInterfacesDown.MakeEmpty();
 
 	// Wake Reverse Venus GPU microVM before turning the screen back on
-	if (signal_gpu_microvm_power(false))
+	if (!wasClamshell && signal_gpu_microvm_power(false))
 		snooze(100000);
 
 	// last, as it waits for the app_server
