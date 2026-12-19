@@ -7,10 +7,19 @@ LDFLAGS ?= -ldl -lpthread -lm
 
 all: venus_guestd
 
-venus_guestd: venus_guestd.c venus_guestd_vk_exec.h ../../../headers/private/graphics/venus/venus_protocol.h ../../../headers/private/graphics/venus/venus_ring.h ../../../headers/private/graphics/venus/venus_vk_wire.h
+VENUS_HEADERS = $(wildcard ../../../headers/private/graphics/venus/*.h)
+AUDIO_ROUTE_TEST = ../../tests/libs/venus/venus_audio_route_test.c
+
+venus_guestd: venus_guestd.c $(wildcard venus_*.h) $(VENUS_HEADERS)
 	$(CC) $(CFLAGS) -o $@ venus_guestd.c $(LDFLAGS)
 
-clean:
-	rm -f venus_guestd
+venus_audio_route_test: $(AUDIO_ROUTE_TEST) venus_guestd_audio.h $(VENUS_HEADERS)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -Wno-unused-function -o $@ $< $(LDFLAGS)
 
-.PHONY: all clean
+check: venus_audio_route_test
+	./venus_audio_route_test
+
+clean:
+	rm -f venus_guestd venus_audio_route_test
+
+.PHONY: all check clean

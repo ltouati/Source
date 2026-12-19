@@ -292,7 +292,7 @@ VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_set_color)
 #define VENUS_AUDIO_WRITE_VALID_FLAGS	0x03U
 
 struct venus_audio_device_info {
-	uint32_t device_id;		/* 0..VENUS_AUDIO_MAX_DEVICES-1 */
+	uint32_t device_id;		/* Opaque PCM ID returned by AUDIO_QUERY */
 	uint32_t alsa_card;		/* Linux ALSA card index */
 	uint32_t alsa_device;		/* Linux ALSA PCM device index */
 	uint32_t connected;		/* 1 if HDMI/DP monitor ELD present (or virtual) */

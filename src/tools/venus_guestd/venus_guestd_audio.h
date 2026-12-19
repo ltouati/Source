@@ -16,7 +16,6 @@
 #endif
 
 struct guest_audio_state {
-	bool initialized;
 	bool hw_audio_active;
 	uint32_t device_count;
 	struct venus_audio_device_info devices[VENUS_AUDIO_MAX_DEVICES];
@@ -133,63 +132,33 @@ audio_hw_params_any(struct snd_pcm_hw_params *params)
 }
 
 
+/*
+ * Linux HDMI codecs expose the sink's ELD as a byte control on the PCM
+ * device. A present control identifies HDMI/DP; a nonzero length means the
+ * codec has a valid sink. Card-level entries in /proc/asound name
+ * codec pins, not PCM devices, and cannot be used to make this association.
+ */
 static bool
-audio_probe_eld_connected(uint32_t card, uint32_t dev_idx, char *mon_name,
-	size_t mon_cap)
+audio_probe_eld(uint32_t card, uint32_t device, bool *connected)
 {
-	char dirpath[128];
-	snprintf(dirpath, sizeof(dirpath), "/proc/asound/card%u", card);
-	DIR *d = opendir(dirpath);
-	if (d == NULL)
+	char path[64];
+	snprintf(path, sizeof(path), "/dev/snd/controlC%u", card);
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
 		return false;
 
-	bool any_present = false;
-	struct dirent *de;
-	while ((de = readdir(d)) != NULL) {
-		if (strncmp(de->d_name, "eld#", 4) != 0)
-			continue;
-		char fpath[256];
-		int fn = snprintf(fpath, sizeof(fpath), "%s/%s", dirpath, de->d_name);
-		if (fn <= 0 || (size_t)fn >= sizeof(fpath))
-			continue;
-		FILE *f = fopen(fpath, "r");
-		if (f == NULL)
-			continue;
-		bool present = false;
-		bool valid = false;
-		char line[128];
-		char found_name[48];
-		found_name[0] = '\0';
-		while (fgets(line, sizeof(line), f) != NULL) {
-			if (strncmp(line, "monitor_present", 15) == 0 &&
-			    strstr(line, "1") != NULL) {
-				present = true;
-			} else if (strncmp(line, "eld_valid", 9) == 0 &&
-			    strstr(line, "1") != NULL) {
-				valid = true;
-			} else if (strncmp(line, "monitor_name", 12) == 0) {
-				char *p = line + 12;
-				while (*p == ' ' || *p == '\t')
-					p++;
-				size_t len = strcspn(p, "\r\n");
-				if (len > 0) {
-					if (len >= sizeof(found_name))
-						len = sizeof(found_name) - 1;
-					memcpy(found_name, p, len);
-					found_name[len] = '\0';
-				}
-			}
-		}
-		fclose(f);
-		if (present && valid) {
-			any_present = true;
-			if (mon_name != NULL && mon_cap > 0 && found_name[0] != '\0')
-				snprintf(mon_name, mon_cap, "%s", found_name);
-		}
-	}
-	closedir(d);
-	(void)dev_idx;
-	return any_present;
+	struct snd_ctl_elem_info info;
+	memset(&info, 0, sizeof(info));
+	info.id.iface = SNDRV_CTL_ELEM_IFACE_PCM;
+	info.id.device = device;
+	memcpy(info.id.name, "ELD", sizeof("ELD"));
+	int result = ioctl(fd, SNDRV_CTL_IOCTL_ELEM_INFO, &info);
+	close(fd);
+	if (result < 0 || info.type != SNDRV_CTL_ELEM_TYPE_BYTES)
+		return false;
+
+	*connected = info.count != 0;
+	return true;
 }
 
 
@@ -273,74 +242,58 @@ guestd_audio_probe(struct guestd_state *g)
 		g->audio->pcm_fd = -1;
 	}
 	struct guest_audio_state *a = g->audio;
-	if (a->stream_open)
-		return;
-
+	bool was_active = a->hw_audio_active;
 	a->device_count = 0;
 	a->hw_audio_active = false;
 	memset(a->devices, 0, sizeof(a->devices));
 
 #ifdef __linux__
 	if (!g->loopback) {
-		DIR *d = opendir("/dev/snd");
-		if (d != NULL) {
-			struct dirent *de;
-			while ((de = readdir(d)) != NULL &&
-			       a->device_count < VENUS_AUDIO_MAX_DEVICES) {
-				unsigned int card = 0, dev = 0;
-				char dirch = '\0';
-				if (sscanf(de->d_name, "pcmC%uD%u%c",
-				    &card, &dev, &dirch) == 3 && dirch == 'p') {
-					uint32_t idx = a->device_count++;
-					struct venus_audio_device_info *di = &a->devices[idx];
-					di->device_id = idx;
-					di->alsa_card = card;
-					di->alsa_device = dev;
-					di->max_channels = 8U;
-					di->rates_mask = VENUS_AUDIO_RATE_44100
-						| VENUS_AUDIO_RATE_48000
-						| VENUS_AUDIO_RATE_96000
-						| VENUS_AUDIO_RATE_192000;
-					char mon[48];
-					mon[0] = '\0';
-					di->connected = audio_probe_eld_connected(card, dev,
-						mon, sizeof(mon)) ? 1U : 0U;
-					if (mon[0] != '\0') {
-						snprintf(di->name, sizeof(di->name),
-							"HDMI/DP %.24s (c%ud%u)", mon, card & 0xFFU, dev & 0xFFU);
-					} else {
-						snprintf(di->name, sizeof(di->name),
-							"HDMI/DP Digital Audio (c%ud%u)", card & 0xFFU, dev & 0xFFU);
-					}
-					a->hw_audio_active = true;
+		DIR *dir = opendir("/dev/snd");
+		if (dir != NULL) {
+			struct dirent *entry;
+			while ((entry = readdir(dir)) != NULL) {
+				unsigned int card, device;
+				int length = 0;
+				if (sscanf(entry->d_name, "pcmC%5uD%5up%n", &card, &device,
+				    &length) != 2 || length == 0 || entry->d_name[length] != '\0'
+				    || card > UINT16_MAX || device > UINT16_MAX) {
+					continue;
 				}
-			}
-			closedir(d);
 
-			/* Deterministic sort: connected sinks first, then (card, device) ascending */
-			for (uint32_t i = 0; i < a->device_count; i++) {
-				for (uint32_t j = i + 1; j < a->device_count; j++) {
-					const struct venus_audio_device_info *di = &a->devices[i];
-					const struct venus_audio_device_info *dj = &a->devices[j];
-					bool swap = false;
-					if (dj->connected > di->connected) {
-						swap = true;
-					} else if (dj->connected == di->connected) {
-						if (dj->alsa_card < di->alsa_card ||
-						    (dj->alsa_card == di->alsa_card &&
-						     dj->alsa_device < di->alsa_device)) {
-							swap = true;
-						}
-					}
-					if (swap) {
-						struct venus_audio_device_info tmp = a->devices[i];
-						a->devices[i] = a->devices[j];
-						a->devices[j] = tmp;
-					}
-				}
+				// Keep the lowest PCM IDs within the wire protocol's fixed cap.
+				// Plug state must not renumber or replace published outputs.
+				uint32_t id = ((uint32_t)card << 16) | device;
+				uint32_t i = 0;
+				while (i < a->device_count && a->devices[i].device_id < id)
+					i++;
+				if (i == VENUS_AUDIO_MAX_DEVICES
+				    || (i < a->device_count && a->devices[i].device_id == id))
+					continue;
+
+				bool connected;
+				if (!audio_probe_eld(card, device, &connected))
+					continue;
+
+				if (a->device_count < VENUS_AUDIO_MAX_DEVICES)
+					a->device_count++;
+				for (uint32_t j = a->device_count - 1; j > i; j--)
+					a->devices[j] = a->devices[j - 1];
+				struct venus_audio_device_info *di = &a->devices[i];
+				memset(di, 0, sizeof(*di));
+				di->device_id = id;
+				di->alsa_card = card;
+				di->alsa_device = device;
+				di->connected = connected;
+				di->max_channels = 8U;
+				di->rates_mask = VENUS_AUDIO_RATE_44100
+					| VENUS_AUDIO_RATE_48000 | VENUS_AUDIO_RATE_96000
+					| VENUS_AUDIO_RATE_192000;
+				snprintf(di->name, sizeof(di->name), "HDMI/DP Digital Audio (c%ud%u)",
+					card, device);
 			}
-			for (uint32_t i = 0; i < a->device_count; i++)
-				a->devices[i].device_id = i;
+			closedir(dir);
+			a->hw_audio_active = a->device_count != 0;
 		}
 	}
 #endif
@@ -358,12 +311,9 @@ guestd_audio_probe(struct guestd_state *g)
 		a->device_count = 1U;
 	}
 
-	if (!a->initialized) {
-		a->initialized = true;
-		if (a->hw_audio_active) {
-			fprintf(stderr, "venus_guestd: HDMI/DP ALSA audio ready (%u playback device(s))\n",
-				a->device_count);
-		}
+	if (!was_active && a->hw_audio_active) {
+		fprintf(stderr, "venus_guestd: HDMI/DP ALSA audio ready (%u playback device(s))\n",
+			a->device_count);
 	}
 }
 
@@ -454,7 +404,14 @@ guestd_handle_audio_open(struct guestd_state *g, const struct venus_msg_header *
 	struct venus_cmd_audio_open cmd;
 	memcpy(&cmd, payload, sizeof(cmd));
 
-	if (cmd.device_id >= a->device_count ||
+	const struct venus_audio_device_info *di = NULL;
+	for (uint32_t i = 0; i < a->device_count; i++) {
+		if (a->devices[i].device_id == cmd.device_id) {
+			di = &a->devices[i];
+			break;
+		}
+	}
+	if (di == NULL ||
 	    !audio_rate_valid(cmd.sample_rate) ||
 	    !audio_channels_valid(cmd.channels) ||
 	    audio_bytes_per_sample(cmd.format) == 0 ||
@@ -472,7 +429,6 @@ guestd_handle_audio_open(struct guestd_state *g, const struct venus_msg_header *
 
 #ifdef __linux__
 	if (!is_virt) {
-		const struct venus_audio_device_info *di = &a->devices[cmd.device_id];
 		char devpath[64];
 		snprintf(devpath, sizeof(devpath), "/dev/snd/pcmC%uD%up",
 			di->alsa_card, di->alsa_device);

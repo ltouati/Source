@@ -698,12 +698,13 @@ VenusAudioNode::_HandleBuffer(BBuffer* buffer)
 		return;
 
 	BAutolock locker(fLock);
-	if (fConnected && buffer->Data() != NULL && buffer->SizeUsed() > 0) {
+	size_t bytes = buffer->SizeUsed();
+	if (fConnected && buffer->Data() != NULL && bytes > 0
+		&& bytes <= buffer->SizeAvailable()) {
 		if (fStreamID == 0)
 			(void)_OpenStreamLocked();
 		if (fStreamID != 0 && fClient != NULL) {
-			_ApplyGainAndWriteLocked((const uint8*)buffer->Data(),
-				buffer->SizeUsed());
+			_ApplyGainAndWriteLocked((const uint8*)buffer->Data(), bytes);
 		}
 	}
 	locker.Unlock();
