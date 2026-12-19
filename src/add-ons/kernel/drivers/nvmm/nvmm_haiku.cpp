@@ -1079,7 +1079,7 @@ nvmm_control_hook(void *cookie, uint32 op, void *data, size_t len)
 
 	if (len > 0) {
 		if ((op & IOC_IN) != 0) {
-			status_t status = user_memcpy(kernel_data, data, len);
+			status_t status = os_copy_from_user(data, kernel_data, len);
 			if (status < 0)
 				return status;
 		} else {
@@ -1091,7 +1091,7 @@ nvmm_control_hook(void *cookie, uint32 op, void *data, size_t len)
 		kernel_data);
 
 	if (len > 0 && (op & IOC_OUT) != 0) {
-		status_t status = user_memcpy(data, kernel_data, len);
+		status_t status = os_copy_to_user(kernel_data, data, len);
 		if (status < 0)
 			return status;
 	}
