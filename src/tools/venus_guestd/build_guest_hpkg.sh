@@ -87,22 +87,27 @@ if [ -z "$PACKAGE_BIN" ]; then
 fi
 
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+trap 'rm -rf "$STAGE"' EXIT INT TERM HUP
 mkdir -p "$OUT_DIR"
 
 if [ "$META_MODE" -eq 1 ]; then
 	PKG_NAME="renku_venus_guest"
 	PKG_FILE="${OUT_DIR}/${PKG_NAME}-${VERSION}-${ARCH}.hpkg"
+	case "$META_VENDORS" in
+		*[!a-z0-9_,-]*|"") echo "Error: invalid --vendors '$META_VENDORS'" >&2; exit 1 ;;
+	esac
 	REQUIRES_BLOCK=""
 	OLD_IFS="$IFS"
 	IFS=','
+	set -f
 	for v in $META_VENDORS; do
 		case "$v" in
-			*[!a-z0-9_-]*|"") echo "Error: invalid vendor '$v' in --vendors" >&2; exit 1 ;;
+			*[!a-z0-9_-]*|"") set +f; IFS="$OLD_IFS"; echo "Error: invalid vendor '$v' in --vendors" >&2; exit 1 ;;
 		esac
 		REQUIRES_BLOCK="${REQUIRES_BLOCK}	renku_venus_guest_${v} >= ${VERSION}
 "
 	done
+	set +f
 	IFS="$OLD_IFS"
 	[ -n "$REQUIRES_BLOCK" ] || { echo "Error: --vendors must not be empty" >&2; exit 1; }
 
@@ -163,8 +168,8 @@ printf '%s\n' "$VENDOR" > "$STAGE/$REL_DIR/profile"
 chmod 0644 "$STAGE/$REL_DIR/bzImage" "$STAGE/$REL_DIR/initramfs.cpio.gz" \
 	"$STAGE/$REL_DIR/profile"
 
-K_SHA="$(sha256sum "$KERNEL" | awk '{print $1}')"
-I_SHA="$(sha256sum "$INITRD" | awk '{print $1}')"
+K_SHA="$(sha256sum "$STAGE/$REL_DIR/bzImage" | awk '{print $1}')"
+I_SHA="$(sha256sum "$STAGE/$REL_DIR/initramfs.cpio.gz" | awk '{print $1}')"
 
 cat > "$STAGE/$REL_DIR/PROVENANCE.txt" <<EOF
 Package: ${PKG_NAME}-${VERSION}-${ARCH}

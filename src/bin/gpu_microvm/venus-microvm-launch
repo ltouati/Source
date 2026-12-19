@@ -20,10 +20,53 @@ else
 	AUTO_MODE=1
 fi
 
+parse_conf() {
+	[ ! -L "$1" ] && [ -f "$1" ] && [ -O "$1" ] || return 1
+	while IFS= read -r raw || [ -n "$raw" ]; do
+		line="$(printf '%s' "$raw" | tr -d '\r')"
+		case "$line" in
+			''|'#'*) continue ;;
+			*=*)
+				k="${line%%=*}"
+				v="${line#*=}"
+				# Strip optional matching single or double quotes
+				case "$v" in
+					\"*\") v="${v#\"}"; v="${v%\"}" ;;
+					\'*\') v="${v#\'}"; v="${v%\'}" ;;
+				esac
+				case "$k" in
+					ENABLED) ENABLED="$v" ;;
+					KERNEL) KERNEL="$v" ;;
+					INITRD) INITRD="$v" ;;
+					MEM_MB) MEM_MB="$v" ;;
+					SHM_MB) SHM_MB="$v" ;;
+					WATCHDOG_SEC) WATCHDOG_SEC="$v" ;;
+					PASSTHROUGH_BDF) PASSTHROUGH_BDF="$v" ;;
+					AUDIO_PASSTHROUGH_BDF) AUDIO_PASSTHROUGH_BDF="$v" ;;
+					IGD_HOST_ID) IGD_HOST_ID="$v" ;;
+					IGD_LPC_ID) IGD_LPC_ID="$v" ;;
+					CMDLINE) CMDLINE="$v" ;;
+					VMM_BIN) VMM_BIN="$v" ;;
+					LOG) LOG="$v" ;;
+					PREV_LOG) PREV_LOG="$v" ;;
+					SOCK) SOCK="$v" ;;
+					BOOT_MARKER) BOOT_MARKER="$v" ;;
+					MAX_CRASHES) MAX_CRASHES="$v" ;;
+					WINDOW_SEC) WINDOW_SEC="$v" ;;
+					UPTIME_RESET_SEC) UPTIME_RESET_SEC="$v" ;;
+					BACKOFF_INIT) BACKOFF_INIT="$v" ;;
+					BACKOFF_MAX) BACKOFF_MAX="$v" ;;
+				esac
+				;;
+		esac
+	done < "$1"
+	return 0
+}
+
 if [ "$AUTO_MODE" -eq 0 ]; then
-	. "$CONF"
+	parse_conf "$CONF" || exit 0
 	[ "${ENABLED:-0}" = "1" ] || exit 0
-	[ -f "$KERNEL" ] && [ -f "$INITRD" ] || exit 0
+	[ ! -L "$KERNEL" ] && [ -f "$KERNEL" ] && [ ! -L "$INITRD" ] && [ -f "$INITRD" ] || exit 0
 else
 	# Fast exit with zero NVMM/boot-marker overhead if no guest package is installed.
 	[ -d /boot/system/data/venus ] || exit 0
@@ -84,7 +127,11 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 	START_TS="$(date +%s)"
 
 	# Rotate previous log on restart so crash diagnostics are preserved
-	if [ "$CRASH_COUNT" -gt 0 ] && [ -f "$LOG" ]; then
+	if [ -L "$LOG" ]; then
+		echo "venus-microvm-launch: refusing symlinked log '$LOG'" >&2
+		exit 1
+	fi
+	if [ "$CRASH_COUNT" -gt 0 ] && [ -f "$LOG" ] && [ ! -L "$PREV_LOG" ]; then
 		mv -f "$LOG" "$PREV_LOG" 2>/dev/null || true
 	fi
 

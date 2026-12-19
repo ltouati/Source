@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -163,13 +164,73 @@ venus_dgpu_read_policy_file(const char *path)
 
 
 /*
+ * Portable negative-error helper: Haiku defines POSIX errno constants as
+ * negative status_t values (including ENOMEM == INT32_MIN), whereas Linux
+ * defines them positive. Always return a negative error without -INT32_MIN UB.
+ */
+static inline int
+venus_policy_errno_neg(int err)
+{
+	if (err == 0)
+		return (EIO < 0) ? EIO : -EIO;
+	return (err < 0) ? err : -err;
+}
+
+
+static inline const char *
+venus_policy_strerror(int err)
+{
+	int code = (EINVAL < 0) ? err : -err;
+	return strerror(code);
+}
+
+
+static inline int
+venus_policy_write_all(int fd, const char *buf, size_t len)
+{
+	size_t off = 0;
+	while (off < len) {
+		errno = 0;
+		ssize_t wn = write(fd, buf + off, len - off);
+		if (wn < 0) {
+			if (errno == EINTR)
+				continue;
+			return venus_policy_errno_neg(errno);
+		}
+		if (wn == 0)
+			return venus_policy_errno_neg(EIO);
+		off += (size_t)wn;
+	}
+	return 0;
+}
+
+
+static inline void
+venus_policy_sanitize_str(const char *src, char *dst, size_t cap)
+{
+	if (dst == NULL || cap == 0)
+		return;
+	if (src == NULL) {
+		dst[0] = '\0';
+		return;
+	}
+	size_t i = 0;
+	for (; i + 1 < cap && src[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)src[i];
+		dst[i] = (c >= 0x20U && c < 0x7fU) ? (char)c : ' ';
+	}
+	dst[i] = '\0';
+}
+
+
+/*
  * Atomically persist dGPU policy to path (creates parent directory if needed).
  */
 static inline int
 venus_dgpu_write_policy_file(const char *path, enum venus_dgpu_policy policy)
 {
 	if (!venus_dgpu_policy_valid((uint32_t)policy))
-		return -EINVAL;
+		return venus_policy_errno_neg(EINVAL);
 	if (path == NULL || path[0] == '\0')
 		path = VENUS_DGPU_CONF_PATH;
 
@@ -178,22 +239,22 @@ venus_dgpu_write_policy_file(const char *path, enum venus_dgpu_policy policy)
 		char dir[512];
 		size_t dlen = (size_t)(slash - path);
 		if (dlen >= sizeof(dir))
-			return -ENAMETOOLONG;
+			return venus_policy_errno_neg(ENAMETOOLONG);
 		memcpy(dir, path, dlen);
 		dir[dlen] = '\0';
 		(void)mkdir(dir, 0755);
 	}
 
 	char tmp[544];
-	int tlen = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+	int tlen = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
 	if (tlen <= 0 || (size_t)tlen >= sizeof(tmp))
-		return -ENAMETOOLONG;
+		return venus_policy_errno_neg(ENAMETOOLONG);
 
-	(void)unlink(tmp);
-	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-		0644);
+	int fd = mkstemp(tmp);
 	if (fd < 0)
-		return -errno;
+		return venus_policy_errno_neg(errno);
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+	(void)fchmod(fd, 0644);
 
 	char content[128];
 	int clen = snprintf(content, sizeof(content),
@@ -202,18 +263,17 @@ venus_dgpu_write_policy_file(const char *path, enum venus_dgpu_policy policy)
 	if (clen <= 0 || (size_t)clen >= sizeof(content)) {
 		close(fd);
 		(void)unlink(tmp);
-		return -EINVAL;
+		return venus_policy_errno_neg(EINVAL);
 	}
-	ssize_t wn = write(fd, content, (size_t)clen);
-	int werr = (wn == (ssize_t)clen) ? 0 : (errno != 0 ? -errno : -EIO);
+	int werr = venus_policy_write_all(fd, content, (size_t)clen);
 	if (close(fd) != 0 && werr == 0)
-		werr = -errno;
+		werr = venus_policy_errno_neg(errno);
 	if (werr != 0) {
 		(void)unlink(tmp);
 		return werr;
 	}
 	if (rename(tmp, path) != 0) {
-		int rerr = -errno;
+		int rerr = venus_policy_errno_neg(errno);
 		(void)unlink(tmp);
 		return rerr;
 	}
@@ -231,7 +291,7 @@ venus_host_query_ac_online_at(const char *dev_path)
 	if (dev_path == NULL || dev_path[0] == '\0')
 		dev_path = VENUS_ACPI_AC_PATH;
 
-	int fd = open(dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	int fd = open(dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0) {
 		/* No ACPI AC adapter (desktop / VM without battery): assume AC. */
 		return true;
@@ -273,37 +333,39 @@ venus_dgpu_write_state_file(const char *path, bool has_dgpu, bool dgpu_active,
 	}
 
 	char tmp[544];
-	int tlen = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+	int tlen = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
 	if (tlen <= 0 || (size_t)tlen >= sizeof(tmp))
-		return -ENAMETOOLONG;
+		return venus_policy_errno_neg(ENAMETOOLONG);
 
-	(void)unlink(tmp);
-	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-		0644);
+	int fd = mkstemp(tmp);
 	if (fd < 0)
-		return -errno;
+		return venus_policy_errno_neg(errno);
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+	(void)fchmod(fd, 0644);
+
+	char safe_igpu[64];
+	char safe_dgpu[64];
+	venus_policy_sanitize_str(igpu_name, safe_igpu, sizeof(safe_igpu));
+	venus_policy_sanitize_str(dgpu_name, safe_dgpu, sizeof(safe_dgpu));
 
 	char content[256];
 	int clen = snprintf(content, sizeof(content),
-		"HAS_DGPU=1\nACTIVE=%u\nIGPU=%.63s\nDGPU=%.63s\n",
-		dgpu_active ? 1U : 0U,
-		igpu_name != NULL ? igpu_name : "",
-		dgpu_name != NULL ? dgpu_name : "");
+		"HAS_DGPU=1\nACTIVE=%u\nIGPU=%s\nDGPU=%s\n",
+		dgpu_active ? 1U : 0U, safe_igpu, safe_dgpu);
 	if (clen <= 0 || (size_t)clen >= sizeof(content)) {
 		close(fd);
 		(void)unlink(tmp);
-		return -EINVAL;
+		return venus_policy_errno_neg(EINVAL);
 	}
-	ssize_t wn = write(fd, content, (size_t)clen);
-	int werr = (wn == (ssize_t)clen) ? 0 : (errno != 0 ? -errno : -EIO);
+	int werr = venus_policy_write_all(fd, content, (size_t)clen);
 	if (close(fd) != 0 && werr == 0)
-		werr = -errno;
+		werr = venus_policy_errno_neg(errno);
 	if (werr != 0) {
 		(void)unlink(tmp);
 		return werr;
 	}
 	if (rename(tmp, path) != 0) {
-		int rerr = -errno;
+		int rerr = venus_policy_errno_neg(errno);
 		(void)unlink(tmp);
 		return rerr;
 	}

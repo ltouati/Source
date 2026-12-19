@@ -22,6 +22,8 @@ struct shutdown_hook_entry {
 static spinlock sShutdownHooksLock = B_SPINLOCK_INITIALIZER;
 static shutdown_hook_entry sShutdownHooks[MAX_SHUTDOWN_HOOKS];
 static int32 sShutdownHookCount = 0;
+static int32 sShutdownInProgress = 0;
+static int32 sShutdownHooksRunning = 0;
 
 
 status_t
@@ -31,6 +33,8 @@ register_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 		return B_BAD_VALUE;
 
 	InterruptsSpinLocker locker(sShutdownHooksLock);
+	if (gKernelShutdown || atomic_get(&sShutdownHooksRunning) != 0)
+		return B_BUSY;
 	for (int32 i = 0; i < sShutdownHookCount; i++) {
 		if (sShutdownHooks[i].hook == hook
 			&& sShutdownHooks[i].cookie == cookie) {
@@ -53,17 +57,27 @@ unregister_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 	if (hook == NULL)
 		return B_BAD_VALUE;
 
-	InterruptsSpinLocker locker(sShutdownHooksLock);
-	for (int32 i = 0; i < sShutdownHookCount; i++) {
-		if (sShutdownHooks[i].hook == hook
-			&& sShutdownHooks[i].cookie == cookie) {
-			for (int32 j = i + 1; j < sShutdownHookCount; j++)
-				sShutdownHooks[j - 1] = sShutdownHooks[j];
-			sShutdownHookCount--;
-			return B_OK;
+	status_t status = B_ENTRY_NOT_FOUND;
+	{
+		InterruptsSpinLocker locker(sShutdownHooksLock);
+		for (int32 i = 0; i < sShutdownHookCount; i++) {
+			if (sShutdownHooks[i].hook == hook
+				&& sShutdownHooks[i].cookie == cookie) {
+				for (int32 j = i + 1; j < sShutdownHookCount; j++)
+					sShutdownHooks[j - 1] = sShutdownHooks[j];
+				sShutdownHookCount--;
+				status = B_OK;
+				break;
+			}
 		}
 	}
-	return B_ENTRY_NOT_FOUND;
+
+	// Ensure any in-flight shutdown hook invocation finishes before the caller
+	// unloads its driver image.
+	while (atomic_get(&sShutdownHooksRunning) != 0)
+		snooze(1000);
+
+	return status;
 }
 
 
@@ -73,18 +87,22 @@ run_shutdown_hooks(bool reboot)
 	shutdown_hook_entry hooks[MAX_SHUTDOWN_HOOKS];
 	int32 count = 0;
 
-	cpu_status state = disable_interrupts();
-	if (try_acquire_spinlock(&sShutdownHooksLock)) {
+	{
+		InterruptsSpinLocker locker(sShutdownHooksLock);
+		atomic_set(&sShutdownHooksRunning, 1);
 		count = sShutdownHookCount;
 		for (int32 i = 0; i < count; i++)
 			hooks[i] = sShutdownHooks[i];
-		release_spinlock(&sShutdownHooksLock);
 	}
-	restore_interrupts(state);
 
 	for (int32 i = count - 1; i >= 0; i--) {
 		if (hooks[i].hook != NULL)
 			hooks[i].hook(reboot, hooks[i].cookie);
+	}
+
+	{
+		InterruptsSpinLocker locker(sShutdownHooksLock);
+		atomic_set(&sShutdownHooksRunning, 0);
 	}
 }
 
@@ -92,9 +110,12 @@ run_shutdown_hooks(bool reboot)
 status_t
 system_shutdown(bool reboot)
 {
+	if (atomic_test_and_set(&sShutdownInProgress, 1, 0) != 0)
+		return B_BUSY;
+
 	int32 cookie = 0;
 	team_info info;
-	
+
 	gKernelShutdown = true;
 	
 	// Now shutdown all system services!

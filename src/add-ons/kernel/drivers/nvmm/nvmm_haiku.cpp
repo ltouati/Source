@@ -1179,11 +1179,11 @@ nvmm_try_register_shutdown_hook(void)
 	}
 	shutdown_hook_reg_fn regFn = (shutdown_hook_reg_fn)regSym.address;
 	elf_symbol_info unregSym;
-	shutdown_hook_reg_fn unregFn = NULL;
 	if (elf_lookup_kernel_symbol("unregister_kernel_shutdown_hook", &unregSym)
-		== B_OK && unregSym.address != 0) {
-		unregFn = (shutdown_hook_reg_fn)unregSym.address;
+		!= B_OK || unregSym.address == 0) {
+		return;
 	}
+	shutdown_hook_reg_fn unregFn = (shutdown_hook_reg_fn)unregSym.address;
 	if (regFn(nvmm_kernel_shutdown_cb, NULL) == B_OK) {
 		sUnregisterShutdownHook = unregFn;
 		sShutdownHookRegistered = true;

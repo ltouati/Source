@@ -1216,6 +1216,7 @@ struct guestd_state {
 	char hybrid_igpu_name[64];
 	char hybrid_dgpu_name[64];
 	char hybrid_dgpu_pci_bdf[32];
+	char hybrid_dgpu_hda_pci_bdf[32];
 };
 
 static bool read_hex_file(const char *path, uint32_t *out_val);
@@ -3203,16 +3204,94 @@ guestd_teardown_channel(struct guestd_state *g, uint32_t ch)
 }
 
 
-static void
+static bool
 guestd_sysfs_write_str(const char *path, const char *val)
 {
 	int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
-		return;
+		return false;
 	size_t len = strlen(val);
-	ssize_t n = write(fd, val, len);
-	(void)n;
+	size_t off = 0;
+	bool ok = true;
+	while (off < len) {
+		ssize_t n = write(fd, val + off, len - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			ok = false;
+			break;
+		}
+		if (n == 0) {
+			ok = false;
+			break;
+		}
+		off += (size_t)n;
+	}
+	if (close(fd) != 0)
+		ok = false;
+	return ok;
+}
+
+
+static bool
+guestd_read_cmdline_param(const char *key, char *out, size_t cap)
+{
+	if (key == NULL || out == NULL || cap == 0)
+		return false;
+	out[0] = '\0';
+
+	int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	char buf[2048];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
 	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+
+	size_t klen = strlen(key);
+	char *p = buf;
+	while (*p != '\0') {
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+			p++;
+		if (*p == '\0')
+			break;
+		char *tok = p;
+		while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+			p++;
+		size_t tlen = (size_t)(p - tok);
+		if (tlen > klen + 1 && strncmp(tok, key, klen) == 0 && tok[klen] == '=') {
+			size_t vlen = tlen - (klen + 1);
+			if (vlen >= cap)
+				vlen = cap - 1;
+			memcpy(out, tok + klen + 1, vlen);
+			out[vlen] = '\0';
+			return true;
+		}
+	}
+	return false;
+}
+
+
+static bool
+guestd_apply_pci_runtime_pm(const char *bdf, bool active)
+{
+	if (bdf == NULL || bdf[0] == '\0' || !is_valid_pci_bdf(bdf))
+		return false;
+
+	char pm_path[256];
+	if (active) {
+		snprintf(pm_path, sizeof(pm_path),
+			"/sys/bus/pci/devices/%s/power/control", bdf);
+		return guestd_sysfs_write_str(pm_path, "on\n");
+	}
+	snprintf(pm_path, sizeof(pm_path),
+		"/sys/bus/pci/devices/%s/power/autosuspend_delay_ms", bdf);
+	(void)guestd_sysfs_write_str(pm_path, "1000\n");
+	snprintf(pm_path, sizeof(pm_path),
+		"/sys/bus/pci/devices/%s/power/control", bdf);
+	return guestd_sysfs_write_str(pm_path, "auto\n");
 }
 
 
@@ -3222,11 +3301,29 @@ guestd_probe_hybrid_pci_dgpu(struct guestd_state *g)
 	if (g->loopback)
 		return;
 
+	/* Prefer explicit BDFs passed by gpu_microvm on /proc/cmdline. */
+	char bdf[32];
+	if (guestd_read_cmdline_param("renku.dgpu_bdf", bdf, sizeof(bdf))
+	    && is_valid_pci_bdf(bdf)) {
+		snprintf(g->hybrid_dgpu_pci_bdf, sizeof(g->hybrid_dgpu_pci_bdf),
+			"%s", bdf);
+		if (guestd_read_cmdline_param("renku.dgpu_hda_bdf", bdf, sizeof(bdf))
+		    && is_valid_pci_bdf(bdf)) {
+			snprintf(g->hybrid_dgpu_hda_pci_bdf,
+				sizeof(g->hybrid_dgpu_hda_pci_bdf), "%s", bdf);
+		}
+		return;
+	}
+
+	/*
+	 * Fallback when launched manually without renku.dgpu_bdf=: only accept an
+	 * unambiguous PCI 3D controller (subclass 0x02) when >= 2 display devices
+	 * exist, never relying on arbitrary readdir() order across VGA controllers.
+	 */
 	DIR *dir = opendir("/sys/bus/pci/devices");
 	if (dir == NULL)
 		return;
 
-	char first_vga_bdf[32] = "";
 	char discrete_bdf[32] = "";
 	uint32_t display_count = 0;
 	struct dirent *de;
@@ -3239,7 +3336,6 @@ guestd_probe_hybrid_pci_dgpu(struct guestd_state *g)
 		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/class", de->d_name);
 		if (!read_hex_file(path, &cls))
 			continue;
-		/* PCI Display Controller class 0x03xxxx */
 		if (((cls >> 16) & 0xffU) != 0x03U)
 			continue;
 		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", de->d_name);
@@ -3248,21 +3344,9 @@ guestd_probe_hybrid_pci_dgpu(struct guestd_state *g)
 
 		display_count++;
 		uint32_t subclass = (cls >> 8) & 0xffU;
-		uint32_t boot_vga = 0;
-		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/boot_vga", de->d_name);
-		(void)read_hex_file(path, &boot_vga);
-
-		if (subclass == 0x02U) {
-			/* PCI 3D controller is always a discrete render-only dGPU */
+		if (subclass == 0x02U && discrete_bdf[0] == '\0') {
 			snprintf(discrete_bdf, sizeof(discrete_bdf), "%.*s",
 				(int)(sizeof(discrete_bdf) - 1), de->d_name);
-		} else if (boot_vga == 0 && discrete_bdf[0] == '\0'
-		    && (vid == 0x10deU || vid == 0x1002U)) {
-			snprintf(discrete_bdf, sizeof(discrete_bdf), "%.*s",
-				(int)(sizeof(discrete_bdf) - 1), de->d_name);
-		} else if (first_vga_bdf[0] == '\0') {
-			snprintf(first_vga_bdf, sizeof(first_vga_bdf), "%.*s",
-				(int)(sizeof(first_vga_bdf) - 1), de->d_name);
 		}
 	}
 	closedir(dir);
@@ -3288,27 +3372,18 @@ guestd_apply_hybrid_policy(struct guestd_state *g, uint32_t policy, bool on_ac)
 	g->hybrid_dgpu_active = want_dgpu;
 
 	if (g->hybrid_has_dgpu) {
-		g->hybrid_dgpu_runtime_pm = !want_dgpu;
-		(void)setenv("DRI_PRIME", want_dgpu ? "1" : "0", 1);
-
-		if (g->hybrid_dgpu_pci_bdf[0] != '\0'
-		    && is_valid_pci_bdf(g->hybrid_dgpu_pci_bdf)) {
-			char pm_path[256];
-			if (want_dgpu) {
-				snprintf(pm_path, sizeof(pm_path),
-					"/sys/bus/pci/devices/%s/power/control",
-					g->hybrid_dgpu_pci_bdf);
-				guestd_sysfs_write_str(pm_path, "on\n");
-			} else {
-				snprintf(pm_path, sizeof(pm_path),
-					"/sys/bus/pci/devices/%s/power/autosuspend_delay_ms",
-					g->hybrid_dgpu_pci_bdf);
-				guestd_sysfs_write_str(pm_path, "1000\n");
-				snprintf(pm_path, sizeof(pm_path),
-					"/sys/bus/pci/devices/%s/power/control",
-					g->hybrid_dgpu_pci_bdf);
-				guestd_sysfs_write_str(pm_path, "auto\n");
+		if (g->hybrid_dgpu_pci_bdf[0] != '\0') {
+			bool pm_ok = guestd_apply_pci_runtime_pm(
+				g->hybrid_dgpu_pci_bdf, want_dgpu);
+			if (g->hybrid_dgpu_hda_pci_bdf[0] != '\0') {
+				(void)guestd_apply_pci_runtime_pm(
+					g->hybrid_dgpu_hda_pci_bdf, want_dgpu);
 			}
+			g->hybrid_dgpu_runtime_pm = (!want_dgpu && pm_ok);
+		} else if (g->loopback && g->test_hybrid_dgpu) {
+			g->hybrid_dgpu_runtime_pm = !want_dgpu;
+		} else {
+			g->hybrid_dgpu_runtime_pm = false;
 		}
 	} else {
 		g->hybrid_dgpu_runtime_pm = false;
@@ -3401,6 +3476,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 {
 	switch (req->opcode) {
 		case VENUS_CMD_HELLO: {
+			if (req->payload_size >= sizeof(struct venus_cmd_hello)) {
+				struct venus_cmd_hello cmd;
+				memcpy(&cmd, payload, sizeof(cmd));
+				if (cmd.protocol_version != VENUS_PROTOCOL_VERSION) {
+					send_generic_reply(g, req, VENUS_ERR_PROTONOSUPPORT);
+					break;
+				}
+			}
 			struct venus_msg_header rsp_hdr;
 			struct venus_rsp_hello rsp;
 			memset(&rsp_hdr, 0, sizeof(rsp_hdr));
@@ -4359,24 +4442,36 @@ find_venus_pci_device(char *bdf_out, size_t bdf_cap)
 
 
 static bool
+is_hex_digit(char ch)
+{
+	return (ch >= '0' && ch <= '9')
+		|| (ch >= 'a' && ch <= 'f')
+		|| (ch >= 'A' && ch <= 'F');
+}
+
+
+static bool
 is_valid_pci_bdf(const char *s)
 {
-	size_t i, len;
 	if (s == NULL || s[0] == '\0')
 		return false;
-	len = strlen(s);
-	if (len > 32)
-		return false;
-	for (i = 0; i < len; i++) {
-		char ch = s[i];
-		bool ok = (ch >= '0' && ch <= '9')
-			|| (ch >= 'a' && ch <= 'f')
-			|| (ch >= 'A' && ch <= 'F')
-			|| ch == ':' || ch == '.';
-		if (!ok)
-			return false;
+	/* Exact Linux PCI sysfs BDF grammar: DDDD[DDDD]:BB:DD.F */
+	size_t i = 0;
+	size_t dom_digits = 0;
+	while (is_hex_digit(s[i]) && dom_digits < 8) {
+		i++;
+		dom_digits++;
 	}
-	if (strstr(s, "..") != NULL)
+	if (dom_digits < 4 || s[i] != ':')
+		return false;
+	i++;
+	if (!is_hex_digit(s[i]) || !is_hex_digit(s[i + 1]) || s[i + 2] != ':')
+		return false;
+	i += 3;
+	if (!is_hex_digit(s[i]) || !is_hex_digit(s[i + 1]) || s[i + 2] != '.')
+		return false;
+	i += 3;
+	if (s[i] < '0' || s[i] > '7' || s[i + 1] != '\0')
 		return false;
 	return true;
 }
@@ -4563,8 +4658,11 @@ guestd_sync_pci_channels(struct guestd_state *g)
 				venus_atomic_store_rel(&ds->guest_gen, hgen);
 				venus_atomic_store_rel(&ds->guest_state,
 					VENUS_CHAN_GUEST_DETACHED);
-				if (g->bar0 != NULL)
+				if (g->bar0 != NULL) {
+					pthread_mutex_lock(&g->bar0_lock);
 					g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = (1U << ch);
+					pthread_mutex_unlock(&g->bar0_lock);
+				}
 				changed = true;
 			}
 		} else if (hstate == VENUS_CHAN_STATE_ACTIVE &&
@@ -4657,7 +4755,7 @@ send_attach_fd(int sock_fd, const struct venus_ctrl_msg *rsp, int shm_fd)
 
 	ssize_t n;
 	do {
-		n = sendmsg(sock_fd, &msgh, MSG_NOSIGNAL);
+		n = sendmsg(sock_fd, &msgh, MSG_NOSIGNAL | MSG_DONTWAIT);
 	} while (n < 0 && errno == EINTR);
 	return (n == (ssize_t)sizeof(*rsp)) ? 0 : -errno;
 }
@@ -4782,6 +4880,7 @@ loopback_handle_attach(struct guestd_state *g, uint32_t idx,
 	     req->channel_class != VENUS_CHAN_CLASS_KMS_REALTIME)) {
 		rsp.status = VENUS_ERR_INVALID;
 		(void)send_attach_fd(conn->fd, &rsp, -1);
+		loopback_disconnect_conn(g, idx);
 		return;
 	}
 
@@ -4792,17 +4891,19 @@ loopback_handle_attach(struct guestd_state *g, uint32_t idx,
 		if (conn->peer_uid != 0U && conn->peer_uid != my_uid) {
 			rsp.status = VENUS_ERR_PERM;
 			(void)send_attach_fd(conn->fd, &rsp, -1);
+			loopback_disconnect_conn(g, idx);
 			return;
 		}
-		if (g->channels[0].client_fd < 0) {
-			want_ch0 = true;
-			granted_flags = VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED;
-		} else if (conn->peer_pid == (uint32_t)getpid()) {
+		if (conn->peer_pid == (uint32_t)getpid()) {
 			want_ch0 = false;
 			granted_flags = VENUS_CHAN_FLAG_PRIVILEGED;
+		} else if (g->channels[0].client_fd < 0) {
+			want_ch0 = true;
+			granted_flags = VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED;
 		} else {
 			rsp.status = VENUS_ERR_PERM;
 			(void)send_attach_fd(conn->fd, &rsp, -1);
+			loopback_disconnect_conn(g, idx);
 			return;
 		}
 	}
@@ -4816,7 +4917,8 @@ loopback_handle_attach(struct guestd_state *g, uint32_t idx,
 		rsp.shm_gpa = 0;
 		rsp.channel_id = 0;
 		rsp.channel_class = granted_flags;
-		(void)send_attach_fd(conn->fd, &rsp, g->shm_fd);
+		if (send_attach_fd(conn->fd, &rsp, g->shm_fd) != 0)
+			loopback_disconnect_conn(g, idx);
 		return;
 	}
 

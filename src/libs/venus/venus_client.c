@@ -432,6 +432,10 @@ venus_send_hello_locked(struct venus_client *c, const char *client_name)
 		return rc;
 	if (rsp_len < sizeof(c->server_info))
 		return VENUS_ERR_PROTO;
+	if (c->server_info.protocol_version != VENUS_PROTOCOL_VERSION)
+		return VENUS_ERR_PROTONOSUPPORT;
+	c->server_info.device_name[sizeof(c->server_info.device_name) - 1] = '\0';
+	c->server_info.backend_name[sizeof(c->server_info.backend_name) - 1] = '\0';
 
 	return VENUS_OK;
 }
@@ -502,7 +506,9 @@ venus_client_connect_ex(const char *socket_path, const char *client_name,
 		rc = rsp.status;
 		goto fail;
 	}
-	if (rsp.shm_size < VENUS_SHM_HEADER_SIZE) {
+	if (rsp.shm_size < VENUS_SHM_HEADER_SIZE
+	    || rsp.shm_size > (512ULL * 1024ULL * 1024ULL)
+	    || rsp.shm_size > (uint64_t)SIZE_MAX) {
 		rc = VENUS_ERR_INVALID;
 		goto fail;
 	}

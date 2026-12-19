@@ -94,28 +94,54 @@ resolve_auto_config(struct microvm_config* cfg, bool ram_explicit,
 		cfg->ram_size = MICROVM_AUTO_DEFAULT_RAM_MB * 1024ULL * 1024ULL;
 	if (!shm_explicit)
 		cfg->shm_size = MICROVM_AUTO_DEFAULT_SHM_MB * 1024ULL * 1024ULL;
-	if (cfg->cmdline == NULL)
-		cfg->cmdline = microvm_profile_default_cmdline(sel.primary_profile);
 
+	/*
+	 * Place primary GPU at pt_devs[0] (guest 00:02.0) and its companion HDA
+	 * at pt_devs[1] (guest 00:03.0, matching Intel IGD+HDA layout), followed
+	 * by dGPU and dGPU companion HDA so guest slots are deterministic and
+	 * passed explicitly via renku.dgpu_bdf / renku.dgpu_hda_bdf.
+	 */
 	cfg->pt_devs[0] = sel.primary.address;
 	cfg->pt_count = 1;
 
-	if (attach_dgpu && cfg->pt_count < MICROVM_MAX_PT_DEVICES) {
-		cfg->pt_devs[cfg->pt_count++] = sel.dgpu.address;
-	}
-
 	struct microvm_pci_function hda;
+	int primary_hda_idx = -1;
+	int dgpu_idx = -1;
+	int dgpu_hda_idx = -1;
+
 	if (cfg->pt_count < MICROVM_MAX_PT_DEVICES
 		&& microvm_probe_find_companion_audio_for(&probe, &sel.primary,
 			sel.primary_profile, &hda)
 		&& microvm_probe_pci_eligible(&hda.address)) {
+		primary_hda_idx = (int)cfg->pt_count;
 		cfg->pt_devs[cfg->pt_count++] = hda.address;
 	}
-	if (attach_dgpu && cfg->pt_count < MICROVM_MAX_PT_DEVICES
+	if (attach_dgpu && cfg->pt_count < MICROVM_MAX_PT_DEVICES) {
+		dgpu_idx = (int)cfg->pt_count;
+		cfg->pt_devs[cfg->pt_count++] = sel.dgpu.address;
+	}
+	if (attach_dgpu && dgpu_idx >= 0 && cfg->pt_count < MICROVM_MAX_PT_DEVICES
 		&& microvm_probe_find_companion_audio_for(&probe, &sel.dgpu,
 			sel.dgpu_profile, &hda)
 		&& microvm_probe_pci_eligible(&hda.address)) {
+		dgpu_hda_idx = (int)cfg->pt_count;
 		cfg->pt_devs[cfg->pt_count++] = hda.address;
+	}
+
+	if (cfg->cmdline == NULL) {
+		if (attach_dgpu && dgpu_idx >= 0) {
+			static char hybrid_cmdline[512];
+			uint8_t dgpu_slot = (uint8_t)(2U + (unsigned int)dgpu_idx);
+			int dgpu_hda_slot = (dgpu_hda_idx >= 0)
+				? (int)(2U + (unsigned int)dgpu_hda_idx) : -1;
+			if (microvm_build_hybrid_cmdline(sel.primary_profile,
+					sel.dgpu_profile, dgpu_slot, dgpu_hda_slot,
+					hybrid_cmdline, sizeof(hybrid_cmdline))) {
+				cfg->cmdline = hybrid_cmdline;
+			}
+		}
+		if (cfg->cmdline == NULL)
+			cfg->cmdline = microvm_profile_default_cmdline(sel.primary_profile);
 	}
 
 	if (sel.primary_profile == MICROVM_GPU_INTEL) {
@@ -145,10 +171,17 @@ resolve_auto_config(struct microvm_config* cfg, bool ram_explicit,
 				venus_dgpu_should_enable(dgpu_pol, on_ac, true)
 					? "yes" : "D3cold");
 		}
-		for (uint32_t i = attach_dgpu ? 2U : 1U; i < cfg->pt_count; i++) {
+		if (primary_hda_idx >= 0) {
 			fprintf(stderr, " + HDA %02x:%02x.%u",
-				cfg->pt_devs[i].bus, cfg->pt_devs[i].dev,
-				cfg->pt_devs[i].func);
+				cfg->pt_devs[primary_hda_idx].bus,
+				cfg->pt_devs[primary_hda_idx].dev,
+				cfg->pt_devs[primary_hda_idx].func);
+		}
+		if (dgpu_hda_idx >= 0) {
+			fprintf(stderr, " + dGPU-HDA %02x:%02x.%u",
+				cfg->pt_devs[dgpu_hda_idx].bus,
+				cfg->pt_devs[dgpu_hda_idx].dev,
+				cfg->pt_devs[dgpu_hda_idx].func);
 		}
 		fprintf(stderr, "\n");
 	}
@@ -234,6 +267,12 @@ print_boot_probe(void)
 	if (microvm_probe_find_companion_audio_for(&probe, &sel.primary,
 			sel.primary_profile, &hda)) {
 		printf("Companion HDMI/DP HDA: %04x:%02x:%02x.%u (%04x:%04x)\n",
+			hda.address.segment, hda.address.bus, hda.address.dev,
+			hda.address.func, hda.vendor_id, hda.device_id);
+	}
+	if (sel.has_dgpu && microvm_probe_find_companion_audio_for(&probe,
+			&sel.dgpu, sel.dgpu_profile, &hda)) {
+		printf("Hybrid dGPU HDMI/DP HDA: %04x:%02x:%02x.%u (%04x:%04x)\n",
 			hda.address.segment, hda.address.bus, hda.address.dev,
 			hda.address.func, hda.vendor_id, hda.device_id);
 	}
@@ -353,8 +392,11 @@ main(int argc, char **argv)
 				cfg.cmdline = optarg;
 				break;
 			case 'm': {
-				unsigned long mib = strtoul(optarg, NULL, 10);
-				if (mib < 64 || mib > 2048) {
+				char *end = NULL;
+				errno = 0;
+				unsigned long mib = strtoul(optarg, &end, 10);
+				if (strchr(optarg, '-') != NULL || errno != 0 || end == optarg
+				    || *end != '\0' || mib < 64 || mib > 2048) {
 					fprintf(stderr, "gpu_microvm: --mem must be 64..2048 MiB\n");
 					return 1;
 				}
@@ -363,8 +405,12 @@ main(int argc, char **argv)
 				break;
 			}
 			case 's': {
-				unsigned long mib = strtoul(optarg, NULL, 10);
-				if (mib < 4 || mib > 512 || (mib & (mib - 1)) != 0) {
+				char *end = NULL;
+				errno = 0;
+				unsigned long mib = strtoul(optarg, &end, 10);
+				if (strchr(optarg, '-') != NULL || errno != 0 || end == optarg
+				    || *end != '\0' || mib < 4 || mib > 512
+				    || (mib & (mib - 1)) != 0) {
 					fprintf(stderr, "gpu_microvm: --shm must be a power of 2 in 4..512 MiB\n");
 					return 1;
 				}
@@ -377,12 +423,14 @@ main(int argc, char **argv)
 				break;
 			case 'p': {
 				unsigned int bus = 0, dev = 0, func = 0;
+				char extra = '\0';
 				if (cfg.pt_count >= MICROVM_MAX_PT_DEVICES) {
 					fprintf(stderr, "gpu_microvm: at most %u passthrough devices supported\n",
 						MICROVM_MAX_PT_DEVICES);
 					return 1;
 				}
-				if (sscanf(optarg, "%x:%x.%x", &bus, &dev, &func) != 3 ||
+				if (strchr(optarg, '-') != NULL ||
+				    sscanf(optarg, "%x:%x.%x%c", &bus, &dev, &func, &extra) != 3 ||
 				    bus > 255 || dev > 31 || func > 7) {
 					fprintf(stderr, "gpu_microvm: invalid --passthrough BDF '%s' (expected BB:DD.F)\n",
 						optarg);
@@ -405,7 +453,9 @@ main(int argc, char **argv)
 				break;
 			case OPT_VFCT_BDF: {
 				unsigned int bus = 0, dev = 0, func = 0;
-				if (sscanf(optarg, "%x:%x.%x", &bus, &dev, &func) != 3 ||
+				char extra = '\0';
+				if (strchr(optarg, '-') != NULL ||
+				    sscanf(optarg, "%x:%x.%x%c", &bus, &dev, &func, &extra) != 3 ||
 				    bus > 255 || dev > 31 || func > 7) {
 					fprintf(stderr, "gpu_microvm: invalid --vfct-bdf '%s' (expected BB:DD.F)\n",
 						optarg);
@@ -454,7 +504,8 @@ main(int argc, char **argv)
 				char *end = NULL;
 				errno = 0;
 				unsigned long sec = strtoul(optarg, &end, 10);
-				if (errno != 0 || end == optarg || *end != '\0' || sec > 3600) {
+				if (strchr(optarg, '-') != NULL || errno != 0 || end == optarg
+				    || *end != '\0' || sec > 3600) {
 					fprintf(stderr, "gpu_microvm: --watchdog-sec must be 0..3600\n");
 					return 1;
 				}

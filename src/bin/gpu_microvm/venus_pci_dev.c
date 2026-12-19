@@ -486,7 +486,7 @@ venus_send_attach_rsp(int fd, const struct venus_ctrl_msg *rsp, int shm_fd)
 
 	ssize_t n;
 	do {
-		n = sendmsg(fd, &msgh, MSG_NOSIGNAL);
+		n = sendmsg(fd, &msgh, MSG_NOSIGNAL | MSG_DONTWAIT);
 	} while (n < 0 && errno == EINTR);
 	return (n == (ssize_t)sizeof(*rsp)) ? VENUS_OK : venus_from_errno(errno);
 }
@@ -638,6 +638,7 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 		pthread_mutex_unlock(&dev->lock);
 		rsp.status = VENUS_ERR_INVALID;
 		(void)venus_send_attach_rsp(cfd, &rsp, -1);
+		venus_disconnect_client_idx(dev, idx);
 		return;
 	}
 	uint32_t peer_pid = c->peer_pid;
@@ -648,17 +649,20 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 		pthread_mutex_unlock(&dev->lock);
 		rsp.status = VENUS_ERR_INVALID;
 		(void)venus_send_attach_rsp(cfd, &rsp, -1);
+		venus_disconnect_client_idx(dev, idx);
 		return;
 	}
 
 	uint32_t granted_flags = 0;
 	bool want_ch0 = false;
+	bool is_internal_power = false;
 	if (req->channel_class == VENUS_CHAN_CLASS_KMS_REALTIME) {
 		uint32_t my_uid = (uint32_t)geteuid();
 		if (peer_uid != 0U && peer_uid != my_uid) {
 			pthread_mutex_unlock(&dev->lock);
 			rsp.status = VENUS_ERR_PERM;
 			(void)venus_send_attach_rsp(cfd, &rsp, -1);
+			venus_disconnect_client_idx(dev, idx);
 			return;
 		}
 		if (peer_pid == (uint32_t)getpid()) {
@@ -667,6 +671,7 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 			 * privileged BAR4 slot so it never races with app_server for ch0.
 			 */
 			want_ch0 = false;
+			is_internal_power = true;
 			granted_flags = VENUS_CHAN_FLAG_PRIVILEGED;
 		} else if (dev->kms_owner_idx < 0) {
 			want_ch0 = true;
@@ -675,6 +680,7 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 			pthread_mutex_unlock(&dev->lock);
 			rsp.status = VENUS_ERR_PERM;
 			(void)venus_send_attach_rsp(cfd, &rsp, -1);
+			venus_disconnect_client_idx(dev, idx);
 			return;
 		}
 	}
@@ -699,17 +705,29 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 		rsp.channel_class = granted_flags;
 		int sfd = dev->shm_fd;
 		pthread_mutex_unlock(&dev->lock);
-		(void)venus_send_attach_rsp(cfd, &rsp, sfd);
+		if (venus_send_attach_rsp(cfd, &rsp, sfd) != VENUS_OK)
+			venus_disconnect_client_idx(dev, idx);
 		return;
 	}
 
-	/* Reserve a FREE BAR4 client channel slot (1..VENUS_MAX_CHANNELS-1). */
+	/*
+	 * Reserve the last BAR4 slot (VENUS_MAX_CHANNELS - 1) exclusively for the
+	 * internal gpu_microvm power/policy thread so normal clients cannot starve
+	 * host suspend/resume or dGPU policy updates.
+	 */
 	uint32_t ch = 0;
-	for (uint32_t i = 1; i < VENUS_MAX_CHANNELS; i++) {
-		if (dev->slots[i].state == VENUS_SLOT_FREE) {
-			ch = i;
-			dev->slots[i].state = VENUS_SLOT_ALLOCATING;
-			break;
+	uint32_t power_slot = VENUS_MAX_CHANNELS - 1U;
+	if (is_internal_power && dev->slots[power_slot].state == VENUS_SLOT_FREE) {
+		ch = power_slot;
+		dev->slots[power_slot].state = VENUS_SLOT_ALLOCATING;
+	} else {
+		uint32_t limit = is_internal_power ? VENUS_MAX_CHANNELS : power_slot;
+		for (uint32_t i = 1; i < limit; i++) {
+			if (dev->slots[i].state == VENUS_SLOT_FREE) {
+				ch = i;
+				dev->slots[i].state = VENUS_SLOT_ALLOCATING;
+				break;
+			}
 		}
 	}
 	if (ch == 0) {
@@ -1129,7 +1147,11 @@ venus_pci_dev_stop_ctrl_server(struct venus_pci_dev *dev)
 	}
 	pthread_mutex_unlock(&dev->lock);
 	if (dev->socket_path[0] != '\0') {
-		unlink(dev->socket_path);
+		struct stat sst;
+		if (lstat(dev->socket_path, &sst) == 0 && S_ISSOCK(sst.st_mode)
+		    && sst.st_uid == geteuid()) {
+			unlink(dev->socket_path);
+		}
 		dev->socket_path[0] = '\0';
 	}
 }

@@ -293,6 +293,35 @@ microvm_profile_default_cmdline(enum microvm_gpu_profile profile)
 
 
 static inline bool
+microvm_build_hybrid_cmdline(enum microvm_gpu_profile primary,
+	enum microvm_gpu_profile dgpu, uint8_t dgpu_guest_slot,
+	int dgpu_hda_guest_slot, char* out, size_t cap)
+{
+	const char* base = microvm_profile_default_cmdline(primary);
+	if (base == NULL || out == NULL || cap == 0)
+		return false;
+
+	const char* extra_modeset = "";
+	if (dgpu == MICROVM_GPU_AMD && primary != MICROVM_GPU_AMD)
+		extra_modeset = " amdgpu.modeset=1";
+	else if (dgpu == MICROVM_GPU_NVIDIA && primary != MICROVM_GPU_NVIDIA)
+		extra_modeset = " nvidia-drm.modeset=1";
+
+	int n;
+	if (dgpu_hda_guest_slot >= 0) {
+		n = snprintf(out, cap,
+			"%s%s renku.dgpu_bdf=0000:00:%02x.0 renku.dgpu_hda_bdf=0000:00:%02x.0",
+			base, extra_modeset, (unsigned int)dgpu_guest_slot,
+			(unsigned int)dgpu_hda_guest_slot);
+	} else {
+		n = snprintf(out, cap, "%s%s renku.dgpu_bdf=0000:00:%02x.0",
+			base, extra_modeset, (unsigned int)dgpu_guest_slot);
+	}
+	return n > 0 && (size_t)n < cap;
+}
+
+
+static inline bool
 microvm_guest_dir_matches(const char* dir, const char* vendor,
 	char* kernel_path, size_t kernel_cap, char* initrd_path, size_t initrd_cap)
 {

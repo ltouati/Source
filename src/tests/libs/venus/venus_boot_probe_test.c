@@ -380,18 +380,45 @@ test_hybrid_policy_and_ac(void)
 	CHECK(venus_host_query_ac_online_at(ac_line));
 	CHECK(venus_host_query_ac_online_at(ac_missing));
 
-	// Live dGPU state file for Deskbar PowerStatus visibility gating
+	// Live dGPU state file for Deskbar PowerStatus visibility gating + newline sanitization
 	char statef[256], statelink[256];
 	snprintf(statef, sizeof(statef), "%s/dgpu.state", root);
 	snprintf(statelink, sizeof(statelink), "%s/dgpu_link.state", root);
 	CHECK(!venus_dgpu_is_present_at(statef));
-	CHECK(venus_dgpu_write_state_file(statef, true, true, "Intel iGPU",
-		"NVIDIA dGPU") == 0);
+	CHECK(venus_dgpu_write_state_file(statef, true, true, "Intel\niGPU\r\x1b[31m",
+		"NVIDIA\ndGPU") == 0);
 	CHECK(venus_dgpu_is_present_at(statef));
+	// Verify control characters / newlines were sanitized out of guest strings
+	{
+		char sbuf[256];
+		int sfd = open(statef, O_RDONLY);
+		CHECK(sfd >= 0);
+		ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+		close(sfd);
+		CHECK(sn > 0);
+		sbuf[sn] = '\0';
+		CHECK(strstr(sbuf, "IGPU=Intel iGPU  [31m\n") != NULL);
+		CHECK(strstr(sbuf, "DGPU=NVIDIA dGPU\n") != NULL);
+	}
 	CHECK(symlink(statef, statelink) == 0);
 	CHECK(!venus_dgpu_is_present_at(statelink));
 	CHECK(venus_dgpu_write_state_file(statef, false, false, NULL, NULL) == 0);
 	CHECK(!venus_dgpu_is_present_at(statef));
+
+	// Portable negative-errno helper never returns positive error values
+	CHECK(venus_policy_errno_neg(EINVAL) < 0);
+	CHECK(venus_policy_errno_neg(ENOMEM) < 0);
+	CHECK(venus_policy_errno_neg(0) < 0);
+	CHECK(venus_dgpu_write_policy_file(conf, (enum venus_dgpu_policy)99) < 0);
+
+	// Hybrid cmdline combines dGPU modeset=1 and explicit guest BDFs
+	char hcmd[512];
+	CHECK(microvm_build_hybrid_cmdline(MICROVM_GPU_INTEL, MICROVM_GPU_NVIDIA,
+		4, 5, hcmd, sizeof(hcmd)));
+	CHECK(strstr(hcmd, "i915.modeset=1") != NULL);
+	CHECK(strstr(hcmd, "nvidia-drm.modeset=1") != NULL);
+	CHECK(strstr(hcmd, "renku.dgpu_bdf=0000:00:04.0") != NULL);
+	CHECK(strstr(hcmd, "renku.dgpu_hda_bdf=0000:00:05.0") != NULL);
 
 	CHECK(unlink(statelink) == 0);
 	CHECK(unlink(linkp) == 0);

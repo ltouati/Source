@@ -1002,7 +1002,7 @@ PowerStatusReplicant::_SetDiscreteGpuPolicy(uint32 policy)
 
 	BString text(B_TRANSLATE(
 		"The discrete GPU policy could not be saved: %error%"));
-	text.ReplaceFirst("%error%", strerror(-err));
+	text.ReplaceFirst("%error%", venus_policy_strerror(err));
 	BAlert* alert = new BAlert(B_TRANSLATE("Discrete GPU"), text,
 		B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL, B_STOP_ALERT);
 	alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);

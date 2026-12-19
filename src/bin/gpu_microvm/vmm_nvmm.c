@@ -155,6 +155,10 @@ vm_power_thread(void *opaque)
 	bool dgpu_guest_supported = true;
 	enum venus_dgpu_policy last_dgpu_policy = VENUS_DGPU_POLICY_AUTO;
 	bool last_ac_online = true;
+	uint64_t next_policy_retry_sec = 0;
+	uint32_t policy_retry_backoff = 1U;
+	char sock_path[sizeof(vm->venus_dev.socket_path)];
+	snprintf(sock_path, sizeof(sock_path), "%s", vm->venus_dev.socket_path);
 
 	for (;;) {
 		pthread_mutex_lock(&vm->power_lock);
@@ -187,7 +191,7 @@ vm_power_thread(void *opaque)
 			}
 
 			struct venus_client *vc = NULL;
-			int err = venus_client_connect_ex(vm->venus_dev.socket_path,
+			int err = venus_client_connect_ex(sock_path,
 				"gpu_microvm_power", VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
 			if (err == 0 && vc != NULL) {
 				struct venus_rsp_power_state rsp;
@@ -228,7 +232,9 @@ vm_power_thread(void *opaque)
 			const struct venus_shm_header *hdr =
 				(const struct venus_shm_header *)vm->shm_hva;
 			uint32_t gstat = venus_atomic_load_acq(&hdr->guest_status);
-			if ((gstat & VENUS_STATUS_GUEST_READY) != 0) {
+			uint64_t pnow = vm_monotonic_sec();
+			if ((gstat & VENUS_STATUS_GUEST_READY) != 0
+			    && pnow >= next_policy_retry_sec) {
 				enum venus_dgpu_policy cur_policy =
 					venus_dgpu_read_policy_file(VENUS_DGPU_CONF_PATH);
 				bool cur_ac = venus_host_query_ac_online();
@@ -236,7 +242,7 @@ vm_power_thread(void *opaque)
 				    || cur_ac != last_ac_online) {
 					struct venus_client *vc = NULL;
 					int perr = venus_client_connect_ex(
-						vm->venus_dev.socket_path, "gpu_microvm_power",
+						sock_path, "gpu_microvm_power",
 						VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
 					if (perr == 0 && vc != NULL) {
 						const struct venus_rsp_hello *hi =
@@ -258,6 +264,8 @@ vm_power_thread(void *opaque)
 								dgpu_policy_synced = true;
 								last_dgpu_policy = cur_policy;
 								last_ac_online = cur_ac;
+								policy_retry_backoff = 1U;
+								next_policy_retry_sec = 0;
 								(void)venus_dgpu_write_state_file(
 									VENUS_DGPU_STATE_PATH,
 									prsp.has_dgpu != 0,
@@ -274,9 +282,17 @@ vm_power_thread(void *opaque)
 								fflush(stderr);
 							} else if (prc == VENUS_ERR_NOSYS) {
 								dgpu_guest_supported = false;
+							} else {
+								next_policy_retry_sec = pnow + policy_retry_backoff;
+								if (policy_retry_backoff < 16U)
+									policy_retry_backoff *= 2U;
 							}
 						}
 						venus_client_disconnect(vc);
+					} else {
+						next_policy_retry_sec = pnow + policy_retry_backoff;
+						if (policy_retry_backoff < 16U)
+							policy_retry_backoff *= 2U;
 					}
 				}
 			}
@@ -953,7 +969,7 @@ vm_mem_callback(struct nvmm_mem *mem)
 static uint8_t *
 read_entire_file(const char *path, size_t *out_size)
 {
-	int fd = open(path, O_RDONLY);
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return NULL;
 
@@ -1397,9 +1413,8 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 
 	uint64_t exit_count = 0;
 	while (vm.running && !g_stop_requested && !g_watchdog_stop) {
-		if (g_power_req != 0) {
-			int preq = (int)g_power_req;
-			g_power_req = 0;
+		int preq = (int)__atomic_exchange_n(&g_power_req, 0, __ATOMIC_ACQ_REL);
+		if (preq != 0) {
 			if (vm.power_thread_started) {
 				pthread_mutex_lock(&vm.power_lock);
 				vm.power_pending = preq;
@@ -1559,7 +1574,10 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	 * scanout before we tear down VT-d/PCI (avoids scrambled framebuffer
 	 * noise right before reboot).
 	 */
-	if (g_stop_requested && vm.running && !vm.vcpu_paused &&
+	pthread_mutex_lock(&vm.halt_lock);
+	bool vcpu_was_paused = vm.vcpu_paused;
+	pthread_mutex_unlock(&vm.halt_lock);
+	if (g_stop_requested && vm.running && !vcpu_was_paused &&
 	    vm.pt_active_count > 0 && vm.shm_hva != NULL) {
 		struct venus_shm_header *hdr =
 			(struct venus_shm_header *)vm.shm_hva;
@@ -1651,8 +1669,16 @@ out:
 		vm.power_stop = true;
 		pthread_cond_signal(&vm.power_cond);
 		pthread_mutex_unlock(&vm.power_lock);
-		pthread_join(vm.power_thread, NULL);
 	}
+	/*
+	 * Stop broker sockets BEFORE joining vm.power_thread so any in-flight
+	 * power/policy RPC wakes immediately with VENUS_ERR_PIPE instead of
+	 * stalling shutdown for VENUS_DEFAULT_TIMEOUT_MS after the vCPU stopped.
+	 */
+	if (venus_dev_init)
+		venus_pci_dev_stop_ctrl_server(&vm.venus_dev);
+	if (vm.power_thread_started)
+		pthread_join(vm.power_thread, NULL);
 	(void)venus_dgpu_write_state_file(VENUS_DGPU_STATE_PATH, false, false,
 		NULL, NULL);
 	if (venus_dev_init)

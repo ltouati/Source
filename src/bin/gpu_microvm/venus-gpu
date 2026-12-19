@@ -31,11 +31,14 @@ MODE="auto"
 
 load_conf() {
 	if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then
-		while IFS='=' read -r k v; do
+		while IFS='=' read -r k v || [ -n "$k" ]; do
+			v="$(printf '%s' "$v" | tr -d '\r' | sed 's/[[:space:]]*$//')"
 			case "$k" in
 				MODE)
 					case "$v" in
-						auto|on|off) MODE="$v" ;;
+						auto|ac|ac_only) MODE="auto" ;;
+						on|always|always_on|dgpu) MODE="on" ;;
+						off|igpu|igpu_only) MODE="off" ;;
 					esac
 					;;
 			esac
@@ -45,16 +48,12 @@ load_conf() {
 
 save_conf() {
 	mkdir -p "$(dirname "$CONF")"
-	TMP="${CONF}.tmp.$$"
-	rm -f "$TMP"
-	(
-		umask 022
-		set -C
-		{
-			echo "# RenkuOS Reverse Venus hybrid dGPU policy (auto|on|off)"
-			echo "MODE=$MODE"
-		} > "$TMP"
-	)
+	TMP="$(mktemp "${CONF}.tmp.XXXXXX")"
+	chmod 0644 "$TMP"
+	{
+		echo "# RenkuOS Reverse Venus hybrid dGPU policy (auto|on|off)"
+		echo "MODE=$MODE"
+	} > "$TMP"
 	mv -f "$TMP" "$CONF"
 }
 
@@ -78,21 +77,24 @@ case "$CMD" in
 	status)
 		AC="$(query_ac)"
 		HAS_DGPU=0
-		if [ -f "$STATE" ] && [ ! -L "$STATE" ] && grep -qx "HAS_DGPU=1" "$STATE" 2>/dev/null; then
+		if [ -f "$STATE" ] && [ ! -L "$STATE" ] && [ -O "$STATE" ] \
+			&& grep -qx "HAS_DGPU=1" "$STATE" 2>/dev/null; then
 			HAS_DGPU=1
 		fi
 		EFF="inactive"
-		case "$MODE" in
-			on) EFF="active" ;;
-			off) EFF="inactive" ;;
-			auto)
-				if [ "$AC" = "online" ]; then
-					EFF="active"
-				else
-					EFF="inactive"
-				fi
-				;;
-		esac
+		if [ "$HAS_DGPU" -eq 1 ]; then
+			case "$MODE" in
+				on) EFF="active" ;;
+				off) EFF="inactive" ;;
+				auto)
+					if [ "$AC" = "online" ]; then
+						EFF="active"
+					else
+						EFF="inactive"
+					fi
+					;;
+			esac
+		fi
 		echo "MODE=${MODE} AC=${AC} HAS_DGPU=${HAS_DGPU} DGPU_TARGET=${EFF}"
 		;;
 	auto|ac|ac_only)
