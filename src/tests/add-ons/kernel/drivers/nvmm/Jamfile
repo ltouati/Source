@@ -28,3 +28,8 @@ SimpleTest libnvmm_hlt_wlock :
 	h_hlt_wlock_test.c
 	: libnvmm.so libbsd.so
 ;
+
+SimpleTest libnvmm_iommu_lifetime :
+	h_iommu_lifetime_test.c
+	: libnvmm.so libbsd.so
+;
