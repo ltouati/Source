@@ -35,6 +35,12 @@ extern "C" {
 #define PCIE_DEVCTL_INIT_FLR		(1U << 15)
 #define PCIE_DEVSTA_TRANS_PENDING	(1U << 5)
 
+#define PCI_CAP_ID_AF			0x13U
+#define PCI_AF_CAP_TP			(1U << 0)
+#define PCI_AF_CAP_FLR			(1U << 1)
+#define PCI_AF_CTRL_FLR			(1U << 0)
+#define PCI_AF_STATUS_TP		(1U << 0)
+
 struct nvmm_pt_msi_entry {
 	bool active;
 	uint32_t seq;		/* Seqlock (odd = writer updating addr/data) */
@@ -53,8 +59,11 @@ struct nvmm_pt_device {
 	uint8_t func;
 	bool reserved_pci;
 	bool vtd_attached;
+	bool is_intel_igd;
 	bool has_flr;
 	uint8_t pcie_cap_off;
+	bool has_af_flr;
+	uint8_t af_cap_off;
 	bool msi_configured;
 	bool msix_configured;
 	uint32_t msi_start_vector;
@@ -127,55 +136,83 @@ nvmm_pt_msi_isr(void *data)
 
 static void
 nvmm_pt_do_flr(pci_module_info *pci, uint8_t bus, uint8_t dev, uint8_t func,
-	bool has_flr, uint8_t pcie_off)
+	bool has_flr, uint8_t pcie_off, bool has_af_flr, uint8_t af_off)
 {
 	/* Always disable Bus Master & INTx before reset/detach */
-	uint16_t cmd = (uint16_t)pci->read_pci_config(bus, dev, func,
+	uint16_t orig_cmd = (uint16_t)pci->read_pci_config(bus, dev, func,
 		PCI_command, 2);
-	cmd &= (uint16_t)~PCI_command_master;
-	cmd |= (uint16_t)PCI_command_int_disable;
-	pci->write_pci_config(bus, dev, func, PCI_command, 2, cmd);
+	uint16_t safe_cmd = (uint16_t)((orig_cmd & ~PCI_command_master)
+		| PCI_command_int_disable);
+	pci->write_pci_config(bus, dev, func, PCI_command, 2, safe_cmd);
 
-	if (!has_flr || pcie_off == 0)
+	bool do_pcie_flr = (has_flr && pcie_off != 0);
+	bool do_af_flr = (!do_pcie_flr && has_af_flr && af_off != 0);
+	if (!do_pcie_flr && !do_af_flr)
 		return;
 
-	/* Wait briefly for pending transactions to drain */
-	for (int i = 0; i < 100; i++) {
-		uint16_t devsta = (uint16_t)pci->read_pci_config(bus, dev, func,
-			(uint16_t)(pcie_off + 0x0A), 2);
-		if ((devsta & PCIE_DEVSTA_TRANS_PENDING) == 0)
-			break;
-		snooze(1000);
+	/* Save BAR0..BAR5 because PCIe/AF FLR resets BAR registers */
+	uint32_t saved_bars[6];
+	for (int i = 0; i < 6; i++) {
+		saved_bars[i] = pci->read_pci_config(bus, dev, func,
+			(uint16_t)(PCI_base_registers + i * 4), 4);
 	}
 
-	uint16_t devctl = (uint16_t)pci->read_pci_config(bus, dev, func,
-		(uint16_t)(pcie_off + 0x08), 2);
-	pci->write_pci_config(bus, dev, func, (uint16_t)(pcie_off + 0x08), 2,
-		devctl | PCIE_DEVCTL_INIT_FLR);
+	if (do_pcie_flr) {
+		/* Wait briefly for pending transactions to drain */
+		for (int i = 0; i < 100; i++) {
+			uint16_t devsta = (uint16_t)pci->read_pci_config(bus, dev, func,
+				(uint16_t)(pcie_off + 0x0A), 2);
+			if ((devsta & PCIE_DEVSTA_TRANS_PENDING) == 0)
+				break;
+			snooze(1000);
+		}
 
-	/* PCIe spec requires at least 100 ms after FLR initiation */
+		uint16_t devctl = (uint16_t)pci->read_pci_config(bus, dev, func,
+			(uint16_t)(pcie_off + 0x08), 2);
+		pci->write_pci_config(bus, dev, func, (uint16_t)(pcie_off + 0x08), 2,
+			devctl | PCIE_DEVCTL_INIT_FLR);
+	} else {
+		/* PCI Advanced Features (AF) FLR (used by Intel Root-Complex IGD) */
+		for (int i = 0; i < 100; i++) {
+			uint8_t afsta = (uint8_t)pci->read_pci_config(bus, dev, func,
+				(uint16_t)(af_off + 0x05), 1);
+			if ((afsta & PCI_AF_STATUS_TP) == 0)
+				break;
+			snooze(1000);
+		}
+		pci->write_pci_config(bus, dev, func, (uint16_t)(af_off + 0x04), 1,
+			PCI_AF_CTRL_FLR);
+	}
+
+	/* PCIe / AF spec requires at least 100 ms after FLR initiation */
 	snooze(100000);
+
+	/* Restore host-assigned BARs while keeping Bus Master OFF and INTx masked */
+	for (int i = 0; i < 6; i++) {
+		pci->write_pci_config(bus, dev, func,
+			(uint16_t)(PCI_base_registers + i * 4), 4, saved_bars[i]);
+	}
+	pci->write_pci_config(bus, dev, func, PCI_command, 2, safe_cmd);
 }
 
 
 /*
- * Quiesce active Intel IGD UEFI GOP primary/cursor display planes BEFORE
- * disabling Bus Master or enabling VT-d remapping on DRHD[0]. Otherwise the
- * live display engine keeps issuing DMA reads to host stolen RAM (RMRR) across
- * the VT-d transition, causing DMA faults and brief scrambled screen noise
- * until the guest i915 driver disables the inherited BIOS plane.
+ * Quiesce active Intel IGD UEFI GOP / i915 primary/cursor display planes BEFORE
+ * disabling Bus Master or transitioning VT-d remapping on DRHD[0]. Otherwise
+ * the live display engine keeps issuing DMA reads to stolen/guest RAM across
+ * the VT-d transition, causing DMA faults and scrambled screen noise.
  */
 static void
-nvmm_pt_quiesce_igd_display(pci_module_info *pci, const pci_info *pinfo,
-	const struct nvmm_pt_bar_desc bars[6])
+nvmm_pt_quiesce_igd_display(pci_module_info *pci, uint8_t bus, uint8_t dev,
+	uint8_t func, const struct nvmm_pt_bar_desc bars[6])
 {
 	if (bars[0].hpa == 0 || (bars[0].flags & NVMM_PT_BAR_IO) != 0 ||
 	    bars[0].size < 0x80000ULL || (bars[0].hpa & (B_PAGE_SIZE - 1)) != 0 ||
 	    bars[0].hpa > UINT64_MAX - 0x74000ULL)
 		return;
 
-	uint16_t cmd = (uint16_t)pci->read_pci_config(pinfo->bus, pinfo->device,
-		pinfo->function, PCI_command, 2);
+	uint16_t cmd = (uint16_t)pci->read_pci_config(bus, dev, func,
+		PCI_command, 2);
 	if ((cmd & PCI_command_memory) == 0)
 		return;
 
@@ -363,8 +400,13 @@ nvmm_pt_machine_destroy(struct nvmm_machine *mach)
 
 		nvmm_pt_unmap_msi_locked(have_pci ? pci : NULL, ptd);
 		if (have_pci) {
+			if (ptd->is_intel_igd) {
+				nvmm_pt_quiesce_igd_display(pci, ptd->bus, ptd->dev,
+					ptd->func, ptd->bars);
+			}
 			nvmm_pt_do_flr(pci, ptd->bus, ptd->dev, ptd->func,
-				ptd->has_flr, ptd->pcie_cap_off);
+				ptd->has_flr, ptd->pcie_cap_off,
+				ptd->has_af_flr, ptd->af_cap_off);
 		}
 		if (ptd->vtd_attached && pt->vtd_domain != NULL) {
 			(void)nvmm_vtd_detach_device(pt->vtd_domain, ptd->segment,
@@ -582,7 +624,7 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 	slot->func = args->func;
 	slot->reserved_pci = true;
 
-	/* Detect PCIe FLR capability */
+	/* Detect PCIe FLR or PCI Advanced Features (AF) FLR capability */
 	uint8_t pcie_off = 0;
 	if (pci->find_pci_capability(args->bus, args->dev, args->func,
 		PCI_CAP_ID_PCIE, &pcie_off) == B_OK && pcie_off != 0) {
@@ -593,19 +635,35 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 			slot->pcie_cap_off = pcie_off;
 		}
 	}
+	uint8_t af_off = 0;
+	if (!slot->has_flr && pci->find_pci_capability(args->bus, args->dev,
+		args->func, PCI_CAP_ID_AF, &af_off) == B_OK && af_off != 0) {
+		uint8_t afcap = (uint8_t)pci->read_pci_config(args->bus, args->dev,
+			args->func, (uint16_t)(af_off + 0x03), 1);
+		if ((afcap & (PCI_AF_CAP_TP | PCI_AF_CAP_FLR))
+		    == (PCI_AF_CAP_TP | PCI_AF_CAP_FLR)) {
+			slot->has_af_flr = true;
+			slot->af_cap_off = af_off;
+			dprintf("nvmm_vfio: detected PCI AF FLR on %02x:%02x.%u (cap=0x%02x)\n",
+				args->bus, args->dev, args->func, af_off);
+		}
+	}
 
 	nvmm_pt_read_bars(pci, &pinfo, slot->bars);
 
 	uint32_t attach_flags = 0;
 	if (args->segment == 0 && args->bus == 0 && args->dev == 2 && args->func == 0
 	    && pinfo.vendor_id == 0x8086U && pinfo.class_base == PCI_display) {
+		slot->is_intel_igd = true;
 		attach_flags |= NVMM_VTD_ATTACH_IGD_RMRR_OK;
-		nvmm_pt_quiesce_igd_display(pci, &pinfo, slot->bars);
+		nvmm_pt_quiesce_igd_display(pci, args->bus, args->dev, args->func,
+			slot->bars);
 	}
 
 	/* Quiesce device & perform FLR BEFORE binding to VT-d */
 	nvmm_pt_do_flr(pci, args->bus, args->dev, args->func,
-		slot->has_flr, slot->pcie_cap_off);
+		slot->has_flr, slot->pcie_cap_off,
+		slot->has_af_flr, slot->af_cap_off);
 
 	/* Bind device into VM's isolated Intel VT-d domain */
 	int vtd_err = nvmm_vtd_attach_device(pt->vtd_domain, args->segment,
@@ -635,7 +693,7 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 	args->revision = pinfo.revision;
 	args->irq_line = pinfo.u.h0.interrupt_line;
 	args->irq_pin = pinfo.u.h0.interrupt_pin;
-	args->has_flr = slot->has_flr ? 1U : 0U;
+	args->has_flr = (slot->has_flr || slot->has_af_flr) ? 1U : 0U;
 	args->msi_count = pci->get_msi_count(args->bus, args->dev, args->func);
 	args->msix_count = pci->get_msix_count(args->bus, args->dev, args->func);
 	for (int i = 0; i < 6; i++) {
@@ -682,8 +740,13 @@ nvmm_pt_pci_detach(struct nvmm_machine *mach, struct nvmm_ioc_pci_detach *args)
 
 	nvmm_pt_unmap_msi_locked(have_pci ? pci : NULL, ptd);
 	if (have_pci) {
+		if (ptd->is_intel_igd) {
+			nvmm_pt_quiesce_igd_display(pci, ptd->bus, ptd->dev,
+				ptd->func, ptd->bars);
+		}
 		nvmm_pt_do_flr(pci, ptd->bus, ptd->dev, ptd->func,
-			ptd->has_flr, ptd->pcie_cap_off);
+			ptd->has_flr, ptd->pcie_cap_off,
+			ptd->has_af_flr, ptd->af_cap_off);
 	}
 	if (ptd->vtd_attached && pt->vtd_domain != NULL) {
 		(void)nvmm_vtd_detach_device(pt->vtd_domain, ptd->segment,
@@ -773,7 +836,8 @@ nvmm_pt_pci_reset(struct nvmm_machine *mach, struct nvmm_ioc_pci_reset *args)
 	}
 
 	nvmm_pt_do_flr(pci, ptd->bus, ptd->dev, ptd->func,
-		ptd->has_flr, ptd->pcie_cap_off);
+		ptd->has_flr, ptd->pcie_cap_off,
+		ptd->has_af_flr, ptd->af_cap_off);
 
 	mutex_unlock(&pt->lock);
 	put_module(B_PCI_MODULE_NAME);
