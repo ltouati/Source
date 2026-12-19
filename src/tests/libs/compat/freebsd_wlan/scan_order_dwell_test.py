@@ -86,6 +86,7 @@ struct ieee80211vap {
 	struct ieee80211com *iv_ic;
 	enum ieee80211_phymode iv_des_mode;
 	int iv_flags;
+	uint16_t iv_scan_hint_freq;
 };
 
 static unsigned long
@@ -255,10 +256,21 @@ main(void)
 	/* 4. Both ANYC -> 2.4 GHz then 5 GHz, 1 band switch */
 	ic.ic_bsschan = IEEE80211_CHAN_ANYC;
 	ic.ic_curchan = IEEE80211_CHAN_ANYC;
+	vap.iv_scan_hint_freq = 0;
 	makescanlist(&ss, &vap, staScanTable);
 	assert_unique_all(&ss, ic.ic_nchans);
 	assert(ss.ss_chans[0]->ic_freq == 2412);
 	assert(count_band_switches(&ss) == 1);
+
+	/* 4b. Boot hint frequency overrides cold-boot 2.4 GHz ic_curchan */
+	ic.ic_bsschan = IEEE80211_CHAN_ANYC;
+	ic.ic_curchan = &ch6_2g;
+	vap.iv_scan_hint_freq = 5200;
+	makescanlist(&ss, &vap, staScanTable);
+	assert_unique_all(&ss, ic.ic_nchans);
+	assert(ss.ss_chans[0]->ic_freq == 5200);
+	assert(count_band_switches(&ss) == 1);
+	vap.iv_scan_hint_freq = 0;
 
 	/* 5. Active vs passive/DFS/custom maxdwell */
 	assert(compute_dwell(ISCAN_DEFAULT_MAXDWELL, IEEE80211_SCAN_ACTIVE,

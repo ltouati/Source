@@ -61,6 +61,7 @@ struct scan_state {
 #define	ISCAN_ABORT		0x0010		/* end the scan immediately */
 #define	ISCAN_RUNNING		0x0020		/* scan was started */
 #define	ISCAN_DEFAULT_MAXDWELL	0x0040		/* caller used default maxdwell */
+#define	ISCAN_CACHE_REUSED	0x0080		/* fresh cache already reused once */
 
 	unsigned long		ss_chanmindwell;  /* min dwell on curchan */
 	unsigned long		ss_scanend;	/* time scan must stop */
@@ -292,7 +293,27 @@ ieee80211_swscan_check_scan(const struct ieee80211_scanner *scan,
 		}
 		if ((ic->ic_flags & IEEE80211_F_SCAN) == 0 &&
 		    (flags & IEEE80211_SCAN_FLUSH) == 0 &&
-		    ieee80211_time_before(ticks, ic->ic_lastscan + vap->iv_scanvalid)) {
+		    ic->ic_lastscan != 0) {
+			u_int scanvalid = vap->iv_scanvalid;
+#ifdef __HAIKU__
+			bool nojoin_only = (flags & (IEEE80211_SCAN_NOJOIN |
+			    IEEE80211_SCAN_NOPICK)) != 0;
+			if (nojoin_only) {
+				/*
+				 * Allow one immediate cache reuse within 5s of a
+				 * completed scan so wpa_supplicant does not repeat
+				 * the full scan that just finished; a second scan
+				 * request (e.g. after a failed join) always scans.
+				 */
+				if ((SCAN_PRIVATE(ss)->ss_iflags &
+				    ISCAN_CACHE_REUSED) != 0)
+					scanvalid = 0;
+				else if (scanvalid > (u_int)(5 * hz))
+					scanvalid = (u_int)(5 * hz);
+			}
+#endif
+			if (scanvalid != 0 &&
+			    ieee80211_time_before(ticks, ic->ic_lastscan + scanvalid)) {
 			/*
 			 * We're not currently scanning and the cache is
 			 * deemed hot enough to consult.  Lock out others
@@ -304,7 +325,7 @@ ieee80211_swscan_check_scan(const struct ieee80211_scanner *scan,
 			IEEE80211_DPRINTF(vap, IEEE80211_MSG_SCAN,
 			    "cache hot; ic_lastscan=%d, scanvalid=%d, ticks=%d\n",
 			    ic->ic_lastscan,
-			    vap->iv_scanvalid,
+			    scanvalid,
 			    ticks);
 			SCAN_PRIVATE(ss)->ss_iflags |= ISCAN_DISCARD;
 			ic->ic_flags |= IEEE80211_F_SCAN;
@@ -318,8 +339,13 @@ ieee80211_swscan_check_scan(const struct ieee80211_scanner *scan,
 			IEEE80211_DPRINTF(vap, IEEE80211_MSG_SCAN,
 			    "%s: scan_end returned %d\n", __func__, result);
 			if (result) {
+#ifdef __HAIKU__
+				if (nojoin_only)
+					SCAN_PRIVATE(ss)->ss_iflags |= ISCAN_CACHE_REUSED;
+#endif
 				ieee80211_notify_scan_done(vap);
 				return 1;
+			}
 			}
 		}
 	}
@@ -861,8 +887,14 @@ scan_end(struct ieee80211_scan_state *ss, int scandone)
 	 * this when canceled so any background scan will
 	 * not be restarted for a while.
 	 */
-	if (scandone)
+#ifdef __HAIKU__
+	if ((ss->ss_flags & IEEE80211_SCAN_GOTPICK) != 0)
+		scandone = 1;
+#endif
+	if (scandone) {
 		ic->ic_lastscan = ticks;
+		ss_priv->ss_iflags &= ~ISCAN_CACHE_REUSED;
+	}
 	/* return to the bss channel */
 	if (ic->ic_bsschan != IEEE80211_CHAN_ANYC &&
 	    ic->ic_curchan != ic->ic_bsschan) {

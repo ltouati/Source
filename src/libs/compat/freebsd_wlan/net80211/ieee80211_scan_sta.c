@@ -141,6 +141,8 @@ static void sta_flush_table(struct sta_table *);
 #define	MATCH_MESHID		0x20000	/* meshid mismatch */
 static int match_bss(struct ieee80211vap *,
 	const struct ieee80211_scan_state *, struct sta_entry *, int);
+static int match_ssid(const uint8_t *, int,
+	const struct ieee80211_scan_ssid[]);
 static void adhoc_age(struct ieee80211_scan_state *);
 
 static __inline int
@@ -412,8 +414,27 @@ found:
 	 * If looking for a quick choice and nothing's
 	 * been found check here.
 	 */
-	if (PICK1ST(ss) && match_bss(vap, ss, se, IEEE80211_MSG_SCAN) == 0)
-		ss->ss_flags |= IEEE80211_SCAN_GOTPICK;
+	if (PICK1ST(ss)) {
+#ifdef __HAIKU__
+		if ((ss->ss_flags & IEEE80211_SCAN_NOJOIN) != 0 &&
+		    ss->ss_nssid > 0) {
+			/*
+			 * For NOJOIN early-stop scans (e.g. boot fast-path),
+			 * wpa_supplicant performs security matching later so
+			 * match ESS + SSID without requiring IEEE80211_F_PRIVACY.
+			 * When a 5 GHz hint is active, do not stop on a 2.4 GHz
+			 * AP before checking the hinted 5 GHz channel.
+			 */
+			if ((ise->se_capinfo & IEEE80211_CAPINFO_ESS) != 0 &&
+			    (vap->iv_scan_hint_freq < 4900 ||
+			     curchan->ic_freq >= 4900) &&
+			    match_ssid(ise->se_ssid, ss->ss_nssid, ss->ss_ssid))
+				ss->ss_flags |= IEEE80211_SCAN_GOTPICK;
+		} else
+#endif
+		if (match_bss(vap, ss, se, IEEE80211_MSG_SCAN) == 0)
+			ss->ss_flags |= IEEE80211_SCAN_GOTPICK;
+	}
 
 	return 1;
 #undef PICK1ST
@@ -701,21 +722,36 @@ makescanlist(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
 {
 	struct ieee80211com *ic = vap->iv_ic;
 	struct ieee80211_channel *prefchan;
+	uint16_t preffreq;
 	int prefer_5ghz;
 	int i;
 
 	ss->ss_last = 0;
 
 	/*
-	 * Group channels by band starting with the current/last BSS band so
-	 * dual-band radios (e.g. Broadcom AC-PHY) perform at most one band
+	 * Group channels by band starting with the current/last BSS band (or
+	 * persisted boot hint) so dual-band radios perform at most one band
 	 * switch per scan instead of repeatedly toggling 2.4 GHz <-> 5 GHz.
 	 */
 	prefchan = ic->ic_bsschan;
-	if (prefchan == NULL || prefchan == IEEE80211_CHAN_ANYC)
+	preffreq = 0;
+	if (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC) {
+		preffreq = prefchan->ic_freq;
+		prefer_5ghz = IEEE80211_IS_CHAN_5GHZ(prefchan) ? 1 : 0;
+#ifdef __HAIKU__
+	} else if (vap->iv_scan_hint_freq != 0) {
+		preffreq = vap->iv_scan_hint_freq;
+		prefer_5ghz = (preffreq >= 4900) ? 1 : 0;
+#endif
+	} else {
 		prefchan = ic->ic_curchan;
-	prefer_5ghz = (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC &&
-	    IEEE80211_IS_CHAN_5GHZ(prefchan)) ? 1 : 0;
+		if (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC) {
+			preffreq = prefchan->ic_freq;
+			prefer_5ghz = IEEE80211_IS_CHAN_5GHZ(prefchan) ? 1 : 0;
+		} else {
+			prefer_5ghz = 0;
+		}
+	}
 
 	makescanlist_pass(ss, vap, table, prefer_5ghz);
 	makescanlist_pass(ss, vap, table, !prefer_5ghz);
@@ -730,9 +766,9 @@ makescanlist(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
 	 * Probe the last-known operating frequency first so reconnects on the
 	 * same AP avoid an initial channel/band switch and discover it first.
 	 */
-	if (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC) {
+	if (preffreq != 0) {
 		for (i = 1; i < ss->ss_last; i++) {
-			if (ss->ss_chans[i]->ic_freq == prefchan->ic_freq) {
+			if (ss->ss_chans[i]->ic_freq == preffreq) {
 				struct ieee80211_channel *c = ss->ss_chans[i];
 				memmove(&ss->ss_chans[1], &ss->ss_chans[0],
 				    i * sizeof(ss->ss_chans[0]));
@@ -1378,6 +1414,29 @@ select_bss(struct ieee80211_scan_state *ss, struct ieee80211vap *vap, int debug)
 	return selbs;
 }
 
+#ifdef __HAIKU__
+static int
+sta_has_fresh_match(struct ieee80211_scan_state *ss)
+{
+	struct sta_table *st = ss->ss_priv;
+	struct sta_entry *se;
+	int found = 0;
+
+	IEEE80211_SCAN_TABLE_LOCK(st);
+	TAILQ_FOREACH(se, &st->st_entry, se_list) {
+		if (se->se_notseen >= STA_PURGE_SCANS)
+			continue;
+		if (ss->ss_nssid == 0 ||
+		    match_ssid(se->base.se_ssid, ss->ss_nssid, ss->ss_ssid)) {
+			found = 1;
+			break;
+		}
+	}
+	IEEE80211_SCAN_TABLE_UNLOCK(st);
+	return found;
+}
+#endif
+
 /*
  * Pick an ap or ibss network to join or find a channel
  * to use to start an ibss network.
@@ -1431,6 +1490,10 @@ notfound:
 		st->st_newscan = 1;
 		return 0;			/* restart scan */
 	}
+#ifdef __HAIKU__
+	if (ss->ss_flags & IEEE80211_SCAN_NOJOIN)
+		return sta_has_fresh_match(ss);
+#endif
 	selbs = select_bss(ss, vap, IEEE80211_MSG_SCAN);
 	if (ss->ss_flags & IEEE80211_SCAN_NOJOIN)
 		return (selbs != NULL);
