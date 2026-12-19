@@ -52,6 +52,10 @@ static const float kInertiaStopSpeed = 0.8f;
 static const float kInertiaMaxSpeed = 60.0f;
 static const float kInertiaDecayPerFrame = 0.91f;
 
+// Two-finger scroll breakout deadzone (raw pad units) so stationary 2-finger
+// taps never emit stray scroll ticks or cancel right-click taps.
+static const int32 kTwoFingerScrollDeadzone = 40;
+
 // Three-finger drag breakout threshold (pixels^2) so quick 3-finger taps still
 // register as middle clicks while sliding 3 fingers drags smoothly.
 static const float kThreeFingerDragThresholdSq = 64.0f;
@@ -380,7 +384,7 @@ MovementMaker::_ComputeAcceleration(int8 accel_factor)
 // #pragma mark -
 
 
-#define fTapTimeOUT			200000
+#define fTapTimeOUT			250000
 
 
 TouchpadMovement::TouchpadMovement()
@@ -412,6 +416,9 @@ TouchpadMovement::TouchpadMovement()
 	fClickStabilizeAccumY = 0;
 
 	fWasTwoFingerScrolling = false;
+	fTwoFingerScrollBrokenOut = false;
+	fScrollStartX = 0;
+	fScrollStartY = 0;
 	fInertiaActive = false;
 	fScrollLockX = 0;
 	fScrollLockY = 0;
@@ -973,6 +980,18 @@ TouchpadMovement::_MoveToMovement(const touchpad_movement *event, mouse_movement
 		StartNewMovment();
 	}
 
+	// During the staggered lift-off of an active multi-finger tap (one finger
+	// lifting slightly before the others), hold cursor steady so the tap is
+	// not canceled or jittered before the final finger lifts.
+	if (fTapStarted && fTapFingers >= 2 && event->buttons == 0
+		&& !two_or_more_fingers(event)) {
+		movement->xdelta = 0;
+		movement->ydelta = 0;
+		movement->buttons = kNoButton;
+		_UpdateButtons(movement);
+		return;
+	}
+
 	GetMovement(event->xPosition, event->yPosition);
 
 	movement->xdelta = make_small(xDelta);
@@ -1090,11 +1109,28 @@ TouchpadMovement::_CheckScrollingToMovement(const touchpad_movement *event,
 
 	if (!fScrollingStarted) {
 		fScrollingStarted = true;
+		fTwoFingerScrollBrokenOut = !isTwoFingerScrolling;
+		fScrollStartX = event->xPosition;
+		fScrollStartY = event->yPosition;
 		fScrollLockX = 0;
 		fScrollLockY = 0;
 		fScrollVelX = 0;
 		fScrollVelY = 0;
 		fLastScrollTime = movement->timestamp;
+		StartNewMovment();
+	}
+
+	// Hold off emitting two-finger scroll ticks until fingers actually move
+	// past a small deadzone so stationary 2-finger right-click taps never
+	// accidentally scroll or cancel themselves.
+	if (isTwoFingerScrolling && !fTwoFingerScrollBrokenOut) {
+		int32 dx = abs((int32)event->xPosition - (int32)fScrollStartX);
+		int32 dy = abs((int32)event->yPosition - (int32)fScrollStartY);
+		if (dx < kTwoFingerScrollDeadzone && dy < kTwoFingerScrollDeadzone) {
+			fButtonsState = movement->buttons;
+			return true;
+		}
+		fTwoFingerScrollBrokenOut = true;
 		StartNewMovment();
 	}
 

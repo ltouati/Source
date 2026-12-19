@@ -397,6 +397,55 @@ test_mac_trackpad_gestures()
 			"crisp tap emits immediate press and 10ms release", "");
 	}
 
+	// 3b. Two-finger tap with minor settle wobble and staggered 1-finger lift
+	//     must still emit right-click with zero stray scroll or cursor twitch.
+	{
+		TouchpadMovement tm;
+		tm.SetSettings(settings);
+		tm.SetSpecs(specs);
+		tm.click_speed = 500000;
+
+		touchpad_movement ev;
+		memset(&ev, 0, sizeof(ev));
+		ev.zPressure = 40;
+		ev.fingers = 0x03;
+		ev.fingerWidth = 0;
+		ev.xPosition = 2000;
+		ev.yPosition = 1400;
+
+		mouse_movement res;
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		tm.EventToMovement(&ev, &res, timeout);
+
+		// Slight 25-unit finger settle wobble (below 40-unit scroll deadzone)
+		ev.xPosition = 2010;
+		ev.yPosition = 1425;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool noStrayScroll = (res.wheel_xdelta == 0 && res.wheel_ydelta == 0);
+
+		// Staggered lift: 1 finger lifts first while other shifts slightly
+		ev.fingers = 0x01;
+		ev.fingerWidth = 5;
+		ev.xPosition = 2030;
+		ev.yPosition = 1445;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool noTwitch = (res.xdelta == 0 && res.ydelta == 0);
+
+		// Final finger lifts -> right-click down
+		memset(&ev, 0, sizeof(ev));
+		ev.fingerWidth = 4;
+		tm.EventToMovement(&ev, &res, timeout);
+		bool rightDown = (res.buttons == 2 && timeout <= 15000);
+
+		// Crisp release
+		tm.EventToMovement(&ev, &res, timeout);
+		bool rightUp = (res.buttons == 0);
+
+		report(noStrayScroll && noTwitch && rightDown && rightUp,
+			"2-finger tap with settle wobble and staggered lift right-clicks",
+			"");
+	}
+
 	// 4. Two-finger flick launches inertial scroll and touch stops it dead.
 	{
 		TouchpadMovement tm;

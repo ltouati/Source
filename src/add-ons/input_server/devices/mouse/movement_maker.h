@@ -130,6 +130,9 @@ private:
 
 			// Soft axis-lock and inertial (momentum) two-finger scrolling
 			bool				fWasTwoFingerScrolling;
+			bool				fTwoFingerScrollBrokenOut;
+			uint32				fScrollStartX;
+			uint32				fScrollStartY;
 			bool				fInertiaActive;
 			float				fScrollLockX;
 			float				fScrollLockY;
