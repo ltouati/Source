@@ -220,6 +220,7 @@ private:
 private:
 			Desktop*			fDesktop;
 			BLocker				fLock;
+			BLocker				fPresentLock;
 
 			BLocker				fDamageLock;
 			BRegion				fDamage;

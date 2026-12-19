@@ -960,6 +960,107 @@ test_timeline_fence_pipelined_wakeup(const char *guestd_path)
 }
 
 
+/* -------------------------------------------------------------------------- */
+/* Test 10: Mode-B Scanout Token Export Validation & Overlay Safety           */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_mode_b_scanout_token_validation_and_safety(const char *guestd_path)
+{
+	printf("[TEST 10] Mode-B scanout token export validation & overlay safety...\n");
+	char sock[108];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t10_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", NULL);
+	CHECK(pid > 0, "failed to spawn venus_guestd");
+
+	struct venus_client *kms_vc = NULL, *c3d = NULL;
+	CHECK(venus_client_connect_ex(sock, "kms-t10",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &kms_vc) == 0, "kms attach");
+	CHECK(venus_client_connect_ex(sock, "3d-t10",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &c3d) == 0, "3d attach");
+
+	uint32_t kms_ctx = 0, ctx3d = 0;
+	CHECK(venus_client_ctx_create(kms_vc, VENUS_CAPSET_ID_VENUS, "k10", &kms_ctx) == 0, "kms ctx");
+	CHECK(venus_client_ctx_create(c3d, VENUS_CAPSET_ID_VENUS, "310", &ctx3d) == 0, "3d ctx");
+
+	/* Non-shareable blob must be rejected with VENUS_ERR_PERM */
+	struct venus_blob priv_blob;
+	memset(&priv_blob, 0, sizeof(priv_blob));
+	CHECK(venus_client_blob_create(c3d, ctx3d, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 256ULL * 256ULL * 4ULL, &priv_blob) == 0, "priv blob");
+
+	struct venus_cmd_blob_export_scanout ecmd;
+	struct venus_rsp_blob_export_scanout ersp;
+	memset(&ecmd, 0, sizeof(ecmd));
+	ecmd.resource_id = priv_blob.resource_id;
+	ecmd.width = 256;
+	ecmd.height = 256;
+	ecmd.stride = 256 * 4;
+	ecmd.drm_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	CHECK(venus_client_blob_export_scanout(c3d, ctx3d, &ecmd, &ersp) == VENUS_ERR_PERM,
+		"non-shareable blob export must fail with VENUS_ERR_PERM");
+
+	/* Shareable blob with invalid dimensions/stride must fail with VENUS_ERR_INVALID */
+	struct venus_blob sh_blob;
+	memset(&sh_blob, 0, sizeof(sh_blob));
+	CHECK(venus_client_blob_create(c3d, ctx3d, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE | VENUS_BLOB_FLAG_SHAREABLE, 0,
+		256ULL * 256ULL * 4ULL, &sh_blob) == 0, "shareable blob");
+	ecmd.resource_id = sh_blob.resource_id;
+	ecmd.width = 0;
+	CHECK(venus_client_blob_export_scanout(c3d, ctx3d, &ecmd, &ersp) == VENUS_ERR_INVALID,
+		"zero-width export must fail with VENUS_ERR_INVALID");
+	ecmd.width = 256;
+	ecmd.stride = 128; /* < width * 4 */
+	CHECK(venus_client_blob_export_scanout(c3d, ctx3d, &ecmd, &ersp) == VENUS_ERR_INVALID,
+		"undersized stride export must fail with VENUS_ERR_INVALID");
+
+	/* KMS present referencing unknown/stale scanout token must not crash or composite */
+	struct venus_blob fb;
+	memset(&fb, 0, sizeof(fb));
+	CHECK(venus_client_blob_create(kms_vc, kms_ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 640ULL * 480ULL * 4ULL, &fb) == 0, "fb blob");
+
+	struct venus_cmd_kms_present_frame pcmd;
+	struct venus_rsp_kms_present_frame prsp;
+	memset(&pcmd, 0, sizeof(pcmd));
+	pcmd.desktop_shm_offset = fb.shm_offset;
+	pcmd.desktop_width = 640;
+	pcmd.desktop_height = 480;
+	pcmd.desktop_stride = 640 * 4;
+	pcmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pcmd.dirty_w = 640;
+	pcmd.dirty_h = 480;
+	pcmd.frame_seq = 1;
+	pcmd.overlay_count = 1;
+	pcmd.overlays[0].vk_image_id = 0xDEADBEEFU;
+	pcmd.overlays[0].flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN
+		| VENUS_KMS_OVERLAY_FMT_RGBA8888;
+	pcmd.overlays[0].dst_x = 16;
+	pcmd.overlays[0].dst_y = 16;
+	pcmd.overlays[0].dst_w = 256;
+	pcmd.overlays[0].dst_h = 256;
+	pcmd.overlays[0].src_w = 256;
+	pcmd.overlays[0].src_h = 256;
+	CHECK(venus_client_kms_present_frame(kms_vc, &pcmd, &prsp) == 0,
+		"KMS present with stale scanout token failed");
+	CHECK(prsp.overlays_composited == 0,
+		"stale scanout token must report overlays_composited == 0");
+
+	CHECK(venus_client_blob_destroy(kms_vc, kms_ctx, &fb) == 0, "fb destroy");
+	CHECK(venus_client_blob_destroy(c3d, ctx3d, &sh_blob) == 0, "sh destroy");
+	CHECK(venus_client_blob_destroy(c3d, ctx3d, &priv_blob) == 0, "priv destroy");
+	CHECK(venus_client_ctx_destroy(c3d, ctx3d) == 0, "3d ctx destroy");
+	CHECK(venus_client_ctx_destroy(kms_vc, kms_ctx) == 0, "kms ctx destroy");
+	venus_client_disconnect(c3d);
+	venus_client_disconnect(kms_vc);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Mode-B scanout token permissions, bounds, and stale-token handling verified\n");
+	return 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -986,6 +1087,7 @@ main(int argc, char **argv)
 		(void)test_multi_3d_clients_under_kms_load(guestd_path);
 		(void)test_kms_ch0_disconnect_mid_present(guestd_path);
 		(void)test_timeline_fence_pipelined_wakeup(guestd_path);
+		(void)test_mode_b_scanout_token_validation_and_safety(guestd_path);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}

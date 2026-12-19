@@ -17,7 +17,62 @@
      status_t fStatus = B_NO_INIT;
      void *libEgl {};
  
-@@ -96,8 +97,8 @@
+@@ -89,6 +90,54 @@
+ };
+ 
+ 
++struct RenkuOverlaySlot {
++    void *hookPtr;
++    std::atomic<int32> winToken;
++    std::atomic<float> left;
++    std::atomic<float> top;
++    std::atomic<float> right;
++    std::atomic<float> bottom;
++    std::atomic<bool> hidden;
++    std::atomic<uint32_t> lastToken;
++};
++
++static pthread_mutex_t sOverlaySlotLock = PTHREAD_MUTEX_INITIALIZER;
++static RenkuOverlaySlot sOverlaySlots[64];
++
++static RenkuOverlaySlot *
++renku_alloc_overlay_slot(void *hookPtr)
++{
++    pthread_mutex_lock(&sOverlaySlotLock);
++    RenkuOverlaySlot *slot = NULL;
++    for (size_t i = 0; i < 64; i++) {
++        if (sOverlaySlots[i].hookPtr == NULL) {
++            slot = &sOverlaySlots[i];
++            slot->winToken.store(-1, std::memory_order_relaxed);
++            slot->left.store(0.0f, std::memory_order_relaxed);
++            slot->top.store(0.0f, std::memory_order_relaxed);
++            slot->right.store(-1.0f, std::memory_order_relaxed);
++            slot->bottom.store(-1.0f, std::memory_order_relaxed);
++            slot->hidden.store(false, std::memory_order_relaxed);
++            slot->lastToken.store(0, std::memory_order_relaxed);
++            slot->hookPtr = hookPtr;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&sOverlaySlotLock);
++    return slot;
++}
++
++static void
++renku_free_overlay_slot(RenkuOverlaySlot *slot)
++{
++    if (slot == NULL)
++        return;
++    pthread_mutex_lock(&sOverlaySlotLock);
++    slot->hookPtr = NULL;
++    slot->winToken.store(-1, std::memory_order_release);
++    pthread_mutex_unlock(&sOverlaySlotLock);
++}
++
+ struct BGLView::Renderer {
+     BGLView *view;
+ 
+@@ -96,8 +145,8 @@
  
      EGLContext eglCtx = EGL_NO_CONTEXT;
      EGLSurface eglSurf = EGL_NO_SURFACE;
@@ -28,7 +83,7 @@
  
      class BitmapHook: public ::BitmapHook {
      private:
-@@ -108,7 +109,11 @@
+@@ -108,14 +157,96 @@
          void GetSize(uint32_t &width, uint32_t &height) override;
          BBitmap *SetBitmap(BBitmap *bmp) override;
      } fBmpHook;
@@ -38,10 +93,95 @@
 +    BBitmap *fDrawingBitmap = NULL;
 +    std::atomic<bool> fInvalidatePending{false};
 +    std::atomic<bigtime_t> fLastInvalidateUs{0};
++    RenkuOverlaySlot *fOverlaySlot = NULL;
      ObjectDeleter<BBitmap> fBitmap;
  
      ~Renderer();
-@@ -204,17 +209,38 @@
+     status_t Init();
+     void SwapBuffers();
++    void UpdateWindowGeometry();
++    void ClearOverlay();
+ };
+ 
++typedef int32 (*renku_get_win_token_fn)(BWindow *);
++typedef status_t (*renku_set_win_overlay_fn)(int32, uint32, uint32, uint32,
++    uint32, float, float, float, float, bool *);
++
++static renku_get_win_token_fn
++renku_resolve_get_win_token()
++{
++    static bool resolved = false;
++    static renku_get_win_token_fn fn = NULL;
++    if (!resolved) {
++        fn = (renku_get_win_token_fn)dlsym(RTLD_DEFAULT, "_renku_get_window_token");
++        resolved = true;
++    }
++    return fn;
++}
++
++static renku_set_win_overlay_fn
++renku_resolve_set_win_overlay()
++{
++    static bool resolved = false;
++    static renku_set_win_overlay_fn fn = NULL;
++    if (!resolved) {
++        fn = (renku_set_win_overlay_fn)dlsym(RTLD_DEFAULT, "_renku_set_window_3d_overlay");
++        resolved = true;
++    }
++    return fn;
++}
++
++static bool
++renku_send_overlay_ipc(int32 winToken, uint32_t token, uint32_t srcW,
++    uint32_t srcH, uint32_t flags, const BRect &viewFrame)
++{
++    renku_set_win_overlay_fn fn = renku_resolve_set_win_overlay();
++    if (fn == NULL || winToken < 0)
++        return false;
++    bool active = false;
++    if (fn(winToken, token, srcW, srcH, flags, viewFrame.left, viewFrame.top,
++            viewFrame.right, viewFrame.bottom, &active) != B_OK)
++        return false;
++    return active;
++}
++
++extern "C" __attribute__((visibility("default"))) bool
++renku_glview_present_scanout(void *hookPtr, uint32_t token,
++    uint32_t srcW, uint32_t srcH, uint32_t flags)
++{
++    if (hookPtr == NULL)
++        return false;
++    int32 winToken = -1;
++    BRect viewFrame;
++    bool hidden = false;
++    bool found = false;
++    pthread_mutex_lock(&sOverlaySlotLock);
++    for (size_t i = 0; i < 64; i++) {
++        if (sOverlaySlots[i].hookPtr == hookPtr) {
++            winToken = sOverlaySlots[i].winToken.load(std::memory_order_acquire);
++            hidden = sOverlaySlots[i].hidden.load(std::memory_order_acquire);
++            viewFrame.Set(
++                sOverlaySlots[i].left.load(std::memory_order_relaxed),
++                sOverlaySlots[i].top.load(std::memory_order_relaxed),
++                sOverlaySlots[i].right.load(std::memory_order_relaxed),
++                sOverlaySlots[i].bottom.load(std::memory_order_relaxed));
++            sOverlaySlots[i].lastToken.store(token, std::memory_order_relaxed);
++            found = true;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&sOverlaySlotLock);
++    if (!found || winToken < 0)
++        return false;
++    if (hidden && token != 0)
++        return false;
++    return renku_send_overlay_ipc(winToken, token, srcW, srcH, flags, viewFrame);
++}
++
+ 
+ BGLView::Display BGLView::sDisplay;
+ 
+@@ -204,17 +335,38 @@
  
  void BGLView::Renderer::BitmapHook::GetSize(uint32_t &width, uint32_t &height)
  {
@@ -87,7 +227,7 @@
      return oldBmp;
  }
  
-@@ -242,8 +268,8 @@
+@@ -242,8 +394,8 @@
      }
  
      BRect viewFrame = view->Frame();
@@ -98,7 +238,52 @@
  
      eglSurf = display->eglCreateWindowSurface(display->eglDpy, display->eglCfg,
              (EGLNativeWindowType)&fBmpHook, NULL);
-@@ -328,7 +354,8 @@
+@@ -252,11 +404,44 @@
+         return B_ERROR;
+     }
+ 
++    fOverlaySlot = renku_alloc_overlay_slot(&fBmpHook);
+     return B_OK;
+ }
+ 
++void BGLView::Renderer::UpdateWindowGeometry()
++{
++    if (view == NULL || fOverlaySlot == NULL)
++        return;
++    BWindow *win = view->Window();
++    if (win == NULL) {
++        fOverlaySlot->winToken.store(-1, std::memory_order_release);
++        return;
++    }
++    BRect r = view->ConvertToScreen(view->Bounds());
++    r.OffsetBy(-win->Frame().LeftTop());
++    fOverlaySlot->left.store(r.left, std::memory_order_relaxed);
++    fOverlaySlot->top.store(r.top, std::memory_order_relaxed);
++    fOverlaySlot->right.store(r.right, std::memory_order_relaxed);
++    fOverlaySlot->bottom.store(r.bottom, std::memory_order_relaxed);
++    fOverlaySlot->hidden.store(view->IsHidden(), std::memory_order_relaxed);
++    renku_get_win_token_fn tokFn = renku_resolve_get_win_token();
++    fOverlaySlot->winToken.store(tokFn != NULL ? tokFn(win) : -1, std::memory_order_release);
++}
++
++void BGLView::Renderer::ClearOverlay()
++{
++    if (fOverlaySlot == NULL)
++        return;
++    int32 winToken = fOverlaySlot->winToken.load(std::memory_order_acquire);
++    if (fOverlaySlot->lastToken.exchange(0, std::memory_order_acq_rel) != 0 && winToken >= 0)
++        renku_send_overlay_ipc(winToken, 0, 0, 0, 0, BRect());
++}
++
+ BGLView::Renderer::~Renderer()
+ {
++    ClearOverlay();
++    renku_free_overlay_slot(fOverlaySlot);
++    fOverlaySlot = NULL;
+     if (display->InitCheck() < B_OK)
+         return;
+ 
+@@ -328,7 +513,8 @@
  BGLView::LockGL()
  {
      fDisplayLock.Lock();
@@ -108,7 +293,7 @@
          fRenderer->display->eglMakeCurrent(fRenderer->display->eglDpy, fRenderer->eglSurf,
              fRenderer->eglSurf, fRenderer->eglCtx);
      }
-@@ -345,7 +372,7 @@
+@@ -345,7 +531,7 @@
              (int)lockerThread, (int)callerThread);
      }
  
@@ -117,7 +302,7 @@
          fRenderer->display->eglMakeCurrent(fRenderer->display->eglDpy, EGL_NO_SURFACE,
              EGL_NO_SURFACE, EGL_NO_CONTEXT);
      }
-@@ -362,7 +389,8 @@
+@@ -362,7 +548,8 @@
  BGLView::SwapBuffers(bool vSync)
  {
      _LockDraw();
@@ -127,7 +312,7 @@
      _UnlockDraw();
  }
  
-@@ -376,7 +404,9 @@
+@@ -376,7 +563,9 @@
  void*
  BGLView::GetGLProcAddress(const char* procName)
  {
@@ -138,7 +323,7 @@
  }
  
  status_t
-@@ -415,12 +445,29 @@
+@@ -415,12 +604,30 @@
  BGLView::Draw(BRect updateRect)
  {
      BRegion region(updateRect);
@@ -147,7 +332,7 @@
 -        DrawBitmap(fRenderer->fBitmap.Get(), B_ORIGIN);
 -        region.Exclude(fRenderer->fBitmap->Bounds());
 +    if (fRenderer != NULL) {
-+        fRenderer->fInvalidatePending.store(false, std::memory_order_release);
++        fRenderer->UpdateWindowGeometry();
 +        pthread_mutex_lock(&fRenderer->fLock);
 +        BBitmap *bmp = fRenderer->fBitmap.Get();
 +        fRenderer->fDrawingBitmap = bmp;
@@ -162,6 +347,7 @@
 +        fRenderer->fDrawingBitmap = NULL;
 +        pthread_cond_broadcast(&fRenderer->fDrawDoneCond);
 +        pthread_mutex_unlock(&fRenderer->fLock);
++        fRenderer->fInvalidatePending.store(false, std::memory_order_release);
      }
      FillRegion(&region, B_SOLID_LOW);
 +
@@ -172,7 +358,7 @@
  }
  
  void
-@@ -428,10 +475,9 @@
+@@ -428,10 +635,10 @@
  {
      BView::AttachedToWindow();
  
@@ -183,10 +369,11 @@
 +    if (fRenderer != NULL) {
 +        fRenderer->width.store(Bounds().IntegerWidth() + 1, std::memory_order_release);
 +        fRenderer->height.store(Bounds().IntegerHeight() + 1, std::memory_order_release);
++        fRenderer->UpdateWindowGeometry();
      }
  
      // Set default OpenGL viewport:
-@@ -462,9 +508,11 @@
+@@ -462,18 +669,28 @@
  void BGLView::FrameResized(float width, float height)
  {
      BView::FrameResized(width, height);
@@ -197,7 +384,44 @@
 +    if (fRenderer != NULL) {
 +        fRenderer->width.store((uint32_t)width + 1, std::memory_order_release);
 +        fRenderer->height.store((uint32_t)height + 1, std::memory_order_release);
++        fRenderer->UpdateWindowGeometry();
 +    }
  }
  
+ 
+ // forward to base class
+ void BGLView::AllAttached() {
+     BView::AllAttached();
++    if (fRenderer != NULL)
++        fRenderer->UpdateWindowGeometry();
+ }
+ 
+ void BGLView::DetachedFromWindow() {
++    if (fRenderer != NULL) {
++        fRenderer->ClearOverlay();
++        if (fRenderer->fOverlaySlot != NULL)
++            fRenderer->fOverlaySlot->winToken.store(-1, std::memory_order_release);
++    }
+     BView::DetachedFromWindow();
+ }
+ 
+@@ -499,9 +716,19 @@
+ 
+ void BGLView::Show() {
+     BView::Show();
++    if (fRenderer != NULL) {
++        if (fRenderer->fOverlaySlot != NULL)
++            fRenderer->fOverlaySlot->hidden.store(false, std::memory_order_release);
++        fRenderer->UpdateWindowGeometry();
++    }
+ }
+ 
+ void BGLView::Hide() {
++    if (fRenderer != NULL) {
++        if (fRenderer->fOverlaySlot != NULL)
++            fRenderer->fOverlaySlot->hidden.store(true, std::memory_order_release);
++        fRenderer->ClearOverlay();
++    }
+     BView::Hide();
+ }
  

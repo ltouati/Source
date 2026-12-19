@@ -451,6 +451,35 @@ renku_bo_export_dma_buf(struct vn_renderer *renderer,
 	return -1;
 }
 
+int vn_renderer_renku_export_scanout_token(struct vn_renderer *renderer,
+	struct vn_renderer_bo *_bo, uint32_t width, uint32_t height,
+	uint32_t stride, uint32_t drm_format, uint32_t *out_token);
+
+int
+vn_renderer_renku_export_scanout_token(struct vn_renderer *renderer,
+	struct vn_renderer_bo *_bo, uint32_t width, uint32_t height,
+	uint32_t stride, uint32_t drm_format, uint32_t *out_token)
+{
+	if (renderer == NULL || _bo == NULL || out_token == NULL)
+		return -1;
+	struct renku_renderer *renku = (struct renku_renderer *)renderer;
+	struct renku_bo *bo = (struct renku_bo *)_bo;
+	if ((bo->blob_flags & VENUS_BLOB_FLAG_SHAREABLE) == 0)
+		return -1;
+
+	struct venus_rsp_blob_export_scanout rsp;
+	memset(&rsp, 0, sizeof(rsp));
+	mtx_lock(&renku->lock);
+	int rc = renku_vn_winsys_bo_export_scanout(renku->ws, &bo->rbo,
+		width, height, stride, drm_format, &rsp);
+	mtx_unlock(&renku->lock);
+	if (rc != 0 || rsp.scanout_token == 0)
+		return -1;
+
+	*out_token = rsp.scanout_token;
+	return 0;
+}
+
 static void *
 renku_bo_map(struct vn_renderer *renderer, struct vn_renderer_bo *_bo,
 	void *placed_addr)

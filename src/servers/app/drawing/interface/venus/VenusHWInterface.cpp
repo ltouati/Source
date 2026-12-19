@@ -848,7 +848,10 @@ VenusHWInterface::SyncHardware3DOverlays(const HardwareOverlay3D* overlays,
 		}
 		struct venus_kms_overlay_rect& dst = fOverlays[i];
 		dst.vk_image_id = overlays[i].imageId;
-		dst.flags = VENUS_KMS_OVERLAY_SRC_VRAM_VK | overlays[i].flags;
+		if ((overlays[i].flags & VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN) != 0)
+			dst.flags = overlays[i].flags;
+		else
+			dst.flags = VENUS_KMS_OVERLAY_SRC_VRAM_VK | overlays[i].flags;
 		dst.dst_x = overlays[i].dstX;
 		dst.dst_y = overlays[i].dstY;
 		dst.dst_w = overlays[i].dstW;

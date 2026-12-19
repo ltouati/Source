@@ -2286,6 +2286,30 @@ Desktop::BeginWindowDrag(int32 clientToken, team_id team)
 }
 
 
+status_t
+Desktop::SetWindowHardwareOverlay3D(int32 clientToken, team_id team,
+	uint32 scanoutToken, uint32 srcWidth, uint32 srcHeight, uint32 flags,
+	const BRect& viewFrameInWindow, bool& outActive)
+{
+	AutoReadLocker _(fWindowLock);
+	outActive = false;
+
+	Window* window = FindWindowByClientToken(clientToken, team);
+	if (window == NULL)
+		return B_BAD_VALUE;
+
+	if (scanoutToken == 0) {
+		window->ClearHardwareOverlay3D();
+		return B_OK;
+	}
+
+	window->SetHardwareOverlay3D(scanoutToken, srcWidth, srcHeight, flags,
+		viewFrameInWindow);
+	outActive = window->IsHardwareOverlay3DActive();
+	return B_OK;
+}
+
+
 void
 Desktop::SetMouseEventWindow(Window* window)
 {

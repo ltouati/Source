@@ -100,6 +100,8 @@ typedef uint64_t VkPipelineCache;
 #define VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO	1000072001
 #define VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO		1000072002
 #define VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR		1000074002
+#define VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR		1000074000
+#define VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR		1000074001
 #define VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO	1000127001
 #define VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT	1000178000
 #define VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT	1000178001
@@ -118,6 +120,9 @@ typedef uint64_t VkPipelineCache;
 #define VK_IMAGE_USAGE_TRANSFER_SRC_BIT		0x00000001U
 #define VK_IMAGE_USAGE_TRANSFER_DST_BIT		0x00000002U
 #define VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT	0x00000010U
+#ifndef VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+#define VK_BUFFER_USAGE_TRANSFER_SRC_BIT	0x00000001U
+#endif
 #define VK_BUFFER_USAGE_TRANSFER_DST_BIT	0x00000002U
 #define VK_BUFFER_USAGE_VERTEX_BUFFER_BIT	0x00000080U
 #define VK_SHARING_MODE_EXCLUSIVE		0
@@ -780,6 +785,19 @@ struct VkMemoryHostPointerPropertiesEXT {
 	uint32_t memoryTypeBits;
 };
 
+struct VkImportMemoryFdInfoKHR {
+	int sType;
+	const void *pNext;
+	VkFlags handleType;
+	int fd;
+};
+
+struct VkMemoryFdPropertiesKHR {
+	int sType;
+	void *pNext;
+	uint32_t memoryTypeBits;
+};
+
 struct vk_funcs {
 	void *lib;
 	VkResult (*CreateInstance)(const struct VkInstanceCreateInfo *, const void *, VkInstance *);
@@ -880,6 +898,8 @@ struct vk_funcs {
 		const void *, struct VkMemoryHostPointerPropertiesEXT *);
 	VkResult (*GetMemoryFdKHR)(VkDevice, const struct VkMemoryGetFdInfoKHR *,
 		int *);
+	VkResult (*GetMemoryFdPropertiesKHR)(VkDevice, VkFlags, int,
+		struct VkMemoryFdPropertiesKHR *);
 };
 
 /* -------------------------------------------------------------------------- */
@@ -994,6 +1014,19 @@ struct guest_blob_entry {
 	int export_fd;
 	uint32_t export_fd_type;
 	uint32_t scanout_token;
+	/* Mode-B zero-readback GPU scanout import state */
+	uint32_t scanout_width;
+	uint32_t scanout_height;
+	uint32_t scanout_stride;
+	uint32_t scanout_format;
+	uint64_t scanout_offset;
+	VkBuffer scanout_vk_buf;
+	VkDeviceMemory scanout_vk_mem;
+	void *scanout_vk_buf_ptr;	/* Non-NULL only for SHM staging fallback */
+	VkImage scanout_vk_img;
+	VkDeviceMemory scanout_vk_img_mem;
+	void *scanout_shm_map;		/* Non-NULL only for VIRGL_BLOB_FD_TYPE_SHM */
+	size_t scanout_shm_size;
 };
 
 struct guest_ctx_entry {
@@ -1027,6 +1060,8 @@ static void guestd_signal_fence(struct guestd_state *g, uint32_t ctx_id,
 	uint32_t ring_idx, uint64_t fence_id);
 static struct rvk_img_entry *guestd_find_overlay_img(struct guestd_state *g,
 	uint32_t owner_ch, uint32_t vk_image_id);
+static struct guest_blob_entry *guestd_find_scanout_blob(struct guestd_state *g,
+	uint32_t scanout_token);
 static uint64_t monotonic_ns(void);
 static uint32_t vk_find_memory_type(const struct VkPhysicalDeviceMemoryProperties *props,
 	uint32_t type_filter, VkFlags required);
@@ -1626,6 +1661,8 @@ guestd_init_vulkan(struct guestd_state *g)
 	if (want_dmabuf && vk->GetDeviceProcAddr != NULL) {
 		*(void **)(&vk->GetMemoryFdKHR) =
 			vk->GetDeviceProcAddr(g->vk_device, "vkGetMemoryFdKHR");
+		*(void **)(&vk->GetMemoryFdPropertiesKHR) =
+			vk->GetDeviceProcAddr(g->vk_device, "vkGetMemoryFdPropertiesKHR");
 		if (vk->GetMemoryFdKHR != NULL)
 			g->vk_has_dmabuf_export = true;
 	}
@@ -2628,11 +2665,283 @@ guestd_find_overlay_img(struct guestd_state *g, uint32_t owner_ch,
 }
 
 
+static struct guest_blob_entry *
+guestd_find_scanout_blob(struct guestd_state *g, uint32_t scanout_token)
+{
+	/* Caller holds g->vk_lock. */
+	if (scanout_token == 0)
+		return NULL;
+	for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
+		struct guest_blob_entry *b = &g->blobs[i];
+		if (b->scanout_token == scanout_token &&
+		    b->scanout_vk_buf != 0 && b->scanout_vk_img != 0)
+			return b;
+	}
+	return NULL;
+}
+
+
+static void
+guestd_blob_release_scanout_vk(struct guestd_state *g, struct guest_blob_entry *b,
+	bool clear_token)
+{
+	if (b == NULL)
+		return;
+	bool has_vk = (b->scanout_vk_buf != 0 || b->scanout_vk_mem != 0 ||
+		b->scanout_vk_img != 0 || b->scanout_vk_img_mem != 0);
+	if (has_vk || b->scanout_shm_map != NULL || clear_token) {
+		guestd_kms_worker_wait_idle(g);
+		pthread_mutex_lock(&g->vk_lock);
+		if (clear_token)
+			b->scanout_token = 0;
+		b->scanout_width = 0;
+		b->scanout_height = 0;
+		b->scanout_stride = 0;
+		b->scanout_format = 0;
+		b->scanout_offset = 0;
+		if (g->vk_ready && has_vk) {
+			(void)guestd_vk_drain_in_flight(g);
+			if (b->scanout_vk_buf_ptr != NULL && b->scanout_vk_mem != 0) {
+				g->vk.UnmapMemory(g->vk_device, b->scanout_vk_mem);
+				b->scanout_vk_buf_ptr = NULL;
+			}
+			if (b->scanout_vk_buf != 0) {
+				g->vk.DestroyBuffer(g->vk_device, b->scanout_vk_buf, NULL);
+				b->scanout_vk_buf = 0;
+			}
+			if (b->scanout_vk_mem != 0) {
+				g->vk.FreeMemory(g->vk_device, b->scanout_vk_mem, NULL);
+				b->scanout_vk_mem = 0;
+			}
+			if (b->scanout_vk_img != 0) {
+				g->vk.DestroyImage(g->vk_device, b->scanout_vk_img, NULL);
+				b->scanout_vk_img = 0;
+			}
+			if (b->scanout_vk_img_mem != 0) {
+				g->vk.FreeMemory(g->vk_device, b->scanout_vk_img_mem, NULL);
+				b->scanout_vk_img_mem = 0;
+			}
+		}
+		void *shm_map = b->scanout_shm_map;
+		size_t shm_size = b->scanout_shm_size;
+		b->scanout_shm_map = NULL;
+		b->scanout_shm_size = 0;
+		pthread_mutex_unlock(&g->vk_lock);
+		if (shm_map != NULL)
+			munmap(shm_map, shm_size);
+	}
+}
+
+
+static bool
+guestd_blob_import_scanout(struct guestd_state *g, struct guest_blob_entry *b,
+	const struct venus_cmd_blob_export_scanout *cmd)
+{
+	guestd_blob_release_scanout_vk(g, b, false);
+	if (!g->vk_ready || g->vk.CmdCopyBufferToImage == NULL || g->vk.CmdBlitImage == NULL)
+		return false;
+
+	if (cmd->width == 0 || cmd->height == 0 ||
+	    cmd->width > 8192U || cmd->height > 8192U ||
+	    (cmd->stride & 3U) != 0 ||
+	    (uint64_t)cmd->stride < (uint64_t)cmd->width * 4ULL ||
+	    cmd->stride > 65536U)
+		return false;
+
+	uint64_t needed = (uint64_t)cmd->stride * (uint64_t)cmd->height;
+	if (needed == 0 || needed > b->size)
+		return false;
+
+	struct vk_funcs *vk = &g->vk;
+	bool is_rgba = (cmd->drm_format == VENUS_PIXEL_FORMAT_RGBA8888 ||
+		cmd->drm_format == 0x34324241U /* AB24 */ ||
+		cmd->drm_format == 0x34324258U /* XB24 */);
+	int vk_fmt = is_rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+
+	VkImage vk_img = 0;
+	VkDeviceMemory vk_img_mem = 0;
+	VkBuffer vk_buf = 0;
+	VkDeviceMemory vk_buf_mem = 0;
+	void *vk_buf_ptr = NULL;
+	void *shm_map = NULL;
+	size_t shm_size = 0;
+
+	/* 1. Create target VkImage matching source pixel format for GPU blit/swizzle */
+	struct VkImageCreateInfo ici;
+	memset(&ici, 0, sizeof(ici));
+	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = vk_fmt;
+	ici.extent.width = cmd->width;
+	ici.extent.height = cmd->height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+	if (vk->CreateImage(g->vk_device, &ici, NULL, &vk_img) != VK_SUCCESS)
+		goto fail;
+
+	struct VkMemoryRequirements imr;
+	vk->GetImageMemoryRequirements(g->vk_device, vk_img, &imr);
+	uint32_t imt = vk_find_memory_type(&g->vk_mem_props, imr.memoryTypeBits,
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (imt == UINT32_MAX)
+		imt = vk_find_memory_type(&g->vk_mem_props, imr.memoryTypeBits, 0);
+	if (imt == UINT32_MAX)
+		goto fail;
+
+	struct VkMemoryAllocateInfo imai;
+	memset(&imai, 0, sizeof(imai));
+	imai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	imai.allocationSize = imr.size;
+	imai.memoryTypeIndex = imt;
+	if (vk->AllocateMemory(g->vk_device, &imai, NULL, &vk_img_mem) != VK_SUCCESS ||
+	    vk->BindImageMemory(g->vk_device, vk_img, vk_img_mem, 0) != VK_SUCCESS)
+		goto fail;
+
+	/* 2. Zero-copy DMA-BUF VkBuffer import on real GPUs, or SHM fallback for llvmpipe */
+	if (b->export_fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF &&
+	    g->vk_has_dmabuf_export && b->export_fd >= 0) {
+		struct VkExternalMemoryBufferCreateInfo emb;
+		memset(&emb, 0, sizeof(emb));
+		emb.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+		emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+		struct VkBufferCreateInfo bci;
+		memset(&bci, 0, sizeof(bci));
+		bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		bci.pNext = &emb;
+		bci.size = b->size;
+		bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		if (vk->CreateBuffer(g->vk_device, &bci, NULL, &vk_buf) != VK_SUCCESS)
+			goto fail;
+
+		struct VkMemoryRequirements bmr;
+		vk->GetBufferMemoryRequirements(g->vk_device, vk_buf, &bmr);
+		uint32_t type_mask = bmr.memoryTypeBits;
+		if (vk->GetMemoryFdPropertiesKHR != NULL) {
+			struct VkMemoryFdPropertiesKHR fp;
+			memset(&fp, 0, sizeof(fp));
+			fp.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+			if (vk->GetMemoryFdPropertiesKHR(g->vk_device,
+			    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+			    b->export_fd, &fp) == VK_SUCCESS)
+				type_mask &= fp.memoryTypeBits;
+		}
+		uint32_t bmt = vk_find_memory_type(&g->vk_mem_props, type_mask, 0);
+		if (bmt == UINT32_MAX)
+			goto fail;
+
+		int dup_fd = dup(b->export_fd);
+		if (dup_fd < 0)
+			goto fail;
+
+		struct VkImportMemoryFdInfoKHR imp;
+		memset(&imp, 0, sizeof(imp));
+		imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+		imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+		imp.fd = dup_fd;
+
+		struct VkMemoryAllocateInfo bmai;
+		memset(&bmai, 0, sizeof(bmai));
+		bmai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		bmai.pNext = &imp;
+		bmai.allocationSize = (bmr.size > b->size) ? bmr.size : b->size;
+		bmai.memoryTypeIndex = bmt;
+		if (vk->AllocateMemory(g->vk_device, &bmai, NULL, &vk_buf_mem) != VK_SUCCESS) {
+			close(dup_fd);
+			goto fail;
+		}
+		if (vk->BindBufferMemory(g->vk_device, vk_buf, vk_buf_mem, 0) != VK_SUCCESS)
+			goto fail;
+	} else if (b->export_fd_type == VIRGL_RENDERER_BLOB_FD_TYPE_SHM && b->export_fd >= 0) {
+		void *mapped = mmap(NULL, (size_t)b->size, PROT_READ, MAP_SHARED, b->export_fd, 0);
+		if (mapped == MAP_FAILED)
+			goto fail;
+		shm_map = mapped;
+		shm_size = (size_t)b->size;
+
+		VkDeviceSize compact = (VkDeviceSize)cmd->width * (VkDeviceSize)cmd->height * 4ULL;
+		struct VkBufferCreateInfo bci;
+		memset(&bci, 0, sizeof(bci));
+		bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		bci.size = compact;
+		bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		if (vk->CreateBuffer(g->vk_device, &bci, NULL, &vk_buf) != VK_SUCCESS)
+			goto fail;
+
+		struct VkMemoryRequirements bmr;
+		vk->GetBufferMemoryRequirements(g->vk_device, vk_buf, &bmr);
+		uint32_t bmt = vk_find_memory_type(&g->vk_mem_props, bmr.memoryTypeBits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		if (bmt == UINT32_MAX)
+			goto fail;
+
+		struct VkMemoryAllocateInfo bmai;
+		memset(&bmai, 0, sizeof(bmai));
+		bmai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		bmai.allocationSize = bmr.size;
+		bmai.memoryTypeIndex = bmt;
+		if (vk->AllocateMemory(g->vk_device, &bmai, NULL, &vk_buf_mem) != VK_SUCCESS ||
+		    vk->BindBufferMemory(g->vk_device, vk_buf, vk_buf_mem, 0) != VK_SUCCESS ||
+		    vk->MapMemory(g->vk_device, vk_buf_mem, 0, compact, 0, &vk_buf_ptr) != VK_SUCCESS)
+			goto fail;
+	} else {
+		goto fail;
+	}
+
+	/* Publish atomically under g->vk_lock so KMS worker sees consistent state. */
+	pthread_mutex_lock(&g->vk_lock);
+	b->scanout_vk_img = vk_img;
+	b->scanout_vk_img_mem = vk_img_mem;
+	b->scanout_vk_buf = vk_buf;
+	b->scanout_vk_mem = vk_buf_mem;
+	b->scanout_vk_buf_ptr = vk_buf_ptr;
+	b->scanout_shm_map = shm_map;
+	b->scanout_shm_size = shm_size;
+	b->scanout_width = cmd->width;
+	b->scanout_height = cmd->height;
+	b->scanout_stride = cmd->stride;
+	b->scanout_format = cmd->drm_format;
+	b->scanout_offset = 0;
+	if (b->scanout_token == 0) {
+		if (++g->next_scanout_token == 0)
+			g->next_scanout_token = 1U;
+		b->scanout_token = g->next_scanout_token;
+	}
+	pthread_mutex_unlock(&g->vk_lock);
+	return true;
+
+fail:
+	if (vk_buf_ptr != NULL && vk_buf_mem != 0)
+		vk->UnmapMemory(g->vk_device, vk_buf_mem);
+	if (vk_buf != 0)
+		vk->DestroyBuffer(g->vk_device, vk_buf, NULL);
+	if (vk_buf_mem != 0)
+		vk->FreeMemory(g->vk_device, vk_buf_mem, NULL);
+	if (vk_img != 0)
+		vk->DestroyImage(g->vk_device, vk_img, NULL);
+	if (vk_img_mem != 0)
+		vk->FreeMemory(g->vk_device, vk_img_mem, NULL);
+	if (shm_map != NULL)
+		munmap(shm_map, shm_size);
+	return false;
+}
+
+
 static void
 guestd_destroy_blob_entry(struct guestd_state *g, struct guest_blob_entry *b)
 {
 	if (b == NULL || !b->in_use)
 		return;
+	guestd_blob_release_scanout_vk(g, b, true);
 	if (b->export_fd >= 0) {
 		close(b->export_fd);
 		b->export_fd = -1;
@@ -3309,6 +3618,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			if (cmd.width == 0 || cmd.height == 0 ||
 			    cmd.width > 8192U || cmd.height > 8192U ||
+			    (cmd.stride & 3U) != 0 ||
 			    (uint64_t)cmd.stride < (uint64_t)cmd.width * 4ULL ||
 			    cmd.stride > 65536U) {
 				rsp_hdr.status = VENUS_ERR_INVALID;
@@ -3338,10 +3648,13 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			}
 			b->export_fd = efd;
 			b->export_fd_type = fd_type;
-			if (b->scanout_token == 0) {
-				if (++g->next_scanout_token == 0)
-					g->next_scanout_token = 1U;
-				b->scanout_token = g->next_scanout_token;
+			if (!guestd_blob_import_scanout(g, b, &cmd)) {
+				close(b->export_fd);
+				b->export_fd = -1;
+				b->export_fd_type = 0;
+				rsp_hdr.status = VENUS_ERR_NOTSUP;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				break;
 			}
 			rsp.resource_id = b->resource_id;
 			rsp.scanout_token = b->scanout_token;
