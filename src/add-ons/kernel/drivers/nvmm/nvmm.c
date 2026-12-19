@@ -50,8 +50,32 @@ struct nvmm_owner nvmm_root_owner;
 
 /* -------------------------------------------------------------------------- */
 
+static void
+nvmm_machine_wlock(struct nvmm_machine *mach)
+{
+#ifdef __HAIKU__
+	size_t i;
+
+	__atomic_add_fetch(&mach->wlock_waiters, 1, __ATOMIC_SEQ_CST);
+	/*
+	 * Wake any vCPU parked in haiku_vcpu_wait_hlt() so it drops its
+	 * read lock on mach->lock instead of blocking this writer.
+	 */
+	for (i = 0; i < NVMM_MAX_VCPUS; i++) {
+		if (__atomic_load_n(&mach->cpus[i].hlt_waiting,
+		    __ATOMIC_SEQ_CST) != 0) {
+			haiku_vcpu_wake_hlt(&mach->cpus[i]);
+		}
+	}
+#endif
+	os_rwl_wlock(&mach->lock);
+#ifdef __HAIKU__
+	__atomic_sub_fetch(&mach->wlock_waiters, 1, __ATOMIC_SEQ_CST);
+#endif
+}
+
 static int
-nvmm_machine_alloc(struct nvmm_machine **ret)
+nvmm_machine_alloc(struct nvmm_owner *owner, struct nvmm_machine **ret)
 {
 	struct nvmm_machine *mach;
 	size_t i;
@@ -59,13 +83,17 @@ nvmm_machine_alloc(struct nvmm_machine **ret)
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		mach = &machines[i];
 
+		if (__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+			continue;
+
 		os_rwl_wlock(&mach->lock);
 		if (mach->present) {
 			os_rwl_unlock(&mach->lock);
 			continue;
 		}
 
-		mach->present = true;
+		__atomic_store_n(&mach->owner, owner, __ATOMIC_RELAXED);
+		__atomic_store_n(&mach->present, true, __ATOMIC_RELEASE);
 		mach->time = os_time();
 		*ret = mach;
 		os_atomic_inc_uint(&nvmm_nmachines);
@@ -80,7 +108,8 @@ nvmm_machine_free(struct nvmm_machine *mach)
 {
 	OS_ASSERT(os_rwl_wheld(&mach->lock));
 	OS_ASSERT(mach->present);
-	mach->present = false;
+	__atomic_store_n(&mach->present, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&mach->owner, NULL, __ATOMIC_RELEASE);
 	os_atomic_dec_uint(&nvmm_nmachines);
 }
 
@@ -96,7 +125,12 @@ nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
 	mach = &machines[machid];
 
 	if (__predict_false(writer)) {
-		os_rwl_wlock(&mach->lock);
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+			return ENOENT;
+		if (__atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner &&
+		    owner != &nvmm_root_owner)
+			return EPERM;
+		nvmm_machine_wlock(mach);
 	} else {
 		os_rwl_rlock(&mach->lock);
 	}
@@ -148,6 +182,7 @@ nvmm_vcpu_alloc(struct nvmm_machine *mach, nvmm_cpuid_t cpuid,
 	vcpu->hlt_sem = create_sem(0, "nvmm vcpu hlt");
 	if (vcpu->hlt_sem < 0) {
 		vcpu->present = false;
+		os_mtx_unlock(&vcpu->lock);
 		return ENOMEM;
 	}
 #endif
@@ -230,12 +265,9 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	struct nvmm_machine *mach;
 	int error;
 
-	error = nvmm_machine_alloc(&mach);
+	error = nvmm_machine_alloc(owner, &mach);
 	if (error)
 		return error;
-
-	/* Curproc owns the machine. */
-	mach->owner = owner;
 
 	/* Zero out the host mappings. */
 	memset(&mach->hmap, 0, sizeof(mach->hmap));
@@ -645,6 +677,13 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			exit->reason = NVMM_VCPU_EXIT_NONE;
 			return EINTR;
 		}
+#ifdef __HAIKU__
+		if (__predict_false(__atomic_load_n(&mach->wlock_waiters,
+		    __ATOMIC_ACQUIRE) > 0)) {
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return 0;
+		}
+#endif
 
 		/* Run the VCPU. */
 		ret = (*nvmm_impl->vcpu_run)(mach, vcpu, exit);
@@ -1068,6 +1107,9 @@ nvmm_init(void)
 
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		machines[i].machid = i;
+#ifdef __HAIKU__
+		machines[i].wlock_waiters = 0;
+#endif
 		os_rwl_init(&machines[i].lock);
 		os_spinlock_init(&machines[i].irq_lock);
 		for (n = 0; n < NVMM_MAX_VCPUS; n++) {
@@ -1401,7 +1443,11 @@ nvmm_kill_machines(struct nvmm_owner *owner)
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		mach = &machines[i];
 
-		os_rwl_wlock(&mach->lock);
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner)
+			continue;
+
+		nvmm_machine_wlock(mach);
 
 		if (!mach->present || mach->owner != owner) {
 			os_rwl_unlock(&mach->lock);

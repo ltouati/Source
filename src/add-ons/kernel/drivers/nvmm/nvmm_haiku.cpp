@@ -234,13 +234,19 @@ haiku_vcpu_wait_hlt(struct nvmm_cpu *vcpu,
 
 	for (;;) {
 		__atomic_store_n(&vcpu->hlt_waiting, 1, __ATOMIC_SEQ_CST);
+		bool wlock_pending = vcpu->mach != NULL
+			&& __atomic_load_n(&vcpu->mach->wlock_waiters, __ATOMIC_SEQ_CST) > 0;
 		if ((has_work != NULL && has_work(vcpu, arg))
-			|| haiku_signal_pending()) {
+			|| wlock_pending || haiku_signal_pending()) {
 			if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL)
 				== 0) {
 				acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, 0);
 			}
-			return haiku_signal_pending() ? EINTR : 0;
+			if (haiku_signal_pending())
+				return EINTR;
+			if (wlock_pending)
+				return EAGAIN;
+			return 0;
 		}
 
 		status_t st = acquire_sem_etc(sem, 1,
@@ -253,6 +259,9 @@ haiku_vcpu_wait_hlt(struct nvmm_cpu *vcpu,
 			return EINTR;
 		if (st == B_BAD_SEM_ID)
 			return EINTR;
+		if (vcpu->mach != NULL
+			&& __atomic_load_n(&vcpu->mach->wlock_waiters, __ATOMIC_SEQ_CST) > 0)
+			return EAGAIN;
 		if (has_work != NULL && has_work(vcpu, arg))
 			return 0;
 	}
