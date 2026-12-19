@@ -280,23 +280,27 @@ hsw_hpd_live_bit(uint32 ddi)
 	}
 }
 
-bool
-hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi)
+hsw_hpd_state
+hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi)
 {
 	if (ops == NULL || ops->read32 == NULL || ops->write32 == NULL)
-		return false;
+		return HSW_HPD_UNKNOWN;
 
 	uint32 enableBit = hsw_hpd_enable_bit(ddi);
 	uint32 liveBit = hsw_hpd_live_bit(ddi);
 	if (enableBit == 0 || liveBit == 0)
-		return false;
+		return HSW_HPD_UNKNOWN;
 
 	uint32 ctl = ops->read32(ops->ctx, HSW_SHOTPLUG_CTL_REG);
 	if ((ctl & enableBit) == 0) {
 		hsw_write_posted(ops, HSW_SHOTPLUG_CTL_REG,
 			(ctl & ~HSW_SHOTPLUG_STATUS_MASK) | enableBit);
+		// Live state in SDEISR may not have settled immediately after
+		// enabling HPD detection; let the caller fall back on this probe.
+		return HSW_HPD_UNKNOWN;
 	}
-	return (ops->read32(ops->ctx, HSW_SDEISR_REG) & liveBit) != 0;
+	return (ops->read32(ops->ctx, HSW_SDEISR_REG) & liveBit) != 0
+		? HSW_HPD_CONNECTED : HSW_HPD_DISCONNECTED;
 }
 
 bool
@@ -494,8 +498,16 @@ hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 	if (transWasEnabled) {
 		ops->write32(ops->ctx, HSW_TRANS_EDP_CONF_REG,
 			edpConf & ~(uint32)INTEL_PIPE_ENABLED);
-		hsw_poll_mask(ops, HSW_TRANS_EDP_CONF_REG, (uint32)INTEL_PIPE_STATE, 0,
-			100, 1000);
+		if (!hsw_poll_mask(ops, HSW_TRANS_EDP_CONF_REG,
+				(uint32)INTEL_PIPE_STATE, 0, 100, 1000)) {
+			ops->write32(ops->ctx, HSW_TRANS_EDP_CONF_REG, edpConf);
+			if (planeWasEnabled) {
+				uint32 surface = ops->read32(ops->ctx, HSW_DSP_SURF_A_REG);
+				ops->write32(ops->ctx, HSW_DSP_CNTR_A_REG, planeCtl);
+				hsw_write_posted(ops, HSW_DSP_SURF_A_REG, surface);
+			}
+			return B_TIMED_OUT;
+		}
 	}
 
 	hsw_write_posted(ops, HSW_TRANS_DDI_FUNC_CTL_EDP,
@@ -509,11 +521,13 @@ hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 	hsw_write_posted(ops, HSW_PF_WIN_SZ_A_REG, desiredPfWinSz);
 	hsw_write_posted(ops, HSW_TRANS_DDI_FUNC_CTL_EDP, desiredFunc);
 
+	status_t result = B_OK;
 	if (transWasEnabled) {
-		ops->write32(ops->ctx, HSW_TRANS_EDP_CONF_REG,
-			edpConf | (uint32)INTEL_PIPE_ENABLED);
-		hsw_poll_mask(ops, HSW_TRANS_EDP_CONF_REG, (uint32)INTEL_PIPE_STATE,
-			(uint32)INTEL_PIPE_STATE, 100, 1000);
+		ops->write32(ops->ctx, HSW_TRANS_EDP_CONF_REG, edpConf);
+		if (!hsw_poll_mask(ops, HSW_TRANS_EDP_CONF_REG,
+				(uint32)INTEL_PIPE_STATE, (uint32)INTEL_PIPE_STATE, 100, 1000)) {
+			result = B_TIMED_OUT;
+		}
 	}
 
 	if (linetime != 0)
@@ -525,7 +539,7 @@ hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 			planeCtl | (uint32)DISPLAY_CONTROL_ENABLED);
 		hsw_write_posted(ops, HSW_DSP_SURF_A_REG, surface);
 	}
-	return B_OK;
+	return result;
 }
 
 status_t
@@ -572,6 +586,12 @@ hsw_pre_enable_hdmi(const hsw_mmio_ops* ops, uint32 ddi, uint32 transcoder,
 		hsw_write_posted(ops, linetimeReg, linetime);
 
 	addr_t wrpllReg = wrpllIndex == 0 ? HSW_WRPLL_CTL1_REG : HSW_WRPLL_CTL2_REG;
+	uint32 previous = ops->read32(ops->ctx, wrpllReg);
+	if ((previous & HSW_WRPLL_ENABLE) != 0) {
+		hsw_write_posted(ops, wrpllReg, previous & ~HSW_WRPLL_ENABLE);
+		if (ops->delay_us != NULL)
+			ops->delay_us(ops->ctx, 20);
+	}
 	hsw_write_posted(ops, wrpllReg, wrpllVal);
 	if (ops->delay_us != NULL)
 		ops->delay_us(ops->ctx, 20);
@@ -637,7 +657,19 @@ hsw_disable_hdmi(const hsw_mmio_ops* ops, uint32 ddi, uint32 transcoder)
 	hsw_poll_mask(ops, bufCtlReg, DDI_BUF_IS_IDLE, DDI_BUF_IS_IDLE, 100, 100);
 
 	ops->write32(ops->ctx, hsw_trans_clk_sel_reg(transcoder), 0);
-	ops->write32(ops->ctx, hsw_port_clk_sel_reg(ddi), HSW_PORT_CLK_SEL_NONE);
+	addr_t portClkReg = hsw_port_clk_sel_reg(ddi);
+	uint32 selection = ops->read32(ops->ctx, portClkReg) & HSW_PORT_CLK_SEL_MASK;
+	hsw_write_posted(ops, portClkReg, HSW_PORT_CLK_SEL_NONE);
+
+	if ((selection == HSW_PORT_CLK_SEL_WRPLL1
+			|| selection == HSW_PORT_CLK_SEL_WRPLL2)
+		&& !hsw_wrpll_used_by_other_port(ops, ddi, selection)) {
+		addr_t wrpllReg = selection == HSW_PORT_CLK_SEL_WRPLL1
+			? HSW_WRPLL_CTL1_REG : HSW_WRPLL_CTL2_REG;
+		uint32 previous = ops->read32(ops->ctx, wrpllReg);
+		if ((previous & HSW_WRPLL_ENABLE) != 0)
+			hsw_write_posted(ops, wrpllReg, previous & ~HSW_WRPLL_ENABLE);
+	}
 }
 
 void

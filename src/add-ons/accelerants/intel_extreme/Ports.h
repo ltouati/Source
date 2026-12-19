@@ -280,6 +280,7 @@ private:
 		bool						fUsedDdcI2c;
 		bool						fHaswellConnected;
 		bool						fHaswellStateValid;
+		bool						fHaswellBiosFallback;
 
 		status_t					_SetPortLinkGen8(const display_timing& timing,
 										uint32 pllSel);
@@ -287,6 +288,7 @@ private:
 
 		bool						_IsComboPhyPort();
 		bool						_IsHaswellHdmiPort();
+		bool						_HasEnabledTranscoder();
 		bool						_CanLightPort();
 		bool						_IsPortLit(uint32 transcoder);
 		void						_ProbeSink();

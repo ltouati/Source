@@ -117,9 +117,15 @@ uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
 void		hsw_panel_fitter_window(uint32 srcWidth, uint32 srcHeight,
 				uint32 panelWidth, uint32 panelHeight, uint32* outX,
 				uint32* outY, uint32* outWidth, uint32* outHeight);
+enum hsw_hpd_state {
+	HSW_HPD_DISCONNECTED = 0,
+	HSW_HPD_CONNECTED = 1,
+	HSW_HPD_UNKNOWN = 2,
+};
+
 uint32		hsw_hpd_enable_bit(uint32 ddi);
 uint32		hsw_hpd_live_bit(uint32 ddi);
-bool		hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi);
+hsw_hpd_state hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi);
 bool		hsw_mode_from_edid_timing(const edid1_detailed_timing* timing,
 				uint32 space, display_mode* outMode);
 bool		hsw_select_preferred_mode(const display_mode* modes,
