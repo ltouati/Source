@@ -10567,9 +10567,6 @@ static int b43_phy_ac_op_switch_channel(struct b43_wldev *dev, unsigned int new_
 	if (!dev->mac_suspended)
 		b43_mac_suspend(dev);
 
-	b43info(dev->wl, "phy-ac: set_channel ch%u (%u MHz) start\n",
-	       channel->hw_value, channel->center_freq);
-
 	if (phy->radio_ver != 0x2069)
 		return -ESRCH;
 
@@ -10603,6 +10600,9 @@ static int b43_phy_ac_op_switch_channel(struct b43_wldev *dev, unsigned int new_
 	    dev->phy.ac->cac_pending == dev->cac_pending &&
 	    dev->phy.ac->radar_armed == dev->radar_arm)
 		return 0;
+
+	b43info(dev->wl, "phy-ac: set_channel ch%u (%u MHz) start\n",
+	       channel->hw_value, channel->center_freq);
 
 	/*
 	 * A previous switch released the forced HT clock at its end; hold it

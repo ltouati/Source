@@ -60,6 +60,7 @@ struct scan_state {
 #define ISCAN_PAUSE		(ISCAN_INTERRUPT | ISCAN_CANCEL)
 #define	ISCAN_ABORT		0x0010		/* end the scan immediately */
 #define	ISCAN_RUNNING		0x0020		/* scan was started */
+#define	ISCAN_DEFAULT_MAXDWELL	0x0040		/* caller used default maxdwell */
 
 	unsigned long		ss_chanmindwell;  /* min dwell on curchan */
 	unsigned long		ss_scanend;	/* time scan must stop */
@@ -211,6 +212,10 @@ ieee80211_swscan_start_scan_locked(const struct ieee80211_scanner *scan,
 			ss->ss_next = 0;
 			ss->ss_mindwell = mindwell;
 			ss->ss_maxdwell = maxdwell;
+			if (maxdwell == 0)
+				SCAN_PRIVATE(ss)->ss_iflags |= ISCAN_DEFAULT_MAXDWELL;
+			else
+				SCAN_PRIVATE(ss)->ss_iflags &= ~ISCAN_DEFAULT_MAXDWELL;
 			/* NB: scan_start must be before the scan runtask */
 			ss->ss_ops->scan_start(ss, vap);
 #ifdef IEEE80211_DEBUG
@@ -737,13 +742,31 @@ end:
 
 	chan = ss->ss_chans[ss->ss_next++];
 
+	maxdwell = ss->ss_maxdwell;
+#if defined(__HAIKU__)
+	/*
+	 * On active non-passive/non-DFS channels we transmit Probe Request(s)
+	 * immediately upon tuning and APs reply within a few milliseconds.
+	 * Use a 60ms cap when the caller requested the default maxdwell (200ms)
+	 * so empty active channels do not stall scans for 200ms each, while
+	 * preserving full 200ms passive dwell for passive/DFS channels.
+	 */
+	if ((ss_priv->ss_iflags & ISCAN_DEFAULT_MAXDWELL) != 0 &&
+	    (ss->ss_flags & IEEE80211_SCAN_ACTIVE) != 0 &&
+	    (chan->ic_flags & (IEEE80211_CHAN_PASSIVE | IEEE80211_CHAN_DFS)) == 0) {
+		unsigned long active_max = msecs_to_ticks(60);
+		if (active_max < ss->ss_mindwell)
+			active_max = ss->ss_mindwell;
+		if (maxdwell > active_max)
+			maxdwell = active_max;
+	}
+#endif
+
 	/*
 	 * Watch for truncation due to the scan end time.
 	 */
-	if (ieee80211_time_after(ticks + ss->ss_maxdwell, ss_priv->ss_scanend))
+	if (ieee80211_time_after(ticks + maxdwell, ss_priv->ss_scanend))
 		maxdwell = ss_priv->ss_scanend - ticks;
-	else
-		maxdwell = ss->ss_maxdwell;
 
 	IEEE80211_DPRINTF(ss->ss_vap, IEEE80211_MSG_SCAN,
 	    "%s: chan %3d%c -> %3d%c [%s, dwell min %lums max %lums]\n",
@@ -952,7 +975,7 @@ scan_done(struct ieee80211_scan_state *ss, int scandone)
 		    (ss->ss_next >= ss->ss_last))
 			ieee80211_notify_scan_done(vap);
 	}
-	ss_priv->ss_iflags &= ~(ISCAN_PAUSE | ISCAN_ABORT);
+	ss_priv->ss_iflags &= ~(ISCAN_PAUSE | ISCAN_ABORT | ISCAN_DEFAULT_MAXDWELL);
 	ss_priv->ss_scanend = 0;
 	ss->ss_flags &= ~(IEEE80211_SCAN_ONCE | IEEE80211_SCAN_PICK1ST);
 	IEEE80211_UNLOCK(ic);
