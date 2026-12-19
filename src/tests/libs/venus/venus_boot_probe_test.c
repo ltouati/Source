@@ -436,63 +436,92 @@ test_kdl_scanout_aperture(void)
 {
 	uint64_t map_size = 0;
 
-	// Valid Retina 2880x1800 XRGB8888 (32bpp) and XRGB2101010 (30bpp) in 256 MiB BAR2
-	CHECK(venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+	// Valid Retina 2880x1800 XRGB8888 (32bpp) and XRGB2101010 (30bpp) in prefetchable 256 MiB BAR2
+	CHECK(venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false, true,
 		0x02000000ULL, 2880, 1800, 11520, 32, 4096, &map_size));
 	CHECK(map_size == (((uint64_t)11520 * 1800 + 4095ULL) & ~4095ULL));
-	CHECK(venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+	CHECK(venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false, true,
 		0x04000000ULL, 2880, 1800, 11520, 30, 4096, &map_size));
 
-	// Reject invalid BAR, I/O BAR, unaligned HPA/offset, bad depth/dims/stride
-	CHECK(!venus_kdl_validate_bar_fb(6, 0xd0000000ULL, 256ULL << 20, false,
+	// Non-prefetchable MMIO BAR0 must be rejected (prevents UC/WC PAT aliasing & register overwrite)
+	CHECK(!venus_kdl_validate_bar_fb(0, 0xd0000000ULL, 256ULL << 20, false, false,
 		0, 1920, 1080, 7680, 32, 4096, &map_size));
-	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, true,
+
+	// Reject invalid BAR, I/O BAR, unaligned HPA/offset, bad depth/dims/stride, >128 MiB cap
+	CHECK(!venus_kdl_validate_bar_fb(6, 0xd0000000ULL, 256ULL << 20, false, true,
 		0, 1920, 1080, 7680, 32, 4096, &map_size));
-	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000001ULL, 256ULL << 20, false,
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, true, true,
 		0, 1920, 1080, 7680, 32, 4096, &map_size));
-	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000001ULL, 256ULL << 20, false, true,
+		0, 1920, 1080, 7680, 32, 4096, &map_size));
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false, true,
 		0x123ULL, 1920, 1080, 7680, 32, 4096, &map_size));
-	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false, true,
 		0, 1920, 1080, 7676, 32, 4096, &map_size));
-	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false, true,
 		0, 1920, 1080, 7680, 8, 4096, &map_size));
-	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false, true,
 		0, 32, 32, 128, 32, 4096, &map_size));
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 512ULL << 20, false, true,
+		0, 8192, 8192, 32768, 32, 4096, &map_size));
 	// Reject OOB and uint64 overflow
-	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false, true,
 		(256ULL << 20) - 4096ULL, 2880, 1800, 11520, 32, 4096, &map_size));
-	CHECK(!venus_kdl_validate_bar_fb(2, UINT64_MAX - 0xFFFULL, 256ULL << 20, false,
+	CHECK(!venus_kdl_validate_bar_fb(2, UINT64_MAX - 0xFFFULL, 256ULL << 20, false, true,
 		0x1000ULL, 1920, 1080, 7680, 32, 4096, &map_size));
 
-	// Intel display register linear plane probing (Gen4-8 bytes & Gen9+ 64B blocks)
+	// Intel display register linear plane probing (Gen4-8 bytes, Gen9+ 64B, Pipe D, SURFLIVE)
 	uint32_t regs[0x4000 / 4];
 	memset(regs, 0, sizeof(regs));
 	uint64_t surf_off = 0;
 
-	// Pipe 0 disabled, Pipe 1 X-tiled (must skip), Pipe 2 linear Gen7.5 Haswell
+	// Pipe 0 disabled, Pipe 1 X-tiled (must skip), Pipe 2 rotated/CCS (must skip)
 	regs[(1 * 0x1000 + VENUS_IGD_DISP_PLANE_CTL) / 4] =
 		VENUS_IGD_DISP_PLANE_ENABLE | (1U << 10);
 	regs[(1 * 0x1000 + VENUS_IGD_DISP_PLANE_STRIDE) / 4] = 11520U;
 	regs[(1 * 0x1000 + VENUS_IGD_DISP_PLANE_SURF) / 4] = 0x01000000U;
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_CTL) / 4] =
+		VENUS_IGD_DISP_PLANE_ENABLE | (1U << 15);
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_STRIDE) / 4] = 11520U;
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_SURF) / 4] = 0x02000000U;
 	CHECK(!venus_kdl_igd_probe_linear_plane(regs, 11520U, 1800U, 256ULL << 20,
 		&surf_off));
 
+	// Pipe 2 linear Gen7.5 Haswell: SURFLIVE (0x1ac) takes precedence over SURF (0x19c)
 	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_CTL) / 4] =
 		VENUS_IGD_DISP_PLANE_ENABLE;
-	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_STRIDE) / 4] = 11520U;
 	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_SURF) / 4] = 0x02000000U | 0x345U;
-	CHECK(venus_kdl_igd_probe_linear_plane(regs, 11520U, 1800U, 256ULL << 20,
-		&surf_off));
-	CHECK(surf_off == 0x02000000ULL);
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_SURFLIVE) / 4] = 0x04000000U;
+	CHECK(venus_kdl_igd_probe_linear_plane_pipe(regs, 2, 11520U, 1800U,
+		256ULL << 20, &surf_off));
+	CHECK(surf_off == 0x04000000ULL);
 
-	// Gen9+ 64-byte stride units
-	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_STRIDE) / 4] = 11520U / 64U;
-	CHECK(venus_kdl_igd_probe_linear_plane(regs, 11520U, 1800U, 256ULL << 20,
-		&surf_off));
+	// Unaligned DSPLINOFF rejected; page-aligned DSPLINOFF added cleanly
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_LINOFF) / 4] = 0x100U;
+	CHECK(!venus_kdl_igd_probe_linear_plane_pipe(regs, 2, 11520U, 1800U,
+		256ULL << 20, &surf_off));
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_LINOFF) / 4] = 0x1000U;
+	CHECK(venus_kdl_igd_probe_linear_plane_pipe(regs, 2, 11520U, 1800U,
+		256ULL << 20, &surf_off));
+	CHECK(surf_off == 0x04001000ULL);
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_LINOFF) / 4] = 0U;
+
+	// Gen12+ Pipe D (pipe 3) with 64-byte block stride & PLANE_OFFSET check
+	memset(regs, 0, sizeof(regs));
+	regs[(3 * 0x1000 + VENUS_IGD_DISP_PLANE_CTL) / 4] =
+		VENUS_IGD_DISP_PLANE_ENABLE;
+	regs[(3 * 0x1000 + VENUS_IGD_DISP_PLANE_STRIDE) / 4] = 11520U / 64U;
+	regs[(3 * 0x1000 + VENUS_IGD_DISP_PLANE_SURF) / 4] = 0x02000000U;
+	regs[(3 * 0x1000 + VENUS_IGD_DISP_PLANE_OFFSET) / 4] = 0x00100010U;
+	CHECK(!venus_kdl_igd_probe_linear_plane_pipe(regs, 3, 11520U, 1800U,
+		256ULL << 20, &surf_off));
+	regs[(3 * 0x1000 + VENUS_IGD_DISP_PLANE_OFFSET) / 4] = 0U;
+	CHECK(venus_kdl_igd_probe_linear_plane_pipe(regs, 3, 11520U, 1800U,
+		256ULL << 20, &surf_off));
 	CHECK(surf_off == 0x02000000ULL);
 
 	// Surface outside mappable GMADR BAR2 -> rejected
-	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_SURF) / 4] = 0x0F000000U;
+	regs[(3 * 0x1000 + VENUS_IGD_DISP_PLANE_SURF) / 4] = 0x0F000000U;
 	CHECK(!venus_kdl_igd_probe_linear_plane(regs, 11520U, 1800U, 256ULL << 20,
 		&surf_off));
 

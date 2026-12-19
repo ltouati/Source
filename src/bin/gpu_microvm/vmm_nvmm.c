@@ -100,6 +100,7 @@ struct microvm_state {
 	bool watchdog_tripped;
 	uint32_t watchdog_sec;
 	uint32_t kdl_notified_seq;
+	bool kdl_sync_pending;
 };
 
 static struct microvm_state *g_vm = NULL;
@@ -130,6 +131,27 @@ vm_monotonic_sec(void)
 	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
 		return 0;
 	return (uint64_t)ts.tv_sec;
+}
+
+
+static uint32_t
+vm_find_kdl_display_pt_handle(const struct microvm_state *vm)
+{
+	if (vm == NULL)
+		return 0;
+	uint32_t fallback = 0;
+	for (uint32_t i = 0; i < MICROVM_MAX_PT_DEVICES; i++) {
+		const struct microvm_pt_slot *s = &vm->pt_slots[i];
+		if (!s->active || s->pt_handle == 0)
+			continue;
+		if (((s->info.class_code >> 16) & 0xFFU) != 0x03U)
+			continue;
+		if (s->info.vendor_id == 0x8086U)
+			return s->pt_handle;
+		if (fallback == 0)
+			fallback = s->pt_handle;
+	}
+	return fallback;
 }
 
 
@@ -166,7 +188,7 @@ vm_power_thread(void *opaque)
 
 	for (;;) {
 		pthread_mutex_lock(&vm->power_lock);
-		if (vm->power_pending == 0 && !vm->power_stop) {
+		if (vm->power_pending == 0 && !vm->kdl_sync_pending && !vm->power_stop) {
 			struct timespec ts;
 			clock_gettime(CLOCK_REALTIME, &ts);
 			ts.tv_sec += 1;
@@ -175,6 +197,7 @@ vm_power_thread(void *opaque)
 		}
 		int req = vm->power_pending;
 		vm->power_pending = 0;
+		vm->kdl_sync_pending = false;
 		bool stop = vm->power_stop;
 		pthread_mutex_unlock(&vm->power_lock);
 
@@ -186,7 +209,8 @@ vm_power_thread(void *opaque)
 		 * frame_buffer_update() so On-Screen KDL renders directly onto the
 		 * active GPU display surface even while Linux microVM is frozen.
 		 */
-		if (vm->pt_slots[0].active && vm->shm_hva != NULL
+		uint32_t kdl_pt_handle = vm_find_kdl_display_pt_handle(vm);
+		if (kdl_pt_handle != 0 && vm->shm_hva != NULL && !vm->suspended
 		    && !vm->watchdog_tripped && !g_stop_requested) {
 			const struct venus_shm_header *khdr =
 				(const struct venus_shm_header *)vm->shm_hva;
@@ -198,7 +222,7 @@ vm_power_thread(void *opaque)
 				    &read_seq)) {
 					if (ksnap.valid != 0U) {
 						if (nvmm_pci_set_kdl_fb(&vm->mach,
-						    vm->pt_slots[0].pt_handle, true,
+						    kdl_pt_handle, true,
 						    ksnap.bar_index, ksnap.bar_offset,
 						    ksnap.width, ksnap.height,
 						    ksnap.stride, ksnap.depth) == 0) {
@@ -214,10 +238,15 @@ vm_power_thread(void *opaque)
 									ksnap.depth, ksnap.stride);
 								fflush(stderr);
 							}
+						} else if (kdl_registered) {
+							(void)nvmm_pci_set_kdl_fb(&vm->mach,
+								kdl_pt_handle, false,
+								0, 0, 0, 0, 0, 0);
+							kdl_registered = false;
 						}
 					} else if (kdl_registered) {
 						(void)nvmm_pci_set_kdl_fb(&vm->mach,
-							vm->pt_slots[0].pt_handle, false,
+							kdl_pt_handle, false,
 							0, 0, 0, 0, 0, 0);
 						kdl_registered = false;
 					}
@@ -250,6 +279,13 @@ vm_power_thread(void *opaque)
 				if (err == 0) {
 					vm->suspended = (rsp.suspended != 0);
 					if (vm->suspended) {
+						/* Clear live KDL scanout immediately before parking vCPU */
+						if (kdl_registered && kdl_pt_handle != 0) {
+							(void)nvmm_pci_set_kdl_fb(&vm->mach,
+								kdl_pt_handle, false,
+								0, 0, 0, 0, 0, 0);
+							kdl_registered = false;
+						}
 						/* Park vCPU after guest quiesced DRM/Vulkan -> ~0% CPU */
 						pthread_mutex_lock(&vm->halt_lock);
 						vm->vcpu_paused = true;
@@ -412,8 +448,9 @@ vm_power_thread(void *opaque)
 			break;
 		}
 	}
-	if (kdl_registered && vm->pt_slots[0].active) {
-		(void)nvmm_pci_set_kdl_fb(&vm->mach, vm->pt_slots[0].pt_handle,
+	uint32_t exit_kdl_handle = vm_find_kdl_display_pt_handle(vm);
+	if (kdl_registered && exit_kdl_handle != 0) {
+		(void)nvmm_pci_set_kdl_fb(&vm->mach, exit_kdl_handle,
 			false, 0, 0, 0, 0, 0, 0);
 	}
 	return NULL;
@@ -1014,6 +1051,7 @@ vm_mem_callback(struct nvmm_mem *mem)
 				if (kseq != vm->kdl_notified_seq && (kseq & 1U) == 0
 				    && pthread_mutex_trylock(&vm->power_lock) == 0) {
 					vm->kdl_notified_seq = kseq;
+					vm->kdl_sync_pending = true;
 					pthread_cond_signal(&vm->power_cond);
 					pthread_mutex_unlock(&vm->power_lock);
 				}

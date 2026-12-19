@@ -22,6 +22,8 @@
 	(p)->load(std::memory_order_relaxed)
 #define venus_atomic_store_rel(p, v) \
 	(p)->store((v), std::memory_order_release)
+#define venus_atomic_store_rlx(p, v) \
+	(p)->store((v), std::memory_order_relaxed)
 #define venus_atomic_store_seq(p, v) \
 	(p)->store((v), std::memory_order_seq_cst)
 #define venus_atomic_fetch_add_rlx(p, v) \
@@ -44,6 +46,8 @@
 	atomic_load_explicit((p), memory_order_relaxed)
 #define venus_atomic_store_rel(p, v) \
 	atomic_store_explicit((p), (v), memory_order_release)
+#define venus_atomic_store_rlx(p, v) \
+	atomic_store_explicit((p), (v), memory_order_relaxed)
 #define venus_atomic_store_seq(p, v) \
 	atomic_store_explicit((p), (v), memory_order_seq_cst)
 #define venus_atomic_fetch_add_rlx(p, v) \
@@ -109,14 +113,14 @@ VENUS_STATIC_ASSERT(sizeof(struct venus_channel_dir)
 /* Cacheline 25 (64 bytes): Live linear scanout aperture for On-Screen KDL */
 struct venus_kdl_scanout_info {
 	VENUS_ATOMIC(uint32_t) seq;	/* Seqlock: odd = updating, even = stable */
-	uint32_t valid;			/* 1 = active linear scanout, 0 = none */
-	uint32_t bar_index;		/* Primary GPU PCI BAR index (0..5) */
-	uint32_t width;			/* Scanout width in pixels */
-	uint32_t height;		/* Scanout height in pixels */
-	uint32_t stride;		/* Row stride in bytes */
-	uint32_t depth;			/* 16, 24, 30, or 32 */
-	uint32_t flags;			/* Reserved (0) */
-	uint64_t bar_offset;		/* Page-aligned byte offset in PCI BAR */
+	VENUS_ATOMIC(uint32_t) valid;	/* 1 = active linear scanout, 0 = none */
+	VENUS_ATOMIC(uint32_t) bar_index; /* Primary GPU PCI BAR index (0..5) */
+	VENUS_ATOMIC(uint32_t) width;	/* Scanout width in pixels */
+	VENUS_ATOMIC(uint32_t) height;	/* Scanout height in pixels */
+	VENUS_ATOMIC(uint32_t) stride;	/* Row stride in bytes */
+	VENUS_ATOMIC(uint32_t) depth;	/* 16, 24, 30, or 32 */
+	VENUS_ATOMIC(uint32_t) flags;	/* Reserved (0) */
+	VENUS_ATOMIC(uint64_t) bar_offset; /* Page-aligned byte offset in PCI BAR */
 	uint8_t _pad[24];
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_kdl_scanout_info) == VENUS_CACHELINE_SIZE,
@@ -207,14 +211,14 @@ venus_kdl_scanout_publish(struct venus_kdl_scanout_info *info,
 		s++;
 	venus_atomic_store_rel(&info->seq, s + 1U);
 	venus_atomic_fence_seq();
-	info->valid = snap->valid;
-	info->bar_index = snap->bar_index;
-	info->width = snap->width;
-	info->height = snap->height;
-	info->stride = snap->stride;
-	info->depth = snap->depth;
-	info->flags = 0;
-	info->bar_offset = snap->bar_offset;
+	venus_atomic_store_rlx(&info->valid, snap->valid);
+	venus_atomic_store_rlx(&info->bar_index, snap->bar_index);
+	venus_atomic_store_rlx(&info->width, snap->width);
+	venus_atomic_store_rlx(&info->height, snap->height);
+	venus_atomic_store_rlx(&info->stride, snap->stride);
+	venus_atomic_store_rlx(&info->depth, snap->depth);
+	venus_atomic_store_rlx(&info->flags, 0U);
+	venus_atomic_store_rlx(&info->bar_offset, snap->bar_offset);
 	venus_atomic_store_rel(&info->seq, s + 2U);
 }
 
@@ -226,18 +230,22 @@ venus_kdl_scanout_read(const struct venus_kdl_scanout_info *info,
 {
 	if (info == NULL || out == NULL)
 		return false;
-	for (uint32_t attempt = 0; attempt < 8U; attempt++) {
+	for (uint32_t attempt = 0; attempt < 16U; attempt++) {
 		uint32_t s1 = venus_atomic_load_acq(&info->seq);
-		if ((s1 & 1U) != 0)
+		if ((s1 & 1U) != 0) {
+#if defined(__x86_64__) || defined(__i386__)
+			__builtin_ia32_pause();
+#endif
 			continue;
+		}
 		struct venus_kdl_scanout_snapshot tmp;
-		tmp.valid = info->valid;
-		tmp.bar_index = info->bar_index;
-		tmp.width = info->width;
-		tmp.height = info->height;
-		tmp.stride = info->stride;
-		tmp.depth = info->depth;
-		tmp.bar_offset = info->bar_offset;
+		tmp.valid = venus_atomic_load_rlx(&info->valid);
+		tmp.bar_index = venus_atomic_load_rlx(&info->bar_index);
+		tmp.width = venus_atomic_load_rlx(&info->width);
+		tmp.height = venus_atomic_load_rlx(&info->height);
+		tmp.stride = venus_atomic_load_rlx(&info->stride);
+		tmp.depth = venus_atomic_load_rlx(&info->depth);
+		tmp.bar_offset = venus_atomic_load_rlx(&info->bar_offset);
 		venus_atomic_fence_seq();
 		uint32_t s2 = venus_atomic_load_acq(&info->seq);
 		if (s1 == s2) {

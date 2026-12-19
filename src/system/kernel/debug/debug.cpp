@@ -1727,7 +1727,11 @@ debug_screen_output_enabled(void)
 void
 debug_stop_screen_debug_output(void)
 {
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&sSpinlock);
 	sDebugScreenEnabled = false;
+	release_spinlock(&sSpinlock);
+	restore_interrupts(state);
 }
 
 
