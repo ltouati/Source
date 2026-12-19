@@ -1636,9 +1636,9 @@ venus_client_kms_wait_hotplug(struct venus_client *c, uint64_t after_seq,
 		 */
 		if (prc > 0 && (pfd.revents & POLLIN) != 0 &&
 		    pthread_mutex_trylock(&c->lock) == 0) {
-			struct venus_ctrl_msg dummy;
-			while (recv(c->ctrl_fd, &dummy, sizeof(dummy),
-				MSG_DONTWAIT) > 0) {
+			if (venus_drain_ctrl_events(c) == VENUS_ERR_PIPE) {
+				pthread_mutex_unlock(&c->lock);
+				return VENUS_ERR_PIPE;
 			}
 			uint8_t scratch[64];
 			for (int i = 0; i < 8; i++) {
