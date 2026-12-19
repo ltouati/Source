@@ -4,9 +4,9 @@ Distributed under the terms of the MIT License.
 SPDX-License-Identifier: MIT
 -->
 
-# broadcom43xxac — Broadcom BCM4360 802.11ac Wi-Fi Driver
+# b43ac — Broadcom BCM4360 802.11ac Wi-Fi Driver
 
-`broadcom43xxac` is a PCI 802.11ac wireless driver for Broadcom BCM4360
+`b43ac` is a PCI 802.11ac wireless driver for Broadcom BCM4360
 adapters (`PCI 14e4:43a0`, core rev 42, AC-PHY rev 1, Radio 2069 rev 4).
 
 ## Firmware Requirements
@@ -43,17 +43,17 @@ On a Linux or BSD host (or any system with `b43-fwcutter` >= 019 installed):
 3. Copy the three files into RenkuOS's firmware directory:
 
    ```sh
-   mkdir -p /boot/system/non-packaged/data/firmware/broadcom43xxac
+   mkdir -p /boot/system/non-packaged/data/firmware/b43ac
    cp b43-fw/b43/ucode42.fw \
       b43-fw/b43/ac1initvals42.fw \
       b43-fw/b43/ac1bsinitvals42.fw \
-      /boot/system/non-packaged/data/firmware/broadcom43xxac/
+      /boot/system/non-packaged/data/firmware/b43ac/
    ```
 
    The driver loads firmware through FreeBSD `firmware_get()`, stripping any
    leading `b43/` prefix, so files placed in either
-   `/boot/system/non-packaged/data/firmware/broadcom43xxac/` or
-   `/boot/system/data/firmware/broadcom43xxac/` are picked up automatically.
+   `/boot/system/non-packaged/data/firmware/b43ac/` or
+   `/boot/system/data/firmware/b43ac/` are picked up automatically.
 
 ## Unit Tests
 
@@ -62,7 +62,7 @@ TX pause/off-channel gating, and `__ratelimit()`):
 
 ```sh
 cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
-  -Isrc/add-ons/kernel/drivers/network/wlan/broadcom43xxac \
-  src/add-ons/kernel/drivers/network/wlan/broadcom43xxac/tests/test_b43ac_vht.c \
+  -Isrc/add-ons/kernel/drivers/network/wlan/b43ac \
+  src/add-ons/kernel/drivers/network/wlan/b43ac/tests/test_b43ac_vht.c \
   -o /tmp/test_b43ac_vht && /tmp/test_b43ac_vht
 ```
