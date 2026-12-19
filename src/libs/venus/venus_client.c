@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -1688,6 +1689,94 @@ venus_client_kms_hotplug_test(struct venus_client *c,
 	venus_client_lock(c);
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.opcode = VENUS_CMD_KMS_HOTPLUG_TEST;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+
+	rc = venus_push_h2g_blocking(c, &hdr, cmd, sizeof(*cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GENERIC, NULL, 0, NULL,
+			VENUS_DEFAULT_TIMEOUT_MS);
+	}
+	venus_client_unlock(c);
+	return rc;
+}
+
+
+void
+venus_color_temp_to_rgb(uint32_t kelvin, float *out_r, float *out_g,
+	float *out_b)
+{
+	if (kelvin < 1000U)
+		kelvin = 1000U;
+	if (kelvin > 10000U)
+		kelvin = 10000U;
+
+	double r = 1.0, g = 1.0, b = 1.0;
+	if (kelvin != 6500U) {
+		double t = (double)kelvin / 100.0;
+		if (t <= 66.0) {
+			r = 255.0;
+			g = 99.4708025861 * log(t) - 161.1195681661;
+			if (t <= 19.0)
+				b = 0.0;
+			else
+				b = 138.5177312231 * log(t - 10.0) - 305.0447927307;
+		} else {
+			r = 329.698727446 * pow(t - 60.0, -0.1332047592);
+			g = 288.1221695283 * pow(t - 60.0, -0.0755148492);
+			b = 255.0;
+		}
+		if (r < 0.0) r = 0.0;
+		if (r > 255.0) r = 255.0;
+		if (g < 0.0) g = 0.0;
+		if (g > 255.0) g = 255.0;
+		if (b < 0.0) b = 0.0;
+		if (b > 255.0) b = 255.0;
+		r /= 255.0;
+		g /= 255.0;
+		b /= 255.0;
+	}
+
+	if (out_r != NULL)
+		*out_r = (float)r;
+	if (out_g != NULL)
+		*out_g = (float)g;
+	if (out_b != NULL)
+		*out_b = (float)b;
+}
+
+
+uint64_t
+venus_double_to_drm_ctm(double val)
+{
+	/* Linux DRM S31.32 sign-magnitude format: bit 63 = sign, bits 62..0 = |val| * 2^32 */
+	bool neg = (val < 0.0);
+	double mag = neg ? -val : val;
+	if (mag > 2147483647.0)
+		mag = 2147483647.0;
+	uint64_t fixed = (uint64_t)(mag * 4294967296.0 + 0.5);
+	fixed &= ~(1ULL << 63);
+	if (neg && fixed != 0)
+		fixed |= (1ULL << 63);
+	return fixed;
+}
+
+
+int
+venus_client_kms_set_color(struct venus_client *c,
+	const struct venus_cmd_kms_set_color *cmd)
+{
+	struct venus_msg_header hdr;
+	int rc;
+
+	if (c == NULL || cmd == NULL)
+		return VENUS_ERR_INVALID;
+
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.opcode = VENUS_CMD_KMS_SET_COLOR;
 	hdr.flags = VENUS_MSG_FLAG_SYNC;
 	hdr.request_id = venus_alloc_request_id(c);
 

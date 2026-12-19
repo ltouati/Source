@@ -2225,6 +2225,143 @@ test_phase3c_suspend_resume_and_clamshell_dpms(const char *guestd_path)
 }
 
 
+/* -------------------------------------------------------------------------- */
+/* Test 19: Phase 3D Hardware Color Management (GAMMA_LUT / CTM / HDR / 10b)  */
+/* -------------------------------------------------------------------------- */
+
+static int
+test_phase3d_color_management_and_hdr(const char *guestd_path)
+{
+	printf("[TEST 19] Phase 3D Hardware Color Management (GAMMA_LUT / CTM / HDR / 10-bit)...\n");
+
+	/* Pure unit checks on Planckian white-balance & DRM S31.32 CTM encoding */
+	float r = 0.0f, g = 0.0f, b = 0.0f;
+	venus_color_temp_to_rgb(6500U, &r, &g, &b);
+	CHECK(r == 1.0f && g == 1.0f && b == 1.0f, "6500K D65 must be exact (1,1,1)");
+	venus_color_temp_to_rgb(3400U, &r, &g, &b);
+	CHECK(r > g && g > b && b > 0.3f && b < 0.7f, "3400K Night Shift must warm R > G > B");
+	venus_color_temp_to_rgb(9000U, &r, &g, &b);
+	CHECK(b == 1.0f && r < 0.9f, "9000K cool white must reduce R relative to B");
+
+	CHECK(venus_double_to_drm_ctm(1.0) == (1ULL << 32), "CTM +1.0 encoding");
+	CHECK(venus_double_to_drm_ctm(0.0) == 0ULL, "CTM 0.0 encoding");
+	CHECK(venus_double_to_drm_ctm(-0.5) == ((1ULL << 63) | (1ULL << 31)),
+		"CTM -0.5 sign-magnitude S31.32 encoding");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t19_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	CHECK(pid > 0, "spawn_guestd failed");
+
+	struct venus_client *kms = NULL;
+	struct venus_client *app3d = NULL;
+	CHECK(venus_client_connect_ex(sock, "t19-kms",
+		VENUS_CHAN_CLASS_KMS_REALTIME, &kms) == 0, "KMS ch0 connect");
+	CHECK(venus_client_connect_ex(sock, "t19-3d",
+		VENUS_CHAN_CLASS_CLIENT_NORMAL, &app3d) == 0, "3D ch1 connect");
+
+	const struct venus_rsp_hello *info = venus_client_info(kms);
+	CHECK(info != NULL && (info->server_features & VENUS_FEAT_KMS_COLOR_MGMT) != 0,
+		"server advertises VENUS_FEAT_KMS_COLOR_MGMT");
+
+	struct venus_rsp_kms_get_config cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	CHECK(venus_client_kms_get_config(kms, &cfg) == 0 && cfg.output_count >= 1U,
+		"kms_get_config succeeds");
+	CHECK((cfg.outputs[0].flags & VENUS_KMS_OUT_GAMMA_LUT) != 0 &&
+		(cfg.outputs[0].flags & VENUS_KMS_OUT_CTM) != 0 &&
+		(cfg.outputs[0].flags & VENUS_KMS_OUT_HDR_CAPABLE) != 0 &&
+		(cfg.outputs[0].flags & VENUS_KMS_OUT_10BIT_SCANOUT) != 0,
+		"virtual output advertises color/HDR/10-bit capability flags");
+
+	/* Security: unprivileged 3D channel 1 must be rejected with VENUS_ERR_PERM */
+	struct venus_cmd_kms_set_color cmd;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.output_id = 0;
+	cmd.flags = VENUS_KMS_COLOR_SET_GAMMA;
+	cmd.color_temp_k = 3400U;
+	CHECK(venus_client_kms_set_color(app3d, &cmd) == VENUS_ERR_PERM,
+		"unprivileged ch1 set_color rejected with VENUS_ERR_PERM");
+
+	/* Bounds & validation checks on KMS ch0 */
+	cmd.output_id = 99U;
+	CHECK(venus_client_kms_set_color(kms, &cmd) == VENUS_ERR_INVALID,
+		"out-of-range output_id rejected");
+	cmd.output_id = 0;
+	cmd.flags = 0x80000000U;
+	CHECK(venus_client_kms_set_color(kms, &cmd) == VENUS_ERR_INVALID,
+		"unknown color flags rejected");
+	cmd.flags = VENUS_KMS_COLOR_SET_GAMMA;
+	cmd.color_temp_k = 500U; /* below 1000K */
+	CHECK(venus_client_kms_set_color(kms, &cmd) == VENUS_ERR_INVALID,
+		"temp < 1000K rejected");
+	cmd.color_temp_k = 6500U;
+	cmd.gamma_x1000 = 9999U; /* above 3000 */
+	CHECK(venus_client_kms_set_color(kms, &cmd) == VENUS_ERR_INVALID,
+		"gamma > 3.0 rejected");
+	cmd.gamma_x1000 = 1000U;
+	cmd.lut_count = 123U; /* must be 0 or 256 */
+	CHECK(venus_client_kms_set_color(kms, &cmd) == VENUS_ERR_INVALID,
+		"invalid lut_count rejected");
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.output_id = 0;
+	cmd.flags = VENUS_KMS_COLOR_SET_HDR;
+	cmd.hdr.enabled = 1U;
+	cmd.hdr.eotf = 99U;
+	CHECK(venus_client_kms_set_color(kms, &cmd) == VENUS_ERR_INVALID,
+		"invalid HDR EOTF rejected");
+
+	/* Valid Night Shift + custom 256-entry GAMMA_LUT + 3x3 CTM + HDR10 + 10-bit */
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.output_id = 0;
+	cmd.flags = VENUS_KMS_COLOR_SET_GAMMA | VENUS_KMS_COLOR_SET_CTM
+		| VENUS_KMS_COLOR_SET_HDR | VENUS_KMS_COLOR_SET_10BIT;
+	cmd.color_temp_k = 3400U;
+	cmd.gamma_x1000 = 1100U;
+	cmd.enable_10bit = 1U;
+	cmd.lut_count = VENUS_KMS_GAMMA_LUT_ENTRIES;
+	for (uint32_t i = 0; i < VENUS_KMS_GAMMA_LUT_ENTRIES; i++) {
+		uint16_t v = (uint16_t)((i * 65535U) / (VENUS_KMS_GAMMA_LUT_ENTRIES - 1U));
+		cmd.lut[i].red = v;
+		cmd.lut[i].green = v;
+		cmd.lut[i].blue = v;
+	}
+	cmd.ctm[0] = venus_double_to_drm_ctm(1.0);
+	cmd.ctm[4] = venus_double_to_drm_ctm(0.95);
+	cmd.ctm[8] = venus_double_to_drm_ctm(0.85);
+	cmd.hdr.enabled = 1U;
+	cmd.hdr.eotf = VENUS_HDR_EOTF_SMPTE_ST2084;
+	cmd.hdr.display_primaries_x[0] = 35400U;
+	cmd.hdr.display_primaries_y[0] = 14600U;
+	cmd.hdr.display_primaries_x[1] = 8500U;
+	cmd.hdr.display_primaries_y[1] = 39850U;
+	cmd.hdr.display_primaries_x[2] = 6550U;
+	cmd.hdr.display_primaries_y[2] = 2300U;
+	cmd.hdr.white_point_x = 15635U;
+	cmd.hdr.white_point_y = 16450U;
+	cmd.hdr.max_display_mastering_luminance = 1000U;
+	cmd.hdr.min_display_mastering_luminance = 50U;
+	cmd.hdr.max_cll = 1000U;
+	cmd.hdr.max_fall = 400U;
+	CHECK(venus_client_kms_set_color(kms, &cmd) == 0,
+		"valid GAMMA_LUT + CTM + HDR10 + 10-bit succeeds");
+
+	/* Reset back to neutral SDR 8-bit D65 */
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.output_id = 0;
+	cmd.flags = VENUS_KMS_COLOR_RESET;
+	CHECK(venus_client_kms_set_color(kms, &cmd) == 0,
+		"VENUS_KMS_COLOR_RESET succeeds");
+
+	venus_client_disconnect(app3d);
+	venus_client_disconnect(kms);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Phase 3D hardware color management, CTM, HDR10, 10-bit & bounds verified\n");
+	return 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -2260,6 +2397,7 @@ main(int argc, char **argv)
 		(void)test_kms_hotplug_security_and_bounds(guestd_path);
 		(void)test_kms_heartbeat_and_sigkill_crash_recovery(guestd_path);
 		(void)test_phase3c_suspend_resume_and_clamshell_dpms(guestd_path);
+		(void)test_phase3d_color_management_and_hdr(guestd_path);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}

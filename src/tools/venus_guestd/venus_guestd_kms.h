@@ -203,7 +203,43 @@ struct kms_drm_event_vblank {
 #define KMS_DRM_MODE_ATOMIC_ALLOW_MODESET	0x0400U
 #define KMS_DRM_EVENT_FLIP_COMPLETE		0x02U
 #define KMS_DRM_FORMAT_XRGB8888			0x34325258U
+#define KMS_DRM_FORMAT_XRGB2101010		0x30335258U
+#define KMS_VK_FORMAT_A2R10G10B10_UNORM_PACK32	58
 #define KMS_DMABUF_SLOTS			2U
+
+/* Linux DRM UAPI color management & HDR metadata structs */
+struct kms_drm_color_lut {
+	uint16_t red;
+	uint16_t green;
+	uint16_t blue;
+	uint16_t reserved;
+};
+
+struct kms_drm_color_ctm {
+	uint64_t matrix[9];
+};
+
+struct kms_drm_hdr_metadata_infoframe {
+	uint8_t eotf;
+	uint8_t metadata_type;
+	struct {
+		uint16_t x, y;
+	} display_primaries[3];
+	struct {
+		uint16_t x, y;
+	} white_point;
+	uint16_t max_display_mastering_luminance;
+	uint16_t min_display_mastering_luminance;
+	uint16_t max_cll;
+	uint16_t max_fall;
+};
+
+struct kms_drm_hdr_output_metadata {
+	uint32_t metadata_type; /* 0 = HDMI_STATIC_METADATA_TYPE1 */
+	union {
+		struct kms_drm_hdr_metadata_infoframe hdmi_metadata_type1;
+	};
+};
 
 struct kms_dmabuf_slot {
 	VkImage img;
@@ -288,9 +324,27 @@ struct kms_output {
 	/* DRM Atomic property IDs (0 if unavailable) */
 	bool drm_atomic_ready;
 	uint32_t prop_conn_crtc_id;
+	uint32_t prop_conn_hdr_metadata;
+	uint32_t prop_conn_colorspace;
 	uint32_t prop_crtc_active;
 	uint32_t prop_crtc_mode_id;
 	uint32_t prop_crtc_vrr_enabled;
+	uint32_t prop_crtc_gamma_lut;
+	uint32_t prop_crtc_ctm;
+	uint32_t gamma_lut_size;
+	uint32_t drm_gamma_blob_id;
+	uint32_t drm_ctm_blob_id;
+	uint32_t drm_hdr_blob_id;
+	uint32_t color_temp_k;
+	uint32_t gamma_x1000;
+	bool has_custom_lut;
+	bool has_ctm;
+	bool color_dirty;
+	bool want_10bit;
+	bool dmabuf_10bit;
+	uint64_t color_ctm[9];
+	struct venus_kms_hdr_metadata hdr_meta;
+	struct venus_kms_gamma_entry custom_lut[VENUS_KMS_GAMMA_LUT_ENTRIES];
 	uint32_t prop_plane_fb_id;
 	uint32_t prop_plane_crtc_id;
 	uint32_t prop_plane_src_x;
@@ -503,7 +557,9 @@ kms_populate_virtual_output_slot(struct kms_state *k, uint32_t idx,
 	o->output_id = idx;
 	o->connector_id = conn_id;
 	o->flags = VENUS_KMS_OUT_CONNECTED | VENUS_KMS_OUT_ACTIVE
-		| VENUS_KMS_OUT_VIRTUAL | (extra_flags & VENUS_KMS_OUT_VRR_CAPABLE);
+		| VENUS_KMS_OUT_VIRTUAL | VENUS_KMS_OUT_GAMMA_LUT | VENUS_KMS_OUT_CTM
+		| VENUS_KMS_OUT_HDR_CAPABLE | VENUS_KMS_OUT_10BIT_SCANOUT
+		| (extra_flags & VENUS_KMS_OUT_VRR_CAPABLE);
 	o->dpms_state = VENUS_KMS_DPMS_ON;
 	o->phys_width_mm = (pref_w >= 2560U) ? 597U : 527U;
 	o->phys_height_mm = (pref_h >= 1440U) ? 336U : 296U;
@@ -533,6 +589,9 @@ kms_populate_virtual_output_slot(struct kms_state *k, uint32_t idx,
 	ko->connected = true;
 	ko->output_id = idx;
 	ko->drm_connector_id = conn_id;
+	ko->gamma_lut_size = VENUS_KMS_GAMMA_LUT_ENTRIES;
+	ko->color_temp_k = 6500U;
+	ko->gamma_x1000 = 1000U;
 }
 
 static void
@@ -569,6 +628,16 @@ kms_teardown_output(struct guestd_state *g, struct kms_state *k,
 		return;
 	if (blank_hw && k->drm_active && o->drm_crtc_id != 0)
 		kms_blank_output(k, o);
+	if (k->drm_fd >= 0 && k->fn_destroy_prop_blob != NULL) {
+		if (o->drm_gamma_blob_id != 0)
+			(void)k->fn_destroy_prop_blob(k->drm_fd, o->drm_gamma_blob_id);
+		if (o->drm_ctm_blob_id != 0)
+			(void)k->fn_destroy_prop_blob(k->drm_fd, o->drm_ctm_blob_id);
+		if (o->drm_hdr_blob_id != 0)
+			(void)k->fn_destroy_prop_blob(k->drm_fd, o->drm_hdr_blob_id);
+		if (o->drm_mode_blob_id != 0)
+			(void)k->fn_destroy_prop_blob(k->drm_fd, o->drm_mode_blob_id);
+	}
 	kms_destroy_output_dmabuf(g, k, o);
 	kms_destroy_output_vk(g, o);
 	kms_destroy_output_cursor(k, o);
@@ -673,10 +742,19 @@ kms_probe_output_atomic(struct kms_state *k, struct kms_output *o,
 
 	o->drm_atomic_ready = false;
 	o->prop_conn_crtc_id = 0;
+	o->prop_conn_hdr_metadata = 0;
+	o->prop_conn_colorspace = 0;
 	o->prop_crtc_active = 0;
 	o->prop_crtc_mode_id = 0;
 	o->prop_crtc_vrr_enabled = 0;
+	o->prop_crtc_gamma_lut = 0;
+	o->prop_crtc_ctm = 0;
+	o->gamma_lut_size = 0;
 	o->drm_primary_plane_id = 0;
+	if (o->color_temp_k == 0)
+		o->color_temp_k = 6500U;
+	if (o->gamma_x1000 == 0)
+		o->gamma_x1000 = 1000U;
 
 	/* Connector properties */
 	struct kms_drm_obj_props *op = k->fn_obj_get_props(
@@ -689,6 +767,12 @@ kms_probe_output_atomic(struct kms_state *k, struct kms_output *o,
 					o->prop_conn_crtc_id = pr->prop_id;
 				else if (strcmp(pr->name, "vrr_capable") == 0 && op->prop_values[pi] != 0)
 					oi->flags |= VENUS_KMS_OUT_VRR_CAPABLE;
+				else if (strcmp(pr->name, "HDR_OUTPUT_METADATA") == 0) {
+					o->prop_conn_hdr_metadata = pr->prop_id;
+					oi->flags |= VENUS_KMS_OUT_HDR_CAPABLE;
+				} else if (strcmp(pr->name, "Colorspace") == 0) {
+					o->prop_conn_colorspace = pr->prop_id;
+				}
 				k->fn_free_prop(pr);
 			}
 		}
@@ -707,11 +791,22 @@ kms_probe_output_atomic(struct kms_state *k, struct kms_output *o,
 					o->prop_crtc_mode_id = pr->prop_id;
 				else if (strcmp(pr->name, "VRR_ENABLED") == 0)
 					o->prop_crtc_vrr_enabled = pr->prop_id;
+				else if (strcmp(pr->name, "GAMMA_LUT") == 0)
+					o->prop_crtc_gamma_lut = pr->prop_id;
+				else if (strcmp(pr->name, "GAMMA_LUT_SIZE") == 0 && op->prop_values[pi] > 0) {
+					uint64_t gsz = op->prop_values[pi];
+					o->gamma_lut_size = (gsz > 4096ULL) ? 4096U : (uint32_t)gsz;
+				} else if (strcmp(pr->name, "CTM") == 0) {
+					o->prop_crtc_ctm = pr->prop_id;
+					oi->flags |= VENUS_KMS_OUT_CTM;
+				}
 				k->fn_free_prop(pr);
 			}
 		}
 		k->fn_free_obj_props(op);
 	}
+	if (o->prop_crtc_gamma_lut != 0 && o->gamma_lut_size > 0)
+		oi->flags |= VENUS_KMS_OUT_GAMMA_LUT;
 
 	/* Find an unused primary plane compatible with o->drm_crtc_index */
 	struct kms_drm_plane_res *pres = k->fn_get_plane_res(k->drm_fd);
@@ -773,6 +868,14 @@ kms_probe_output_atomic(struct kms_state *k, struct kms_output *o,
 						o->prop_plane_crtc_y = p_cy;
 						o->prop_plane_crtc_w = p_cw;
 						o->prop_plane_crtc_h = p_ch;
+						if (p->formats != NULL) {
+							for (uint32_t fi = 0; fi < p->count_formats && fi < 64U; fi++) {
+								if (p->formats[fi] == KMS_DRM_FORMAT_XRGB2101010) {
+									oi->flags |= VENUS_KMS_OUT_10BIT_SCANOUT;
+									break;
+								}
+							}
+						}
 						if (*used_plane_count < VENUS_KMS_MAX_OUTPUTS)
 							used_planes[(*used_plane_count)++] = p->plane_id;
 					}
@@ -786,6 +889,11 @@ kms_probe_output_atomic(struct kms_state *k, struct kms_output *o,
 	if (o->drm_primary_plane_id != 0 && o->prop_conn_crtc_id != 0 &&
 	    o->prop_crtc_active != 0 && o->prop_crtc_mode_id != 0) {
 		o->drm_atomic_ready = true;
+		fprintf(stderr, "venus_guestd: KMS out[%u] color caps: gamma_lut=%u ctm=%u hdr=%u 10bit=%u\n",
+			o->output_id, o->gamma_lut_size,
+			(oi->flags & VENUS_KMS_OUT_CTM) ? 1U : 0U,
+			(oi->flags & VENUS_KMS_OUT_HDR_CAPABLE) ? 1U : 0U,
+			(oi->flags & VENUS_KMS_OUT_10BIT_SCANOUT) ? 1U : 0U);
 	}
 }
 
@@ -1517,12 +1625,18 @@ kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k,
 	if (w == 0 || h == 0 || w > 8192U || h > 8192U)
 		return false;
 
-	if (o->dmabuf_active && o->dmabuf_w == w && o->dmabuf_h == h)
+	bool use_10bit = (o->want_10bit && o->output_id < VENUS_KMS_MAX_OUTPUTS &&
+		(k->cfg.outputs[o->output_id].flags & VENUS_KMS_OUT_10BIT_SCANOUT) != 0);
+
+	if (o->dmabuf_active && o->dmabuf_w == w && o->dmabuf_h == h &&
+	    o->dmabuf_10bit == use_10bit)
 		return true;
 
+retry_format:
 	kms_destroy_output_dmabuf(g, k, o);
 
 	struct vk_funcs *vk = &g->vk;
+	uint32_t drm_fmt = use_10bit ? KMS_DRM_FORMAT_XRGB2101010 : KMS_DRM_FORMAT_XRGB8888;
 	for (uint32_t i = 0; i < KMS_DMABUF_SLOTS; i++) {
 		struct kms_dmabuf_slot *s = &o->dmabuf_slots[i];
 		struct VkExternalMemoryImageCreateInfo emi;
@@ -1535,7 +1649,8 @@ kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k,
 		ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 		ici.pNext = &emi;
 		ici.imageType = VK_IMAGE_TYPE_2D;
-		ici.format = VK_FORMAT_B8G8R8A8_UNORM;
+		ici.format = use_10bit ? KMS_VK_FORMAT_A2R10G10B10_UNORM_PACK32
+			: VK_FORMAT_B8G8R8A8_UNORM;
 		ici.extent.width = w;
 		ici.extent.height = h;
 		ici.extent.depth = 1;
@@ -1618,7 +1733,7 @@ kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k,
 		uint32_t handles[4] = { s->gem_handle, 0, 0, 0 };
 		uint32_t pitches[4] = { s->pitch, 0, 0, 0 };
 		uint32_t offsets[4] = { s->offset, 0, 0, 0 };
-		if (k->fn_add_fb2(k->drm_fd, w, h, KMS_DRM_FORMAT_XRGB8888,
+		if (k->fn_add_fb2(k->drm_fd, w, h, drm_fmt,
 		    handles, pitches, offsets, &s->fb_id, 0) != 0 || s->fb_id == 0)
 			goto fail;
 
@@ -1630,13 +1745,22 @@ kms_ensure_dmabuf_scanout(struct guestd_state *g, struct kms_state *k,
 	o->dmabuf_w = w;
 	o->dmabuf_h = h;
 	o->dmabuf_next = 0;
+	o->dmabuf_10bit = use_10bit;
 	o->dmabuf_active = true;
-	fprintf(stderr, "venus_guestd: zero-readback DMA-BUF scanout ready out[%u] %ux%u (fb=%u,%u)\n",
-		o->output_id, w, h, o->dmabuf_slots[0].fb_id, o->dmabuf_slots[1].fb_id);
+	fprintf(stderr, "venus_guestd: zero-readback DMA-BUF scanout ready out[%u] %ux%u %s (fb=%u,%u)\n",
+		o->output_id, w, h, use_10bit ? "XRGB2101010" : "XRGB8888",
+		o->dmabuf_slots[0].fb_id, o->dmabuf_slots[1].fb_id);
 	return true;
 
 fail:
 	kms_destroy_output_dmabuf(g, k, o);
+	if (use_10bit) {
+		fprintf(stderr, "venus_guestd: 10-bit XRGB2101010 DMA-BUF failed on out[%u]; falling back to 8-bit XRGB8888\n",
+			o->output_id);
+		o->want_10bit = false;
+		use_10bit = false;
+		goto retry_format;
+	}
 	o->dmabuf_failed = true;
 	return false;
 }
@@ -1699,6 +1823,18 @@ kms_drm_flip_fb(struct kms_state *k, struct kms_output *o, uint32_t fb_id,
 				o->prop_plane_crtc_w, w) < 0);
 			add_err |= (k->fn_atomic_add_prop(areq, o->drm_primary_plane_id,
 				o->prop_plane_crtc_h, h) < 0);
+			if (o->prop_crtc_gamma_lut != 0) {
+				add_err |= (k->fn_atomic_add_prop(areq, o->drm_crtc_id,
+					o->prop_crtc_gamma_lut, o->drm_gamma_blob_id) < 0);
+			}
+			if (o->prop_crtc_ctm != 0) {
+				add_err |= (k->fn_atomic_add_prop(areq, o->drm_crtc_id,
+					o->prop_crtc_ctm, o->drm_ctm_blob_id) < 0);
+			}
+			if (o->prop_conn_hdr_metadata != 0) {
+				add_err |= (k->fn_atomic_add_prop(areq, o->drm_connector_id,
+					o->prop_conn_hdr_metadata, o->drm_hdr_blob_id) < 0);
+			}
 		} else {
 			flags = KMS_DRM_MODE_ATOMIC_NONBLOCK | KMS_DRM_MODE_PAGE_FLIP_EVENT;
 		}
@@ -3276,7 +3412,7 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					}
 				}
 
-				if (exact_1x && vk->CmdCopyImage != NULL) {
+				if (exact_1x && !o->dmabuf_10bit && vk->CmdCopyImage != NULL) {
 					struct VkImageCopy icopy;
 					memset(&icopy, 0, sizeof(icopy));
 					icopy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -3552,6 +3688,303 @@ guestd_handle_power_state(struct guestd_state *g, const struct venus_msg_header 
 	rsp.active_contexts = active_ctxs;
 	rsp.transition_ns = (t1 >= t0) ? (t1 - t0) : 0;
 	guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+}
+
+static void
+kms_color_temp_to_rgb(uint32_t kelvin, double *out_r, double *out_g, double *out_b)
+{
+	if (kelvin < 1000U)
+		kelvin = 1000U;
+	if (kelvin > 10000U)
+		kelvin = 10000U;
+
+	double r = 1.0, g = 1.0, b = 1.0;
+	if (kelvin != 6500U) {
+		double t = (double)kelvin / 100.0;
+		if (t <= 66.0) {
+			r = 255.0;
+			g = 99.4708025861 * log(t) - 161.1195681661;
+			b = (t <= 19.0) ? 0.0
+				: (138.5177312231 * log(t - 10.0) - 305.0447927307);
+		} else {
+			r = 329.698727446 * pow(t - 60.0, -0.1332047592);
+			g = 288.1221695283 * pow(t - 60.0, -0.0755148492);
+			b = 255.0;
+		}
+		if (r < 0.0) r = 0.0;
+		if (r > 255.0) r = 255.0;
+		if (g < 0.0) g = 0.0;
+		if (g > 255.0) g = 255.0;
+		if (b < 0.0) b = 0.0;
+		if (b > 255.0) b = 255.0;
+		r /= 255.0;
+		g /= 255.0;
+		b /= 255.0;
+	}
+	*out_r = r;
+	*out_g = g;
+	*out_b = b;
+}
+
+static uint16_t
+kms_clamp_u16(double v)
+{
+	if (v <= 0.0)
+		return 0U;
+	if (v >= 65535.0)
+		return 65535U;
+	return (uint16_t)(v + 0.5);
+}
+
+static void
+kms_apply_output_color(struct kms_state *k, struct kms_output *o)
+{
+	if (k == NULL || o == NULL || !o->active || !k->drm_active ||
+	    k->drm_fd < 0 || !o->drm_atomic_ready ||
+	    k->fn_create_prop_blob == NULL || k->fn_destroy_prop_blob == NULL ||
+	    k->fn_atomic_alloc == NULL || k->fn_atomic_add_prop == NULL ||
+	    k->fn_atomic_commit == NULL || k->fn_atomic_free == NULL)
+		return;
+
+	/* 1. Build GAMMA_LUT blob if CRTC supports it */
+	uint32_t new_gamma_blob = 0;
+	bool want_gamma = (o->has_custom_lut || o->color_temp_k != 6500U ||
+		o->gamma_x1000 != 1000U);
+	if (o->prop_crtc_gamma_lut != 0 && o->gamma_lut_size > 1U && want_gamma) {
+		uint32_t sz = o->gamma_lut_size;
+		struct kms_drm_color_lut *lut =
+			(struct kms_drm_color_lut *)calloc(sz, sizeof(*lut));
+		if (lut != NULL) {
+			double tr = 1.0, tg = 1.0, tb = 1.0;
+			kms_color_temp_to_rgb(o->color_temp_k ? o->color_temp_k : 6500U,
+				&tr, &tg, &tb);
+			double inv_gamma = (o->gamma_x1000 >= 500U && o->gamma_x1000 <= 3000U)
+				? (1000.0 / (double)o->gamma_x1000) : 1.0;
+
+			for (uint32_t i = 0; i < sz; i++) {
+				double norm = (double)i / (double)(sz - 1U);
+				double rv, gv, bv;
+				if (o->has_custom_lut) {
+					double pos = norm * (double)(VENUS_KMS_GAMMA_LUT_ENTRIES - 1U);
+					uint32_t i0 = (uint32_t)pos;
+					uint32_t i1 = (i0 + 1U < VENUS_KMS_GAMMA_LUT_ENTRIES) ? (i0 + 1U) : i0;
+					double frac = pos - (double)i0;
+					rv = ((double)o->custom_lut[i0].red * (1.0 - frac)
+						+ (double)o->custom_lut[i1].red * frac) / 65535.0;
+					gv = ((double)o->custom_lut[i0].green * (1.0 - frac)
+						+ (double)o->custom_lut[i1].green * frac) / 65535.0;
+					bv = ((double)o->custom_lut[i0].blue * (1.0 - frac)
+						+ (double)o->custom_lut[i1].blue * frac) / 65535.0;
+				} else {
+					double base = (inv_gamma == 1.0) ? norm : pow(norm, inv_gamma);
+					rv = base;
+					gv = base;
+					bv = base;
+				}
+				lut[i].red = kms_clamp_u16(rv * tr * 65535.0);
+				lut[i].green = kms_clamp_u16(gv * tg * 65535.0);
+				lut[i].blue = kms_clamp_u16(bv * tb * 65535.0);
+				lut[i].reserved = 0;
+			}
+			(void)k->fn_create_prop_blob(k->drm_fd, lut,
+				(size_t)sz * sizeof(*lut), &new_gamma_blob);
+			free(lut);
+		}
+	}
+
+	/* 2. Build CTM blob if CRTC supports it */
+	uint32_t new_ctm_blob = 0;
+	if (o->prop_crtc_ctm != 0 && o->has_ctm) {
+		struct kms_drm_color_ctm ctm;
+		memcpy(ctm.matrix, o->color_ctm, sizeof(ctm.matrix));
+		(void)k->fn_create_prop_blob(k->drm_fd, &ctm, sizeof(ctm),
+			&new_ctm_blob);
+	}
+
+	/* 3. Build HDR_OUTPUT_METADATA blob if connector supports it */
+	uint32_t new_hdr_blob = 0;
+	if (o->prop_conn_hdr_metadata != 0 && o->hdr_meta.enabled != 0) {
+		struct kms_drm_hdr_output_metadata hmeta;
+		memset(&hmeta, 0, sizeof(hmeta));
+		hmeta.metadata_type = 0; /* HDMI_STATIC_METADATA_TYPE1 */
+		hmeta.hdmi_metadata_type1.eotf = (uint8_t)o->hdr_meta.eotf;
+		hmeta.hdmi_metadata_type1.metadata_type = 0;
+		for (int p = 0; p < 3; p++) {
+			hmeta.hdmi_metadata_type1.display_primaries[p].x =
+				o->hdr_meta.display_primaries_x[p];
+			hmeta.hdmi_metadata_type1.display_primaries[p].y =
+				o->hdr_meta.display_primaries_y[p];
+		}
+		hmeta.hdmi_metadata_type1.white_point.x = o->hdr_meta.white_point_x;
+		hmeta.hdmi_metadata_type1.white_point.y = o->hdr_meta.white_point_y;
+		hmeta.hdmi_metadata_type1.max_display_mastering_luminance =
+			o->hdr_meta.max_display_mastering_luminance;
+		hmeta.hdmi_metadata_type1.min_display_mastering_luminance =
+			o->hdr_meta.min_display_mastering_luminance;
+		hmeta.hdmi_metadata_type1.max_cll = o->hdr_meta.max_cll;
+		hmeta.hdmi_metadata_type1.max_fall = o->hdr_meta.max_fall;
+		(void)k->fn_create_prop_blob(k->drm_fd, &hmeta, sizeof(hmeta),
+			&new_hdr_blob);
+	}
+
+	uint32_t old_gamma = o->drm_gamma_blob_id;
+	uint32_t old_ctm = o->drm_ctm_blob_id;
+	uint32_t old_hdr = o->drm_hdr_blob_id;
+	o->drm_gamma_blob_id = new_gamma_blob;
+	o->drm_ctm_blob_id = new_ctm_blob;
+	o->drm_hdr_blob_id = new_hdr_blob;
+
+	/* Commit immediately if CRTC is already active (zero latency Night Shift!) */
+	if (o->drm_atomic_modeset_done && !k->suspended) {
+		if (o->drm_flip_pending)
+			kms_drain_drm_events_for(k, 25, o);
+		void *areq = k->fn_atomic_alloc();
+		if (areq != NULL) {
+			int add_err = 0;
+			if (o->prop_crtc_gamma_lut != 0) {
+				add_err |= (k->fn_atomic_add_prop(areq, o->drm_crtc_id,
+					o->prop_crtc_gamma_lut, o->drm_gamma_blob_id) < 0);
+			}
+			if (o->prop_crtc_ctm != 0) {
+				add_err |= (k->fn_atomic_add_prop(areq, o->drm_crtc_id,
+					o->prop_crtc_ctm, o->drm_ctm_blob_id) < 0);
+			}
+			if (o->prop_conn_hdr_metadata != 0) {
+				add_err |= (k->fn_atomic_add_prop(areq, o->drm_connector_id,
+					o->prop_conn_hdr_metadata, o->drm_hdr_blob_id) < 0);
+			}
+			if (add_err == 0) {
+				int rc = k->fn_atomic_commit(k->drm_fd, areq,
+					KMS_DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+				if (rc != 0) {
+					fprintf(stderr, "venus_guestd: color atomic commit out[%u] failed (rc=%d errno=%d)\n",
+						o->output_id, rc, errno);
+				}
+			}
+			k->fn_atomic_free(areq);
+		}
+	}
+
+	if (old_gamma != 0 && old_gamma != o->drm_gamma_blob_id)
+		(void)k->fn_destroy_prop_blob(k->drm_fd, old_gamma);
+	if (old_ctm != 0 && old_ctm != o->drm_ctm_blob_id)
+		(void)k->fn_destroy_prop_blob(k->drm_fd, old_ctm);
+	if (old_hdr != 0 && old_hdr != o->drm_hdr_blob_id)
+		(void)k->fn_destroy_prop_blob(k->drm_fd, old_hdr);
+}
+
+static void
+guestd_handle_kms_set_color(struct guestd_state *g, const struct venus_msg_header *req,
+	const uint8_t *payload)
+{
+	if (g->kms == NULL)
+		guestd_kms_init(g);
+	if (g->kms == NULL || req->payload_size < sizeof(struct venus_cmd_kms_set_color)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+	guestd_kms_worker_wait_idle(g);
+
+	struct venus_cmd_kms_set_color cmd;
+	memcpy(&cmd, payload, sizeof(cmd));
+
+	struct kms_state *k = g->kms;
+	if (cmd.output_id >= k->cfg.output_count ||
+	    cmd.output_id >= VENUS_KMS_MAX_OUTPUTS ||
+	    !k->outputs[cmd.output_id].active ||
+	    (cmd.flags & ~VENUS_KMS_COLOR_VALID_FLAGS) != 0) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+	if ((cmd.flags & VENUS_KMS_COLOR_SET_GAMMA) != 0) {
+		if ((cmd.color_temp_k != 0 && (cmd.color_temp_k < 1000U || cmd.color_temp_k > 10000U)) ||
+		    (cmd.gamma_x1000 != 0 && (cmd.gamma_x1000 < 500U || cmd.gamma_x1000 > 3000U)) ||
+		    (cmd.lut_count != 0 && cmd.lut_count != VENUS_KMS_GAMMA_LUT_ENTRIES)) {
+			send_generic_reply(g, req, VENUS_ERR_INVALID);
+			return;
+		}
+	}
+	if ((cmd.flags & VENUS_KMS_COLOR_SET_HDR) != 0) {
+		if (cmd.hdr.enabled > 1U || cmd.hdr.eotf > VENUS_HDR_EOTF_BT2100_HLG) {
+			send_generic_reply(g, req, VENUS_ERR_INVALID);
+			return;
+		}
+	}
+
+	struct kms_output *o = &k->outputs[cmd.output_id];
+	if ((cmd.flags & VENUS_KMS_COLOR_RESET) != 0) {
+		o->color_temp_k = 6500U;
+		o->gamma_x1000 = 1000U;
+		o->has_custom_lut = false;
+		o->has_ctm = false;
+		memset(o->color_ctm, 0, sizeof(o->color_ctm));
+		memset(&o->hdr_meta, 0, sizeof(o->hdr_meta));
+		if (o->want_10bit) {
+			o->want_10bit = false;
+			if (o->dmabuf_active && o->dmabuf_10bit) {
+				kms_destroy_output_dmabuf(g, k, o);
+				o->dmabuf_failed = false;
+				o->drm_atomic_modeset_done = false;
+			}
+		}
+	}
+	if ((cmd.flags & VENUS_KMS_COLOR_SET_GAMMA) != 0) {
+		if (cmd.color_temp_k != 0)
+			o->color_temp_k = cmd.color_temp_k;
+		if (cmd.gamma_x1000 != 0)
+			o->gamma_x1000 = cmd.gamma_x1000;
+		if (cmd.lut_count == VENUS_KMS_GAMMA_LUT_ENTRIES) {
+			memcpy(o->custom_lut, cmd.lut, sizeof(o->custom_lut));
+			o->has_custom_lut = true;
+		} else {
+			o->has_custom_lut = false;
+		}
+	}
+	if ((cmd.flags & VENUS_KMS_COLOR_SET_CTM) != 0) {
+		memcpy(o->color_ctm, cmd.ctm, sizeof(o->color_ctm));
+		o->has_ctm = true;
+	}
+	if ((cmd.flags & VENUS_KMS_COLOR_SET_HDR) != 0) {
+		o->hdr_meta = cmd.hdr;
+	}
+	if ((cmd.flags & VENUS_KMS_COLOR_SET_10BIT) != 0) {
+		bool want10 = (cmd.enable_10bit != 0) &&
+			((k->cfg.outputs[cmd.output_id].flags & VENUS_KMS_OUT_10BIT_SCANOUT) != 0);
+		if (want10 != o->want_10bit) {
+			o->want_10bit = want10;
+			if (o->dmabuf_active && o->dmabuf_10bit != want10) {
+				kms_destroy_output_dmabuf(g, k, o);
+				o->dmabuf_failed = false;
+				o->drm_atomic_modeset_done = false;
+			}
+		}
+	}
+
+	kms_apply_output_color(k, o);
+
+	/* Mirror Night Shift / gamma / CTM to auto-mirrored secondary outputs */
+	if (cmd.output_id == 0) {
+		for (uint32_t j = 1; j < k->cfg.output_count && j < VENUS_KMS_MAX_OUTPUTS; j++) {
+			struct kms_output *mo = &k->outputs[j];
+			if (!mo->active || !mo->connected || mo->has_independent_client)
+				continue;
+			mo->color_temp_k = o->color_temp_k;
+			mo->gamma_x1000 = o->gamma_x1000;
+			mo->has_custom_lut = o->has_custom_lut;
+			if (mo->has_custom_lut)
+				memcpy(mo->custom_lut, o->custom_lut, sizeof(mo->custom_lut));
+			mo->has_ctm = o->has_ctm;
+			if (mo->has_ctm)
+				memcpy(mo->color_ctm, o->color_ctm, sizeof(mo->color_ctm));
+			kms_apply_output_color(k, mo);
+		}
+	}
+
+	fprintf(stderr, "venus_guestd: color out[%u] temp=%uK gamma=%.2f custom_lut=%d ctm=%d hdr=%u 10bit=%d\n",
+		cmd.output_id, o->color_temp_k, (double)o->gamma_x1000 / 1000.0,
+		o->has_custom_lut ? 1 : 0, o->has_ctm ? 1 : 0,
+		o->hdr_meta.enabled, o->want_10bit ? 1 : 0);
+	send_generic_reply(g, req, VENUS_OK);
 }
 
 #endif /* _VENUS_GUESTD_KMS_H_ */

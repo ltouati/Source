@@ -108,6 +108,7 @@ private:
 	static	status_t			_HotplugWatcherEntry(void* data);
 			status_t			_HotplugWatcher();
 			bool				_RecoverConnection(uint64_t& lastSeq);
+			void				_LoadAndApplyColorConfig(bool force);
 	static	void				_KmsModeToDisplayMode(
 									const struct venus_kms_mode& kms,
 									display_mode& out);
@@ -141,6 +142,9 @@ private:
 			thread_id			fHotplugThread;
 			int32				fStopHotplugWatcher;
 			int32				fHotplugPending;
+			bool				fColorConfPresent;
+			time_t				fColorConfMtime;
+			off_t				fColorConfSize;
 
 	inline	bool				_IsClientDead() const
 								{

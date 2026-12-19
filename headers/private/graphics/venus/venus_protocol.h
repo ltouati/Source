@@ -136,6 +136,7 @@ venus_strerror(int status)
 #define VENUS_FEAT_MULTI_CLIENT		(1U << 12) /* Per-client isolated SHM channels */
 #define VENUS_FEAT_VIDEO_DECODE		(1U << 13) /* VK_KHR_video_decode_queue */
 #define VENUS_FEAT_KMS_HOTPLUG		(1U << 14) /* Multi-output KMS & live hotplug */
+#define VENUS_FEAT_KMS_COLOR_MGMT	(1U << 15) /* Hardware GAMMA_LUT / CTM / HDR / 10-bit */
 
 /* Multi-Client Channel & BAR4 Aperture Constants */
 #define VENUS_MAX_CHANNELS		16U	/* ch 0 = KMS_REALTIME, 1..15 = clients */
@@ -200,6 +201,7 @@ enum venus_opcode {
 	VENUS_CMD_VIDEO_DECODE		= 0x0018,
 	VENUS_CMD_VIDEO_SESSION_DESTROY	= 0x0019,
 	VENUS_CMD_KMS_HOTPLUG_TEST	= 0x001A, /* Loopback-only TDD hotplug trigger */
+	VENUS_CMD_KMS_SET_COLOR		= 0x001B, /* Hardware GAMMA_LUT / CTM / HDR / 10-bit */
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,

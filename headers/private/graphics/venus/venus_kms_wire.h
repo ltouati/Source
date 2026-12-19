@@ -31,6 +31,10 @@ extern "C" {
 #define VENUS_KMS_OUT_VRR_CAPABLE	(1U << 2)
 #define VENUS_KMS_OUT_VRR_ENABLED	(1U << 3)
 #define VENUS_KMS_OUT_VIRTUAL		(1U << 4) /* Headless/virtual KMS output */
+#define VENUS_KMS_OUT_GAMMA_LUT		(1U << 5) /* Hardware CRTC GAMMA_LUT supported */
+#define VENUS_KMS_OUT_CTM		(1U << 6) /* Hardware CRTC 3x3 CTM supported */
+#define VENUS_KMS_OUT_HDR_CAPABLE	(1U << 7) /* Connector HDR_OUTPUT_METADATA supported */
+#define VENUS_KMS_OUT_10BIT_SCANOUT	(1U << 8) /* Primary plane supports XRGB2101010 */
 
 /* DPMS states (matches Haiku B_DPMS_*) */
 #define VENUS_KMS_DPMS_ON		1U
@@ -212,6 +216,63 @@ struct venus_cmd_kms_hotplug_test {
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_hotplug_test) == 24,
 	"venus_cmd_kms_hotplug_test size mismatch");
+
+/* Hardware Color Management & HDR (GAMMA_LUT / CTM / HDR_OUTPUT_METADATA / 10-bit) */
+#define VENUS_KMS_GAMMA_LUT_ENTRIES	256U
+
+#define VENUS_KMS_COLOR_SET_GAMMA	(1U << 0) /* Apply gamma_x1000 / color_temp_k / lut */
+#define VENUS_KMS_COLOR_SET_CTM		(1U << 1) /* Apply 3x3 S31.32 ctm[9] */
+#define VENUS_KMS_COLOR_SET_HDR		(1U << 2) /* Apply CTA-861.3 hdr metadata */
+#define VENUS_KMS_COLOR_SET_10BIT	(1U << 3) /* Toggle XRGB2101010 10-bit scanout */
+#define VENUS_KMS_COLOR_RESET		(1U << 4) /* Reset output to identity SDR 8-bit */
+#define VENUS_KMS_COLOR_VALID_FLAGS	0x1FU
+
+/* CTA-861.3 EOTF values (matches Linux HDMI_EOTF_*) */
+#define VENUS_HDR_EOTF_TRADITIONAL_SDR	0U
+#define VENUS_HDR_EOTF_TRADITIONAL_HDR	1U
+#define VENUS_HDR_EOTF_SMPTE_ST2084	2U /* HDR10 PQ */
+#define VENUS_HDR_EOTF_BT2100_HLG	3U /* Hybrid Log-Gamma */
+
+/* Matches Linux struct drm_color_lut (16-bit per channel, 8 bytes/entry) */
+struct venus_kms_gamma_entry {
+	uint16_t red;
+	uint16_t green;
+	uint16_t blue;
+	uint16_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_kms_gamma_entry) == 8,
+	"venus_kms_gamma_entry size mismatch");
+
+/* CTA-861.3 static HDR10 mastering display & content light level metadata */
+struct venus_kms_hdr_metadata {
+	uint32_t enabled;		/* 0 = SDR, 1 = HDR active */
+	uint32_t eotf;			/* VENUS_HDR_EOTF_* */
+	uint16_t display_primaries_x[3];/* R, G, B in 0.00002 units (0..50000) */
+	uint16_t display_primaries_y[3];/* R, G, B in 0.00002 units (0..50000) */
+	uint16_t white_point_x;		/* D65 = 15635 */
+	uint16_t white_point_y;		/* D65 = 16450 */
+	uint16_t max_display_mastering_luminance; /* cd/m^2 (nits) */
+	uint16_t min_display_mastering_luminance; /* 0.0001 cd/m^2 */
+	uint16_t max_cll;		/* Max Content Light Level (nits) */
+	uint16_t max_fall;		/* Max Frame-Average Light Level (nits) */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_kms_hdr_metadata) == 32,
+	"venus_kms_hdr_metadata size mismatch");
+
+struct venus_cmd_kms_set_color {
+	uint32_t output_id;		/* Target output (0..VENUS_KMS_MAX_OUTPUTS-1) */
+	uint32_t flags;			/* VENUS_KMS_COLOR_* bitmask */
+	uint32_t color_temp_k;		/* 0 = unchanged, 1000..10000 K (6500 = D65) */
+	uint32_t gamma_x1000;		/* 0 = unchanged, 500..3000 (1000 = linear) */
+	uint32_t enable_10bit;		/* 0 = 8-bit XRGB8888, 1 = 10-bit XRGB2101010 */
+	uint32_t lut_count;		/* 0 = parametric, 256 = use custom lut[] */
+	uint64_t ctm[9];		/* Linux DRM S31.32 sign-magnitude 3x3 matrix */
+	struct venus_kms_hdr_metadata hdr;
+	struct venus_kms_gamma_entry lut[VENUS_KMS_GAMMA_LUT_ENTRIES];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_set_color)
+	== 24 + 72 + 32 + (256 * 8),
+	"venus_cmd_kms_set_color size mismatch");
 
 #ifdef __cplusplus
 }

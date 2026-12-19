@@ -10,6 +10,7 @@
 
 #include <Autolock.h>
 #include <algorithm>
+#include <fcntl.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,7 +44,10 @@ VenusHWInterface::VenusHWInterface(uint32 outputIndex)
 	fOverlayLock("venus 3d overlays"),
 	fHotplugThread(-1),
 	fStopHotplugWatcher(0),
-	fHotplugPending(0)
+	fHotplugPending(0),
+	fColorConfPresent(false),
+	fColorConfMtime(0),
+	fColorConfSize(0)
 {
 	memset(fSocketPath, 0, sizeof(fSocketPath));
 	memset(&fKmsConfig, 0, sizeof(fKmsConfig));
@@ -207,6 +211,7 @@ VenusHWInterface::Initialize()
 		return status;
 	}
 
+	_LoadAndApplyColorConfig(true);
 	_StartHotplugWatcher();
 
 	return B_OK;
@@ -672,8 +677,10 @@ VenusHWInterface::_HotplugWatcher()
 
 		uint64_t newSeq = lastSeq;
 		int rc = venus_client_kms_wait_hotplug(fClient, lastSeq, 100U, &newSeq);
-		if (rc == VENUS_ERR_TIMEDOUT)
+		if (rc == VENUS_ERR_TIMEDOUT) {
+			_LoadAndApplyColorConfig(false);
 			continue;
+		}
 		if (rc == VENUS_ERR_PIPE) {
 			_MarkClientDead();
 			continue;
@@ -868,6 +875,9 @@ VenusHWInterface::_RecoverConnection(uint64_t& lastSeq)
 
 	lastSeq = venus_client_kms_hotplug_seq(fClient);
 
+	// Re-apply color profile (Night Shift / gamma / CTM / HDR / 10-bit)
+	_LoadAndApplyColorConfig(true);
+
 	// Re-upload cursor and present recovered desktop immediately
 	ServerCursorReference cursor = Cursor();
 	if (cursor.IsSet())
@@ -886,6 +896,164 @@ VenusHWInterface::_RecoverConnection(uint64_t& lastSeq)
 	atomic_set(&fHotplugPending, 1);
 	_NotifyScreenChanged();
 	return true;
+}
+
+
+void
+VenusHWInterface::_LoadAndApplyColorConfig(bool force)
+{
+	static const char* const kColorConfPath = "/boot/system/settings/venus/color.conf";
+
+	struct stat st;
+	if (lstat(kColorConfPath, &st) != 0 || !S_ISREG(st.st_mode)
+		|| st.st_uid != 0 || st.st_size < 0 || st.st_size > 4096) {
+		bool hadConf = false;
+		{
+			BAutolock cfgLock(fConfigLock);
+			hadConf = fColorConfPresent;
+			fColorConfPresent = false;
+			fColorConfMtime = 0;
+			fColorConfSize = 0;
+		}
+		if (!hadConf)
+			return;
+
+		AutoReadLocker clientRead(fClientLock);
+		if (fClient != NULL && !_IsClientDead()) {
+			struct venus_cmd_kms_set_color cmd;
+			memset(&cmd, 0, sizeof(cmd));
+			cmd.output_id = fOutputIndex;
+			cmd.flags = VENUS_KMS_COLOR_RESET;
+			if (venus_client_kms_set_color(fClient, &cmd) == VENUS_ERR_PIPE)
+				_MarkClientDead();
+		}
+		return;
+	}
+
+	{
+		BAutolock cfgLock(fConfigLock);
+		if (!force && fColorConfPresent && st.st_mtime == fColorConfMtime
+			&& st.st_size == fColorConfSize) {
+			return;
+		}
+	}
+
+	int fd = open(kColorConfPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	struct stat fst;
+	if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_uid != 0
+		|| fst.st_size < 0 || fst.st_size > 4096) {
+		close(fd);
+		return;
+	}
+
+	char buf[4097];
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n < 0)
+		return;
+	buf[n] = '\0';
+
+	{
+		BAutolock cfgLock(fConfigLock);
+		fColorConfPresent = true;
+		fColorConfMtime = fst.st_mtime;
+		fColorConfSize = fst.st_size;
+	}
+
+	struct venus_cmd_kms_set_color cmd;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.output_id = fOutputIndex;
+	cmd.flags = VENUS_KMS_COLOR_RESET | VENUS_KMS_COLOR_SET_GAMMA
+		| VENUS_KMS_COLOR_SET_HDR | VENUS_KMS_COLOR_SET_10BIT;
+	cmd.color_temp_k = 6500U;
+	cmd.gamma_x1000 = 1000U;
+	cmd.hdr.enabled = 0U;
+	cmd.hdr.eotf = VENUS_HDR_EOTF_SMPTE_ST2084;
+	// Standard BT.2020 / D65 mastering display primaries (0.00002 units)
+	cmd.hdr.display_primaries_x[0] = 35400U;
+	cmd.hdr.display_primaries_y[0] = 14600U;
+	cmd.hdr.display_primaries_x[1] = 8500U;
+	cmd.hdr.display_primaries_y[1] = 39850U;
+	cmd.hdr.display_primaries_x[2] = 6550U;
+	cmd.hdr.display_primaries_y[2] = 2300U;
+	cmd.hdr.white_point_x = 15635U;
+	cmd.hdr.white_point_y = 16450U;
+	cmd.hdr.max_display_mastering_luminance = 1000U;
+	cmd.hdr.min_display_mastering_luminance = 50U;
+	cmd.hdr.max_cll = 1000U;
+	cmd.hdr.max_fall = 400U;
+
+	char* line = buf;
+	while (*line != '\0') {
+		char* nl = strchr(line, '\n');
+		if (nl != NULL)
+			*nl = '\0';
+		while (*line == ' ' || *line == '\t')
+			line++;
+		if (*line != '\0' && *line != '#') {
+			if (strncmp(line, "TEMP=", 5) == 0) {
+				unsigned long v = strtoul(line + 5, NULL, 10);
+				if (v >= 1000 && v <= 10000)
+					cmd.color_temp_k = (uint32_t)v;
+			} else if (strncmp(line, "GAMMA=", 6) == 0) {
+				double g = strtod(line + 6, NULL);
+				if (g >= 0.5 && g <= 3.0)
+					cmd.gamma_x1000 = (uint32_t)(g * 1000.0 + 0.5);
+				else if (g >= 500.0 && g <= 3000.0)
+					cmd.gamma_x1000 = (uint32_t)(g + 0.5);
+			} else if (strncmp(line, "HDR=", 4) == 0) {
+				cmd.hdr.enabled = (strtoul(line + 4, NULL, 10) != 0) ? 1U : 0U;
+			} else if (strncmp(line, "EOTF=", 5) == 0) {
+				unsigned long e = strtoul(line + 5, NULL, 10);
+				if (e <= VENUS_HDR_EOTF_BT2100_HLG)
+					cmd.hdr.eotf = (uint32_t)e;
+			} else if (strncmp(line, "MAX_NITS=", 9) == 0) {
+				unsigned long m = strtoul(line + 9, NULL, 10);
+				if (m >= 100 && m <= 10000)
+					cmd.hdr.max_display_mastering_luminance = (uint16_t)m;
+			} else if (strncmp(line, "MAX_CLL=", 8) == 0) {
+				unsigned long m = strtoul(line + 8, NULL, 10);
+				if (m >= 50 && m <= 10000)
+					cmd.hdr.max_cll = (uint16_t)m;
+			} else if (strncmp(line, "MAX_FALL=", 9) == 0) {
+				unsigned long m = strtoul(line + 9, NULL, 10);
+				if (m >= 10 && m <= 10000)
+					cmd.hdr.max_fall = (uint16_t)m;
+			} else if (strncmp(line, "BIT10=", 6) == 0) {
+				cmd.enable_10bit = (strtoul(line + 6, NULL, 10) != 0) ? 1U : 0U;
+			} else if (strncmp(line, "CTM=", 4) == 0) {
+				double vals[9];
+				char* p = line + 4;
+				int parsed = 0;
+				for (int i = 0; i < 9; i++) {
+					char* endp = NULL;
+					vals[i] = strtod(p, &endp);
+					if (endp == p || !(vals[i] >= -1000.0 && vals[i] <= 1000.0))
+						break;
+					parsed++;
+					p = endp;
+					if (*p == ',')
+						p++;
+				}
+				if (parsed == 9) {
+					for (int i = 0; i < 9; i++)
+						cmd.ctm[i] = venus_double_to_drm_ctm(vals[i]);
+					cmd.flags |= VENUS_KMS_COLOR_SET_CTM;
+				}
+			}
+		}
+		if (nl == NULL)
+			break;
+		line = nl + 1;
+	}
+
+	AutoReadLocker clientRead(fClientLock);
+	if (fClient != NULL && !_IsClientDead()) {
+		if (venus_client_kms_set_color(fClient, &cmd) == VENUS_ERR_PIPE)
+			_MarkClientDead();
+	}
 }
 
 
@@ -956,6 +1124,7 @@ VenusHWInterface::SetDPMSMode(uint32 state)
 	}
 
 	if (wakingUp) {
+		_LoadAndApplyColorConfig(true);
 		ServerCursorReference cursor = Cursor();
 		if (cursor.IsSet())
 			SetCursor(cursor.Get());

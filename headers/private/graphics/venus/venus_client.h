@@ -147,6 +147,14 @@ int venus_client_kms_wait_hotplug(struct venus_client *client,
 int venus_client_kms_hotplug_test(struct venus_client *client,
 	const struct venus_cmd_kms_hotplug_test *cmd);
 
+int venus_client_kms_set_color(struct venus_client *client,
+	const struct venus_cmd_kms_set_color *cmd);
+
+void venus_color_temp_to_rgb(uint32_t kelvin, float *out_r, float *out_g,
+	float *out_b);
+
+uint64_t venus_double_to_drm_ctm(double val);
+
 /*
  * Hardware Video Decode Bridge API (VA-API in Linux guest -> RenkuOS host).
  */

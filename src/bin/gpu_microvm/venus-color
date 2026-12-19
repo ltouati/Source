@@ -1,0 +1,153 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 RenkuOS Contributors
+# All rights reserved.
+#
+# Hardware Color Management, Night Shift, Gamma, CTM, 10-bit & HDR control CLI
+# for RenkuOS Reverse Venus. Writes /boot/system/settings/venus/color.conf
+# atomically; app_server (VenusHWInterface) applies updates live via DRM atomic
+# GAMMA_LUT / CTM / HDR_OUTPUT_METADATA / XRGB2101010.
+
+set -e
+
+CONF_DIR="/boot/system/settings/venus"
+CONF="${VENUS_COLOR_CONF:-$CONF_DIR/color.conf}"
+
+usage() {
+	cat <<'EOF'
+Usage: venus-color <command> [args]
+Commands:
+  status                    Show current hardware color profile
+  temp <1000..10000>        Set color temperature in Kelvin (6500 = daylight, 3400 = Night Shift)
+  nightshift [on|off|<K>]   Toggle Night Shift warm color temperature (default 3400K)
+  gamma <0.50..3.00>        Set display gamma exponent (1.00 = linear identity)
+  10bit <on|off>            Toggle 10-bit XRGB2101010 scanout (when supported)
+  hdr <on|off>              Toggle HDR10 (SMPTE ST 2084 PQ / BT.2020) metadata
+  ctm <9 comma-sep floats>  Set 3x3 hardware color matrix (e.g. 1,0,0,0,1,0,0,0,1)
+  reset                     Reset to neutral SDR 8-bit D65 (6500K, gamma 1.00)
+EOF
+}
+
+TEMP=6500
+GAMMA="1.00"
+HDR=0
+BIT10=0
+CTM=""
+
+load_conf() {
+	if [ -f "$CONF" ]; then
+		while IFS='=' read -r k v; do
+			case "$k" in
+				TEMP) TEMP="$v" ;;
+				GAMMA) GAMMA="$v" ;;
+				HDR) HDR="$v" ;;
+				BIT10) BIT10="$v" ;;
+				CTM) CTM="$v" ;;
+			esac
+		done < "$CONF"
+	fi
+}
+
+save_conf() {
+	mkdir -p "$(dirname "$CONF")"
+	TMP="${CONF}.tmp.$$"
+	rm -f "$TMP"
+	(
+		umask 022
+		set -C
+		{
+			echo "# RenkuOS Reverse Venus hardware color profile (managed by venus-color)"
+			echo "TEMP=$TEMP"
+			echo "GAMMA=$GAMMA"
+			echo "HDR=$HDR"
+			echo "BIT10=$BIT10"
+			if [ -n "$CTM" ]; then
+				echo "CTM=$CTM"
+			fi
+		} > "$TMP"
+	)
+	mv -f "$TMP" "$CONF"
+}
+
+CMD="${1:-status}"
+load_conf
+
+case "$CMD" in
+	status)
+		echo "TEMP=${TEMP}K GAMMA=${GAMMA} HDR=${HDR} BIT10=${BIT10}${CTM:+ CTM=$CTM}"
+		exit 0
+		;;
+	temp)
+		[ -n "${2:-}" ] || { usage; exit 1; }
+		case "$2" in
+			*[!0-9]*) echo "venus-color: temp must be 1000..10000" >&2; exit 1 ;;
+		esac
+		if [ "$2" -lt 1000 ] || [ "$2" -gt 10000 ]; then
+			echo "venus-color: temp must be 1000..10000" >&2
+			exit 1
+		fi
+		TEMP="$2"
+		save_conf
+		echo "venus-color: set TEMP=${TEMP}K"
+		;;
+	nightshift)
+		ARG="${2:-on}"
+		case "$ARG" in
+			on) TEMP=3400 ;;
+			off) TEMP=6500 ;;
+			*)
+				case "$ARG" in
+					*[!0-9]*) echo "venus-color: invalid nightshift arg '$ARG'" >&2; exit 1 ;;
+				esac
+				if [ "$ARG" -lt 1000 ] || [ "$ARG" -gt 10000 ]; then
+					echo "venus-color: temp must be 1000..10000" >&2
+					exit 1
+				fi
+				TEMP="$ARG"
+				;;
+		esac
+		save_conf
+		echo "venus-color: Night Shift -> TEMP=${TEMP}K"
+		;;
+	gamma)
+		[ -n "${2:-}" ] || { usage; exit 1; }
+		GAMMA="$2"
+		save_conf
+		echo "venus-color: set GAMMA=${GAMMA}"
+		;;
+	10bit)
+		case "${2:-}" in
+			on|1) BIT10=1 ;;
+			off|0) BIT10=0 ;;
+			*) echo "venus-color: 10bit expects on|off" >&2; exit 1 ;;
+		esac
+		save_conf
+		echo "venus-color: set BIT10=${BIT10}"
+		;;
+	hdr)
+		case "${2:-}" in
+			on|1) HDR=1; BIT10=1 ;;
+			off|0) HDR=0 ;;
+			*) echo "venus-color: hdr expects on|off" >&2; exit 1 ;;
+		esac
+		save_conf
+		echo "venus-color: set HDR=${HDR} BIT10=${BIT10}"
+		;;
+	ctm)
+		[ -n "${2:-}" ] || { usage; exit 1; }
+		CTM="$2"
+		save_conf
+		echo "venus-color: set CTM=${CTM}"
+		;;
+	reset)
+		rm -f "$CONF"
+		echo "venus-color: reset to neutral SDR 8-bit D65 (6500K, gamma 1.00)"
+		;;
+	-h|--help|help)
+		usage
+		;;
+	*)
+		usage >&2
+		exit 1
+		;;
+esac

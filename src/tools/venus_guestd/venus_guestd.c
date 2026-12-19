@@ -3175,7 +3175,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 			rsp.server_features = VENUS_FEAT_BLOB_ZERO_COPY
 				| VENUS_FEAT_TIMELINE_FENCE | VENUS_FEAT_PRESENT_BLIT
 				| VENUS_FEAT_KMS_DISPLAY | VENUS_FEAT_SUSPEND_RESUME
-				| VENUS_FEAT_MULTI_CLIENT | VENUS_FEAT_KMS_HOTPLUG;
+				| VENUS_FEAT_MULTI_CLIENT | VENUS_FEAT_KMS_HOTPLUG
+				| VENUS_FEAT_KMS_COLOR_MGMT;
 
 			if (g->virgl.active)
 				rsp.server_features |= VENUS_FEAT_VIRGL_VENUS;
@@ -4008,6 +4009,14 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				break;
 			}
 			guestd_handle_kms_hotplug_test(g, req, payload);
+			break;
+
+		case VENUS_CMD_KMS_SET_COLOR:
+			if ((g->channels[g->active_ch].flags & VENUS_CHAN_FLAG_KMS) == 0) {
+				send_generic_reply(g, req, VENUS_ERR_PERM);
+				break;
+			}
+			guestd_handle_kms_set_color(g, req, payload);
 			break;
 
 		case VENUS_CMD_VIDEO_QUERY_CAPS:
