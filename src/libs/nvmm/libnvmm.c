@@ -89,11 +89,10 @@ __area_isvalid(struct nvmm_machine *mach, gpaddr_t gpa, size_t size)
 	return true;
 }
 
-static int
-__area_add(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa, size_t size,
+static area_t *
+__area_create(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa, size_t size,
     int prot)
 {
-	area_list_t *areas = mach->areas;
 	nvmm_prot_t nprot;
 	area_t *area;
 
@@ -107,39 +106,34 @@ __area_add(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa, size_t size,
 
 	if (!__area_isvalid(mach, gpa, size)) {
 		errno = EINVAL;
-		return -1;
+		return NULL;
 	}
 
 	area = malloc(sizeof(*area));
 	if (area == NULL)
-		return -1;
+		return NULL;
 	area->gpa = gpa;
 	area->hva = hva;
 	area->size = size;
 	area->prot = nprot;
 
-	LIST_INSERT_HEAD(areas, area, list);
-
-	return 0;
+	return area;
 }
 
-static int
-__area_delete(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
+static area_t *
+__area_find(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
     size_t size)
 {
 	area_list_t *areas = mach->areas;
-	area_t *ent, *nxt;
+	area_t *ent;
 
-	LIST_FOREACH_SAFE(ent, areas, list, nxt) {
-		if (hva == ent->hva && gpa == ent->gpa && size == ent->size) {
-			LIST_REMOVE(ent, list);
-			free(ent);
-			return 0;
-		}
+	LIST_FOREACH(ent, areas, list) {
+		if (hva == ent->hva && gpa == ent->gpa && size == ent->size)
+			return ent;
 	}
-
-	return -1;
+	return NULL;
 }
+
 
 static void
 __area_remove_all(struct nvmm_machine *mach)
@@ -470,10 +464,8 @@ nvmm_gpa_map(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
     size_t size, int prot)
 {
 	struct nvmm_ioc_gpa_map args;
-	int ret;
-
-	ret = __area_add(mach, hva, gpa, size, prot);
-	if (ret == -1)
+	area_t *area = __area_create(mach, hva, gpa, size, prot);
+	if (area == NULL)
 		return -1;
 
 	args.machid = mach->machid;
@@ -482,12 +474,14 @@ nvmm_gpa_map(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
 	args.size = size;
 	args.prot = prot;
 
-	ret = ioctl(nvmm_fd, NVMM_IOC_GPA_MAP, &args);
-	if (ret == -1) {
-		/* Can't recover. */
-		abort();
+	if (ioctl(nvmm_fd, NVMM_IOC_GPA_MAP, &args) == -1) {
+		int error = errno;
+		free(area);
+		errno = error;
+		return -1;
 	}
-
+	area_list_t *areas = mach->areas;
+	LIST_INSERT_HEAD(areas, area, list);
 	return 0;
 }
 
@@ -496,22 +490,20 @@ nvmm_gpa_unmap(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
     size_t size)
 {
 	struct nvmm_ioc_gpa_unmap args;
-	int ret;
-
-	ret = __area_delete(mach, hva, gpa, size);
-	if (ret == -1)
+	area_t *area = __area_find(mach, hva, gpa, size);
+	if (area == NULL) {
+		errno = ENOENT;
 		return -1;
+	}
 
 	args.machid = mach->machid;
 	args.gpa = gpa;
 	args.size = size;
 
-	ret = ioctl(nvmm_fd, NVMM_IOC_GPA_UNMAP, &args);
-	if (ret == -1) {
-		/* Can't recover. */
-		abort();
-	}
-
+	if (ioctl(nvmm_fd, NVMM_IOC_GPA_UNMAP, &args) == -1)
+		return -1;
+	LIST_REMOVE(area, list);
+	free(area);
 	return 0;
 }
 

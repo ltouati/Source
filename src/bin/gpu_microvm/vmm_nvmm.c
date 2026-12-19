@@ -377,8 +377,13 @@ vm_venus_slot_alloc(void *opaque, uint32_t ch_id, uint64_t slot_gpa,
 		    (size_t)slot_size, NVMM_PROT_READ | NVMM_PROT_WRITE) == 0) {
 			iommu_mapped = true;
 		} else {
-			fprintf(stderr, "gpu_microvm: warning: nvmm_iommu_map(ch=%u gpa=0x%llx) failed: %s\n",
-				ch_id, (unsigned long long)slot_gpa, strerror(errno));
+			int error = errno;
+			fprintf(stderr, "gpu_microvm: nvmm_iommu_map(ch=%u gpa=0x%llx) failed: %s\n",
+				ch_id, (unsigned long long)slot_gpa, strerror(error));
+			// Both unmaps are refused if the driver retained this backing.
+			(void)nvmm_gpa_unmap(&vm->mach, (uintptr_t)hva, slot_gpa, (size_t)slot_size);
+			(void)nvmm_hva_unmap(&vm->mach, (uintptr_t)hva, (size_t)slot_size);
+			return venus_from_errno(error);
 		}
 	}
 
@@ -402,8 +407,11 @@ vm_venus_slot_free(void *opaque, uint32_t ch_id, uint64_t slot_gpa,
 
 	if (hva == NULL || slot_size == 0)
 		return;
-	if (iommu_mapped)
-		(void)nvmm_iommu_unmap(&vm->mach, slot_gpa, (size_t)slot_size);
+	if (iommu_mapped && nvmm_iommu_unmap(&vm->mach, slot_gpa,
+	    (size_t)slot_size) == -1) {
+		fprintf(stderr, "gpu_microvm: client DMA unmap refused: %s\n", strerror(errno));
+		return; // NVMM retains the range until a confirmed revocation.
+	}
 	(void)nvmm_gpa_unmap(&vm->mach, (uintptr_t)hva, slot_gpa,
 		(size_t)slot_size);
 	(void)nvmm_hva_unmap(&vm->mach, (uintptr_t)hva, (size_t)slot_size);
@@ -1071,6 +1079,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	bool shm_mapped = false;
 	bool venus_dev_init = false;
 	bool guest_ready = false;
+	bool dma_cleanup_failed = false;
 	int rc = 0;
 
 	if (cfg == NULL || cfg->kernel_path == NULL)
@@ -1589,36 +1598,41 @@ out:
 	if (vcpu_created)
 		nvmm_vcpu_destroy(&vm.mach, &vm.vcpu);
 	for (uint32_t i = 0; i < MICROVM_MAX_PT_DEVICES; i++) {
-		if (vm.pt_slots[i].active) {
-			(void)nvmm_pci_detach(&vm.mach, vm.pt_slots[i].pt_handle);
-			vm.pt_slots[i].active = false;
+		if (!vm.pt_slots[i].active)
+			continue;
+		if (nvmm_pci_detach(&vm.mach, vm.pt_slots[i].pt_handle) == -1) {
+			dma_cleanup_failed = true;
+			break;
 		}
+		vm.pt_slots[i].active = false;
 	}
-	if (vm.iommu_shm_mapped) {
-		(void)nvmm_iommu_unmap(&vm.mach, VENUS_DEFAULT_BAR2_GPA,
-			(size_t)vm.shm_size);
-		vm.iommu_shm_mapped = false;
+	if (!dma_cleanup_failed && vm.iommu_shm_mapped) {
+		dma_cleanup_failed = nvmm_iommu_unmap(&vm.mach, VENUS_DEFAULT_BAR2_GPA,
+			(size_t)vm.shm_size) == -1;
 	}
-	if (vm.iommu_ram_mapped) {
-		(void)nvmm_iommu_unmap(&vm.mach, 0, (size_t)vm.ram_size);
-		vm.iommu_ram_mapped = false;
+	if (!dma_cleanup_failed && vm.iommu_ram_mapped) {
+		dma_cleanup_failed = nvmm_iommu_unmap(&vm.mach, 0,
+			(size_t)vm.ram_size) == -1;
 	}
-	if (shm_mapped) {
+	if (!dma_cleanup_failed && shm_mapped) {
 		nvmm_gpa_unmap(&vm.mach, (uintptr_t)vm.shm_hva,
 			VENUS_DEFAULT_BAR2_GPA, (size_t)vm.shm_size);
 		nvmm_hva_unmap(&vm.mach, (uintptr_t)vm.shm_hva, (size_t)vm.shm_size);
-	} else if (vm.shm_hva != NULL) {
+	} else if (!shm_mapped && vm.shm_hva != NULL) {
 		munmap(vm.shm_hva, (size_t)vm.shm_size);
 	}
-	if (ram_mapped) {
+	if (!dma_cleanup_failed && ram_mapped) {
 		nvmm_gpa_unmap(&vm.mach, (uintptr_t)vm.ram_hva, 0,
 			(size_t)vm.ram_size);
 		nvmm_hva_unmap(&vm.mach, (uintptr_t)vm.ram_hva, (size_t)vm.ram_size);
-	} else if (vm.ram_hva != NULL) {
+	} else if (!ram_mapped && vm.ram_hva != NULL) {
 		munmap(vm.ram_hva, (size_t)vm.ram_size);
 	}
-	if (mach_created)
-		nvmm_machine_destroy(&vm.mach);
+	if (mach_created && nvmm_machine_destroy(&vm.mach) == -1)
+		dma_cleanup_failed = true;
+	if (dma_cleanup_failed) {
+		fprintf(stderr, "gpu_microvm: DMA cleanup not confirmed; reboot with Venus disabled\n");
+	}
 
 	// Keep App Server's boot rendezvous until devices and mappings are released.
 	struct stat marker;
@@ -1632,6 +1646,8 @@ out:
 	pthread_mutex_destroy(&vm.power_lock);
 	pthread_cond_destroy(&vm.halt_cond);
 	pthread_mutex_destroy(&vm.halt_lock);
+	if (dma_cleanup_failed)
+		return MICROVM_EXIT_DMA_UNCERTAIN;
 	if (g_stop_requested)
 		return MICROVM_EXIT_OK;
 	if (cfg->pt_count > 0 && !guest_ready)

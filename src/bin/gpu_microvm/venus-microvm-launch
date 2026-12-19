@@ -24,10 +24,12 @@ PACKAGED_VMM=/boot/system/bin/gpu_microvm
 VMM_BIN="${VMM_BIN:-$PACKAGED_VMM}"
 
 SHUTDOWN_REQUESTED=0
+SIGNAL_EPOCH=0
 CHILD_PID=""
 
 on_shutdown() {
 	SHUTDOWN_REQUESTED=1
+	SIGNAL_EPOCH=$((SIGNAL_EPOCH + 1))
 	if [ -n "$CHILD_PID" ]; then
 		kill -TERM "$CHILD_PID" 2>/dev/null || true
 	fi
@@ -83,17 +85,26 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 		kill -TERM "$CHILD_PID" 2>/dev/null || true
 	fi
 
-	# Wait for child; re-wait if interrupted by signal trap
+	# An interrupted wait is not the child's exit status, even if the
+	# child exits before we observe it again.
 	RC=0
 	while :; do
+		WAIT_EPOCH="$SIGNAL_EPOCH"
 		wait "$CHILD_PID"
 		RC=$?
-		if [ "$SHUTDOWN_REQUESTED" -eq 1 ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+		if [ "$RC" -gt 128 ] && [ "$WAIT_EPOCH" != "$SIGNAL_EPOCH" ]; then
 			continue
 		fi
 		break
 	done
 	CHILD_PID=""
+
+	# A failed DMA revocation must remain visible even on host shutdown.
+	if [ "$RC" -eq 5 ]; then
+		echo "venus-microvm-launch: DMA cleanup not confirmed; reboot with Venus disabled" >> "$LOG"
+		rm -f "$BOOT_MARKER" "$SOCK"
+		exit "$RC"
+	fi
 
 	# Clean host shutdown or graceful exit: do NOT restart
 	if [ "$SHUTDOWN_REQUESTED" -eq 1 ] || [ "$RC" -eq 0 ]; then
@@ -101,8 +112,8 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 		exit 0
 	fi
 
-	# A PCI startup failure can leave the device quiesced; do not hammer it
-	# with retries. Preserve the log for a recovery boot.
+	# A PCI startup failure can leave the device quiesced; do not retry.
+
 	if [ "$RC" -eq 4 ]; then
 		echo "venus-microvm-launch: PCI startup failed; not retrying" >> "$LOG"
 		rm -f "$BOOT_MARKER" "$SOCK"

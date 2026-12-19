@@ -54,6 +54,7 @@ struct microvm_config {
 #define MICROVM_EXIT_WATCHDOG		2
 #define MICROVM_EXIT_GUEST_CRASH	3
 #define MICROVM_EXIT_PASSTHROUGH_STARTUP	4
+#define MICROVM_EXIT_DMA_UNCERTAIN	5
 
 int microvm_run_nvmm(const struct microvm_config *cfg);
 

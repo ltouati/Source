@@ -320,10 +320,20 @@ before attaching the first device; the kernel rechecks each requester while
 holding its IOMMU lock. The supervisor stops on reported passthrough startup
 failure rather than repeatedly resetting a device that may be quiesced.
 
-This does not prove native display recovery after a remapping timeout or a
-started guest reprograms the GPU. Legacy endpoints without PCIe or AF
-Transactions Pending status also lack a verified DMA drain. Automatic
-takeover remains off until those failure paths can be handled safely.
+A successful revocation must confirm the required IOMMU invalidations before
+releasing the device or unpinning its backing. On an unconfirmed transition,
+NVMM masks DMA and removes guest MMIO/IRQ forwarding on a best-effort basis,
+then retains the PCI reservation, VM slot, domain ID, tables, and wired pages
+even when the VMM exits. This quarantine does not release resources on a late
+completion or retry; new passthrough and DMA-map work is refused until reset.
+Active unit-global tables keep a kernel-owned driver reference until reset,
+even after a successful VM teardown releases its per-VM resources.
+
+The supervisor stops retries when the VMM reports unconfirmed DMA cleanup.
+Reboot with Venus disabled if recovery is needed; this state does not attempt
+a live native display restore after an uncertain remap or after a guest has
+reprogrammed the GPU. Legacy endpoints without PCIe or AF Transactions Pending
+status still lack a verified requester drain. Automatic takeover remains off.
 
 
 ### Safe-Mode Recovery
