@@ -6,7 +6,7 @@
 
 
 #include <kernel.h>
-#include <lock.h>
+#include <smp.h>
 #include <syscalls.h>
 #include <team.h>
 #include <util/AutoLock.h>
@@ -19,7 +19,7 @@ struct shutdown_hook_entry {
 	void*					cookie;
 };
 
-static mutex sShutdownHooksLock = MUTEX_INITIALIZER("kernel shutdown hooks");
+static spinlock sShutdownHooksLock = B_SPINLOCK_INITIALIZER;
 static shutdown_hook_entry sShutdownHooks[MAX_SHUTDOWN_HOOKS];
 static int32 sShutdownHookCount = 0;
 
@@ -30,7 +30,7 @@ register_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 	if (hook == NULL)
 		return B_BAD_VALUE;
 
-	MutexLocker locker(sShutdownHooksLock);
+	InterruptsSpinLocker locker(sShutdownHooksLock);
 	for (int32 i = 0; i < sShutdownHookCount; i++) {
 		if (sShutdownHooks[i].hook == hook
 			&& sShutdownHooks[i].cookie == cookie) {
@@ -53,7 +53,7 @@ unregister_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 	if (hook == NULL)
 		return B_BAD_VALUE;
 
-	MutexLocker locker(sShutdownHooksLock);
+	InterruptsSpinLocker locker(sShutdownHooksLock);
 	for (int32 i = 0; i < sShutdownHookCount; i++) {
 		if (sShutdownHooks[i].hook == hook
 			&& sShutdownHooks[i].cookie == cookie) {
@@ -73,12 +73,14 @@ run_shutdown_hooks(bool reboot)
 	shutdown_hook_entry hooks[MAX_SHUTDOWN_HOOKS];
 	int32 count = 0;
 
-	if (mutex_trylock(&sShutdownHooksLock) == B_OK) {
+	cpu_status state = disable_interrupts();
+	if (try_acquire_spinlock(&sShutdownHooksLock)) {
 		count = sShutdownHookCount;
 		for (int32 i = 0; i < count; i++)
 			hooks[i] = sShutdownHooks[i];
-		mutex_unlock(&sShutdownHooksLock);
+		release_spinlock(&sShutdownHooksLock);
 	}
+	restore_interrupts(state);
 
 	for (int32 i = count - 1; i >= 0; i--) {
 		if (hooks[i].hook != NULL)
