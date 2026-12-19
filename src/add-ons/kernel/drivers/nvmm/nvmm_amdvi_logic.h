@@ -821,45 +821,26 @@ amdvi_iopt_unmap_page(struct amdvi_iopt *pt, uint64_t gpa)
 	    gpa >= amdvi_iopt_max_gpa())
 		return -22;
 
-	uint64_t path_pa[4];
-	uint64_t *path_va[4];
-	uint32_t path_idx[4];
-
 	uint64_t cur_pa = pt->root_pa;
-	for (uint8_t step = 0; step < 4U; step++) {
-		uint8_t lvl = (uint8_t)(4U - step);
+	for (uint8_t lvl = 4; lvl > 0; lvl--) {
 		uint64_t *tbl = (uint64_t *)pt->ops.pa_to_va(pt->ops.ctx, cur_pa);
 		if (tbl == NULL)
 			return -2;
 		uint32_t idx = amdvi_iopt_level_index(gpa, lvl);
-		path_pa[step] = cur_pa;
-		path_va[step] = tbl;
-		path_idx[step] = idx;
-
-		uint64_t e = tbl[idx];
-		if ((e & AMDVI_PTE_PR) == 0)
+		uint64_t entry = tbl[idx];
+		if ((entry & AMDVI_PTE_PR) == 0)
 			return -2;
-		cur_pa = e & AMDVI_PTE_ADDR_MASK;
+		if (lvl == 1) {
+			tbl[idx] = 0;
+			amdvi_iopt_flush_pte(pt, &tbl[idx]);
+			if (pt->mapped_pages > 0)
+				pt->mapped_pages--;
+			/* Retain intermediate tables while any IOMMU may walk them. */
+			return 0;
+		}
+		cur_pa = entry & AMDVI_PTE_ADDR_MASK;
 	}
-
-	/* Clear leaf PTE */
-	path_va[3][path_idx[3]] = 0;
-	amdvi_iopt_flush_pte(pt, &path_va[3][path_idx[3]]);
-	if (pt->mapped_pages > 0)
-		pt->mapped_pages--;
-
-	/* Reclaim empty intermediate tables from L1 up to L3 */
-	for (int step = 3; step >= 1; step--) {
-		if (!amdvi_iopt_table_is_empty(path_va[step]))
-			break;
-		path_va[step - 1][path_idx[step - 1]] = 0;
-		amdvi_iopt_flush_pte(pt, &path_va[step - 1][path_idx[step - 1]]);
-		pt->ops.free_page(pt->ops.ctx, path_pa[step], path_va[step]);
-		if (pt->table_pages > 0)
-			pt->table_pages--;
-	}
-
-	return 0;
+	return -2;
 }
 
 /* -------------------------------------------------------------------------- */

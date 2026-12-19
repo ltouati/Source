@@ -319,14 +319,17 @@ test_iopt_4level(void)
 	assert(amdvi_iopt_map_page(&pt, 0x1000ULL, 0x2000ULL, false, false) != 0);
 	assert(amdvi_iopt_map_page(&pt, 1ULL << 48, 0x2000ULL, true, true) != 0);
 
-	/* Unmap all 3 and verify full intermediate table reclamation back to 1 root page */
+	/* Clear leaves without freeing intermediate tables that may still be
+	 * cached by a requester; the confirmed domain teardown reclaims them. */
+	uint64_t retained_tables = pt.table_pages;
+	assert(retained_tables > 1);
 	for (int i = 0; i < 3; i++) {
 		assert(amdvi_iopt_unmap_page(&pt, gpas[i]) == 0);
 		assert(amdvi_iopt_lookup(&pt, gpas[i], NULL, NULL) != 0);
 	}
 	assert(pt.mapped_pages == 0);
-	assert(pt.table_pages == 1);
-	assert(pool.live == 1);
+	assert(pt.table_pages == retained_tables);
+	assert(pool.live == retained_tables);
 
 	amdvi_iopt_destroy(&pt);
 	assert(pt.table_pages == 0);
