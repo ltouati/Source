@@ -134,7 +134,8 @@ AVCodecDecoder::AVCodecDecoder()
 	fBufferSinkContext(NULL),
 	fBufferSourceContext(NULL),
 	fFilterGraph(NULL),
-	fFilterFrame(NULL)
+	fFilterFrame(NULL),
+	fVenusVideo(NULL)
 {
 	TRACE("AVCodecDecoder::AVCodecDecoder()\n");
 }
@@ -151,6 +152,9 @@ AVCodecDecoder::~AVCodecDecoder()
 			conversionTime / profileCounter, fFrame);
 	}
 #endif
+
+	delete fVenusVideo;
+	fVenusVideo = NULL;
 
 	swr_free(&fResampleContext);
 	free(fChunkBuffer);
@@ -287,6 +291,8 @@ AVCodecDecoder::SeekedTo(int64 frame, bigtime_t time)
 	status_t ret = B_OK;
 	// Reset the FFmpeg codec to flush buffers, so we keep the sync
 	if (fCodecInitDone) {
+		if (fVenusVideo != NULL)
+			fVenusVideo->Reset();
 		avcodec_flush_buffers(fCodecContext);
 		_ResetTempPacket();
 	}
@@ -318,6 +324,8 @@ AVCodecDecoder::NegotiateOutputFormat(media_format* inOutFormat)
 #endif
 
 	// close any previous instance
+	delete fVenusVideo;
+	fVenusVideo = NULL;
 	if (fCodecContext != NULL) {
 		fCodecContext->extradata = NULL;
 		avcodec_free_context(&fCodecContext);
@@ -401,6 +409,15 @@ AVCodecDecoder::_AllocateCodecContext(const AVCodec* codec)
 status_t
 AVCodecDecoder::_OpenVideoCodec()
 {
+	delete fVenusVideo;
+	fVenusVideo = NULL;
+
+	if (fCodec != NULL) {
+		fVenusVideo = VenusVideoBridge::Create(fCodec->id,
+			fCodecContext->width, fCodecContext->height,
+			reinterpret_cast<const uint8_t*>(fExtraData), fExtraDataSize);
+	}
+
 	if (avcodec_open2(fCodecContext, fContextCodec, NULL) >= 0) {
 		if (fContextCodec != fCodec) {
 			TRACE("AVCodecDecoder: %s instead of %s\n", fContextCodec->name,
@@ -1387,6 +1404,44 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 	bigtime_t startTime = system_time();
 #endif
 
+	if (fVenusVideo != NULL) {
+		bool wantBgra = (fOutputColorSpace == B_RGB32);
+		bool frameReady = false;
+		do {
+			status_t loadingChunkStatus
+				= _LoadNextChunkIfNeededAndAssignStartTime();
+			if (loadingChunkStatus == B_LAST_BUFFER_ERROR)
+				return _FlushOneVideoFrameFromDecoderBuffer();
+			if (loadingChunkStatus != B_OK)
+				return loadingChunkStatus;
+
+			status_t decStatus = fVenusVideo->DecodePacket(
+				fTempPacket->data, (size_t)fTempPacket->size,
+				fTempPacket->pts, wantBgra, fRawDecodedPicture, &frameReady);
+
+			if (decStatus == B_LAST_BUFFER_ERROR) {
+				fTempPacket->data = NULL;
+				fTempPacket->size = 0;
+				return B_LAST_BUFFER_ERROR;
+			}
+			if (decStatus != B_OK) {
+				// Graceful fallback to software decoding (keep fTempPacket intact!)
+				delete fVenusVideo;
+				fVenusVideo = NULL;
+				break;
+			}
+
+			fTempPacket->data = NULL;
+			fTempPacket->size = 0;
+		} while (!frameReady);
+
+		if (fVenusVideo != NULL && frameReady) {
+			fCodecContext->pix_fmt
+				= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
+			return _HandleNewVideoFrameAndUpdateSystemState();
+		}
+	}
+
 	error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
 
 	if (error == AVERROR_EOF)
@@ -1681,6 +1736,18 @@ AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 status_t
 AVCodecDecoder::_FlushOneVideoFrameFromDecoderBuffer()
 {
+	if (fVenusVideo != NULL) {
+		bool wantBgra = (fOutputColorSpace == B_RGB32);
+		bool frameReady = false;
+		status_t rc = fVenusVideo->FlushDrain(wantBgra, fRawDecodedPicture,
+			&frameReady);
+		if (rc != B_OK || !frameReady)
+			return B_LAST_BUFFER_ERROR;
+		fCodecContext->pix_fmt
+			= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
+		return _HandleNewVideoFrameAndUpdateSystemState();
+	}
+
 	// Tell the decoder there is nothing to send anymore
 	avcodec_send_packet(fCodecContext, NULL);
 
@@ -1798,6 +1865,36 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 		_ProcessFilterGraph(&deinterlacedPicture, &rawPicture,
 			fCodecContext->pix_fmt, displayWidth, displayHeight);
 		useDeinterlacedPicture = true;
+	}
+
+	if (!useDeinterlacedPicture && fOutputColorSpace == B_RGB32
+		&& fRawDecodedPicture->format == AV_PIX_FMT_BGRA
+		&& fRawDecodedPicture->data[0] != NULL) {
+		fDecodedDataSizeInBytes = fHeader.size_used;
+		uint32 bytesPerRow = fHeader.u.raw_video.bytes_per_row;
+		uint32 srcStride = (uint32)fRawDecodedPicture->linesize[0];
+		uint32 copyRow = (uint32)displayWidth * 4;
+		if (copyRow <= bytesPerRow && copyRow <= srcStride) {
+			uint8_t* dst = fConvertTarget;
+			if (dst == NULL) {
+				if (fDecodedData == NULL) {
+					const size_t kOptimalAlignmentForColorConversion = 64;
+					posix_memalign(reinterpret_cast<void**>(&fDecodedData),
+						kOptimalAlignmentForColorConversion,
+						fDecodedDataSizeInBytes + 63);
+				}
+				if (fDecodedData == NULL)
+					return B_NO_MEMORY;
+				dst = fDecodedData;
+			}
+			const uint8_t* src = fRawDecodedPicture->data[0];
+			for (int y = 0; y < displayHeight; y++) {
+				memcpy(dst + (size_t)y * bytesPerRow,
+					src + (size_t)y * srcStride, copyRow);
+			}
+			fConvertedToTarget = (dst == fConvertTarget && fConvertTarget != NULL);
+			return B_OK;
+		}
 	}
 
 	// Some decoders do not set pix_fmt until they have decoded 1 frame

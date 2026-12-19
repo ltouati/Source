@@ -34,6 +34,7 @@ extern "C" {
 
 #include "CodecTable.h"
 #include "gfx_util.h"
+#include "VenusVideoBridge.h"
 
 
 #if 1
@@ -185,6 +186,8 @@ private:
 			int32				fLastWidth;
 			int32				fLastHeight;
 			enum AVPixelFormat	fLastPixfmt;
+
+			VenusVideoBridge*	fVenusVideo;
 };
 
 #endif // AVCODEC_DECODER_H

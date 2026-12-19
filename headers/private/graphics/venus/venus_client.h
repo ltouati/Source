@@ -137,6 +137,23 @@ int venus_client_kms_set_cursor(struct venus_client *client,
 int venus_client_power_state(struct venus_client *client, uint32_t command,
 	struct venus_rsp_power_state *out_rsp);
 
+/*
+ * Hardware Video Decode Bridge API (VA-API in Linux guest -> RenkuOS host).
+ */
+int venus_client_video_query_caps(struct venus_client *client,
+	struct venus_rsp_video_query_caps *out_caps);
+
+int venus_client_video_session_create(struct venus_client *client,
+	const struct venus_cmd_video_session_create *cmd,
+	struct venus_rsp_video_session_create *out_rsp);
+
+int venus_client_video_decode(struct venus_client *client,
+	const struct venus_cmd_video_decode *cmd,
+	struct venus_rsp_video_decode *out_rsp);
+
+int venus_client_video_session_destroy(struct venus_client *client,
+	uint32_t session_id);
+
 #ifdef __cplusplus
 }
 #endif

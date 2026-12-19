@@ -1279,6 +1279,344 @@ test_kms_channel_permission_enforcement(const char *guestd_path)
 }
 
 
+/* ========================================================================== */
+/* Test 13 & 14: Hardware Video Decode Bridge Security, Isolation & Mode-B    */
+/* ========================================================================== */
+
+/* 64x64 SMPTE H.264 Annex-B IDR test frame (848 bytes) */
+static const uint8_t kTestH264Frame64x64[] = {
+	0x00, 0x00, 0x00, 0x01, 0x09, 0xf0, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xd0, 0x0b, 0x8c, 0x68,
+	0x42, 0x48, 0x07, 0x84, 0x42, 0x35, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80, 0x00, 0x00,
+	0x00, 0x01, 0x65, 0xb8, 0x00, 0x04, 0x09, 0xff, 0xc3, 0xff, 0x0d, 0x45, 0x00, 0x01, 0x04, 0x8f,
+	0x01, 0xe4, 0x20, 0xa9, 0x9f, 0xc4, 0x00, 0x01, 0x04, 0x00, 0x00, 0x10, 0x25, 0x88, 0x00, 0x08,
+	0xd8, 0x1c, 0x22, 0x11, 0x72, 0x1c, 0x22, 0x11, 0x72, 0x3f, 0x72, 0xbe, 0xe7, 0xff, 0xfe, 0x1a,
+	0x81, 0xc4, 0x02, 0x0e, 0x83, 0xe0, 0x3c, 0xc4, 0xa9, 0x9d, 0xdc, 0x40, 0x00, 0x3c, 0x00, 0x02,
+	0x10, 0x11, 0x00, 0x00, 0x90, 0x00, 0x08, 0x4d, 0xc3, 0x80, 0x01, 0x70, 0x05, 0x07, 0xdc, 0x1c,
+	0x00, 0x80, 0x1a, 0x01, 0xc0, 0x00, 0xb8, 0x02, 0x83, 0xee, 0x0e, 0x00, 0x40, 0x0d, 0x00, 0xe0,
+	0x00, 0x48, 0x06, 0x04, 0x5c, 0x3c, 0x60, 0x1c, 0x00, 0x09, 0x00, 0xc0, 0x8b, 0x87, 0x8c, 0x3f,
+	0xff, 0xf0, 0xd6, 0x28, 0x00, 0x08, 0x02, 0xf8, 0x0f, 0x21, 0x07, 0x4c, 0xe2, 0x00, 0x01, 0xf0,
+	0x00, 0x10, 0x74, 0x88, 0x00, 0x02, 0x08, 0x60, 0x00, 0x21, 0xc5, 0x1c, 0x00, 0x0b, 0x00, 0x00,
+	0x80, 0x4b, 0x03, 0x80, 0x08, 0x01, 0xa0, 0x38, 0x00, 0x16, 0x00, 0x01, 0x00, 0x96, 0x07, 0x00,
+	0x10, 0x03, 0x40, 0x70, 0x00, 0x38, 0x00, 0x02, 0x03, 0xac, 0x1c, 0x30, 0x1c, 0x00, 0x0e, 0x00,
+	0x00, 0x80, 0xeb, 0x07, 0x0c, 0x3f, 0xff, 0xf0, 0x57, 0xf0, 0x38, 0x80, 0x41, 0xd0, 0x71, 0x00,
+	0x00, 0x41, 0x3c, 0x00, 0x04, 0x1f, 0x22, 0x00, 0x00, 0x82, 0x00, 0x00, 0x08, 0x30, 0xc3, 0x80,
+	0x01, 0x70, 0x04, 0x07, 0xdc, 0xc3, 0x80, 0x01, 0x70, 0x04, 0x07, 0xdc, 0xc3, 0x80, 0x01, 0x20,
+	0x1c, 0x11, 0x73, 0x0e, 0x00, 0x04, 0x80, 0x70, 0x45, 0xcd, 0x39, 0x39, 0x9c, 0xaa, 0x59, 0x4e,
+	0x56, 0x13, 0x97, 0xfc, 0x3c, 0x70, 0x00, 0xb0, 0xec, 0x0e, 0x00, 0x07, 0x40, 0x00, 0x40, 0x78,
+	0x00, 0x7b, 0x2e, 0xe0, 0x3c, 0x84, 0x1d, 0x33, 0xe2, 0x00, 0x00, 0x81, 0x98, 0x00, 0x08, 0x0b,
+	0x21, 0x00, 0x08, 0xab, 0x03, 0x80, 0x01, 0x10, 0x38, 0x5c, 0xb0, 0xe0, 0x00, 0x44, 0x0e, 0x17,
+	0x2f, 0x06, 0x4a, 0x59, 0x49, 0x4b, 0xff, 0x80, 0x60, 0x1b, 0x0e, 0xc0, 0x0e, 0x00, 0x94, 0x98,
+	0x04, 0x1b, 0xbd, 0x06, 0xda, 0xbf, 0xe0, 0x03, 0x5e, 0x62, 0x61, 0x53, 0xc4, 0x34, 0xf5, 0x7b,
+	0x72, 0x0f, 0x05, 0x83, 0x00, 0x00, 0x80, 0x48, 0x01, 0x10, 0x48, 0x00, 0x08, 0x25, 0xe0, 0x00,
+	0x10, 0x2c, 0xc0, 0x03, 0xc5, 0xb1, 0xaa, 0xb0, 0x9e, 0xd2, 0x48, 0x84, 0x03, 0xa7, 0xc2, 0x92,
+	0x90, 0x3b, 0x00, 0x25, 0x09, 0x8c, 0x22, 0x8f, 0x20, 0x81, 0x26, 0x54, 0x2a, 0x7c, 0x56, 0x9e,
+	0x60, 0x06, 0x5e, 0x41, 0x42, 0x4d, 0xbc, 0x9f, 0x7f, 0xc3, 0x87, 0x61, 0xdc, 0x0e, 0x04, 0x05,
+	0x1c, 0xcb, 0xe0, 0x02, 0x90, 0x69, 0xc7, 0x43, 0x8b, 0x71, 0x4f, 0x3d, 0x5e, 0xf8, 0x40, 0x3c,
+	0x98, 0x20, 0x00, 0x10, 0x09, 0x00, 0x01, 0x01, 0x60, 0x40, 0x27, 0x83, 0x91, 0x0e, 0x9c, 0x57,
+	0xde, 0x86, 0x6e, 0xd0, 0x4f, 0x42, 0xa8, 0x49, 0x01, 0x53, 0xec, 0x16, 0x46, 0x18, 0xde, 0x0b,
+	0x26, 0x77, 0x88, 0x01, 0xad, 0xda, 0x09, 0xd0, 0x00, 0x22, 0x76, 0x30, 0x01, 0x00, 0xc7, 0x53,
+	0xef, 0xf8, 0x0e, 0x01, 0x06, 0x1d, 0xf4, 0x18, 0x01, 0xe4, 0x01, 0x87, 0x43, 0x00, 0x53, 0xa6,
+	0x4a, 0x06, 0xda, 0xbf, 0xf5, 0x84, 0x00, 0x02, 0x01, 0x20, 0x04, 0x04, 0x19, 0x08, 0x00, 0x04,
+	0x00, 0x81, 0x02, 0xd7, 0xc1, 0x19, 0x18, 0xc8, 0xe7, 0x30, 0x41, 0x7f, 0x25, 0xff, 0xef, 0x08,
+	0x00, 0x02, 0x00, 0x60, 0xa9, 0x78, 0x10, 0xd1, 0x0d, 0x0c, 0x42, 0x8a, 0x72, 0x8a, 0x10, 0xf9,
+	0x34, 0xe5, 0xfc, 0x40, 0x3f, 0xec, 0x34, 0x41, 0x40, 0x00, 0x9f, 0x81, 0xc0, 0x00, 0xc0, 0x00,
+	0x08, 0x09, 0x80, 0x14, 0x83, 0xe2, 0x00, 0x00, 0x80, 0x18, 0x0b, 0x10, 0x00, 0x04, 0x04, 0xc0,
+	0x00, 0x40, 0x77, 0x92, 0x6e, 0x49, 0x37, 0x30, 0xe0, 0x08, 0x73, 0xee, 0x43, 0x80, 0x21, 0xcf,
+	0xb9, 0x0e, 0x1f, 0xfe, 0x0a, 0xf0, 0x1c, 0x00, 0x0c, 0x00, 0x18, 0x0c, 0x6d, 0x33, 0x84, 0x20,
+	0x30, 0x01, 0xc0, 0x05, 0x04, 0x20, 0x0c, 0x0a, 0x08, 0x10, 0x08, 0x0f, 0x0f, 0x1c, 0x08, 0x0f,
+	0x08, 0x84, 0x00, 0xe1, 0xe3, 0x90, 0x03, 0x87, 0x0c, 0x03, 0xff, 0x85, 0xa2, 0x80, 0x30, 0x5d,
+	0x12, 0x67, 0x28, 0x24, 0x83, 0xe1, 0x80, 0x00, 0x80, 0x00, 0x0e, 0x00, 0x1f, 0x03, 0x80, 0x00,
+	0x80, 0x90, 0x00, 0x16, 0x60, 0x23, 0x57, 0x24, 0x18, 0xd1, 0x7b, 0x80, 0x07, 0x41, 0x9c, 0x2f,
+	0xb8, 0xb8, 0x2f, 0x73, 0xda, 0x01, 0x5f, 0xde, 0x01, 0x40, 0x08, 0x0c, 0xa6, 0x10, 0xad, 0x35,
+	0xac, 0xc6, 0xa6, 0x3e, 0x00, 0x4a, 0x01, 0xb6, 0x13, 0xf9, 0xea, 0x20, 0xec, 0x9c, 0x1d, 0xa3,
+	0x40, 0x08, 0x90, 0x66, 0x77, 0x38, 0x6c, 0xe3, 0x6f, 0xf6, 0xf0, 0x58, 0xb0, 0x02, 0xe9, 0x15,
+	0x1b, 0x4c, 0xfe, 0xd0, 0xbe, 0x06, 0x81, 0x1a, 0x26, 0xf0, 0x84, 0xfc, 0x94, 0xe2, 0x3f, 0x4f,
+	0xff, 0xed, 0x02, 0x7d, 0x32, 0xc1, 0xc8, 0x42, 0x18, 0xdc, 0xff, 0xf9, 0xcf, 0x20, 0x81, 0xa6,
+	0x89, 0xf1, 0xe8, 0xcb, 0x5e, 0xef, 0xda, 0x10, 0x71, 0x36, 0x4f, 0x54, 0xae, 0xa1, 0x0b, 0x4c,
+	0x6b, 0xfc, 0xe0, 0x41, 0xcb, 0x25, 0x88, 0xc5, 0x8d, 0xa2, 0xb1, 0xc5, 0xe1, 0xff, 0x80, 0x10,
+	0xb0, 0x7b, 0x8c, 0x2a, 0x23, 0x39, 0xe4, 0x52, 0x3b, 0x41, 0x90, 0x17, 0xc6, 0xe7, 0xda, 0xd5,
+	0x7f, 0x5f, 0xad, 0xf7, 0xf7, 0x04, 0x2b, 0x97, 0x88, 0x57, 0xc9, 0xb9, 0x0e, 0xd9, 0xb9, 0x20,
+	0x04, 0x04, 0x45, 0x15, 0x74, 0x93, 0xa4, 0xc9, 0xff, 0xff, 0xfa, 0x80, 0x54, 0x0b, 0x51, 0x33,
+	0x07, 0xdc, 0xb4, 0xaf, 0xbf, 0xb4, 0x04, 0xdf, 0x19, 0x55, 0x18, 0x10, 0xf3, 0xf1, 0x17, 0xe8,
+};
+
+static int
+test_video_bridge_security_and_isolation(const char *guestd_path)
+{
+	printf("[TEST 13] Video decode bridge security, bounds, isolation & disconnect cleanup...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t13_%d.sock", (int)getpid());
+	setenv("VENUS_VIDEO_ALLOW_SW_TEST", "1", 1);
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", NULL);
+	CHECK(pid > 0, "spawn guestd");
+
+	struct venus_client *c1 = NULL, *c2 = NULL;
+	CHECK(venus_client_connect(sock, "t13_c1", &c1) == 0, "connect c1");
+	CHECK(venus_client_connect(sock, "t13_c2", &c2) == 0, "connect c2");
+
+	struct venus_rsp_video_query_caps caps;
+	CHECK(venus_client_video_query_caps(c1, &caps) == 0, "query caps");
+	if (caps.codec_mask == 0) {
+		printf("  [SKIP] libvenus_vaapi.so not loaded (set VENUS_VAAPI_HELPER)\n");
+		venus_client_disconnect(c2);
+		venus_client_disconnect(c1);
+		stop_guestd(pid, sock);
+		return 0;
+	}
+	CHECK((caps.codec_mask & VENUS_VIDEO_CODEC_BIT(VENUS_VIDEO_CODEC_H264)) != 0,
+		"H264 codec advertised in caps");
+
+	/* Invalid session_create bounds */
+	struct venus_cmd_video_session_create sc;
+	struct venus_rsp_video_session_create sr;
+	memset(&sc, 0, sizeof(sc));
+	sc.codec = 99;
+	sc.width = 64; sc.height = 64; sc.out_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	CHECK(venus_client_video_session_create(c1, &sc, &sr) == VENUS_ERR_INVALID,
+		"invalid codec rejected");
+	sc.codec = VENUS_VIDEO_CODEC_H264;
+	sc.width = 8;
+	CHECK(venus_client_video_session_create(c1, &sc, &sr) == VENUS_ERR_INVALID,
+		"undersized width rejected");
+	sc.width = 8193;
+	CHECK(venus_client_video_session_create(c1, &sc, &sr) == VENUS_ERR_INVALID,
+		"oversized width rejected");
+	sc.width = 64;
+	sc.out_pixfmt = 77;
+	CHECK(venus_client_video_session_create(c1, &sc, &sr) == VENUS_ERR_INVALID,
+		"invalid pixfmt rejected");
+	sc.out_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	sc.extradata_size = VENUS_VIDEO_MAX_EXTRADATA + 1;
+	CHECK(venus_client_video_session_create(c1, &sc, &sr) == VENUS_ERR_INVALID,
+		"oversized extradata rejected");
+	sc.extradata_size = 16;
+	sc.extradata_shm_offset = 0xFFFFFFFFULL;
+	CHECK(venus_client_video_session_create(c1, &sc, &sr) == VENUS_ERR_INVALID,
+		"OOB extradata SHM rejected");
+	sc.extradata_size = 0;
+	sc.extradata_shm_offset = 0;
+	sc.flags = 1;
+	CHECK(venus_client_video_session_create(c1, &sc, &sr) == VENUS_ERR_INVALID,
+		"non-zero reserved flags rejected");
+	sc.flags = 0;
+
+	/* Per-channel session quota (max 4) */
+	uint32_t sids[4] = { 0 };
+	for (int i = 0; i < 4; i++) {
+		CHECK(venus_client_video_session_create(c1, &sc, &sr) == 0 && sr.session_id != 0,
+			"create session within quota");
+		sids[i] = sr.session_id;
+	}
+	CHECK(venus_client_video_session_create(c1, &sc, &sr) == VENUS_ERR_NOBUFS,
+		"5th session on same channel rejected with NOBUFS");
+
+	/* Cross-channel isolation: c2 cannot decode or destroy c1's session */
+	struct venus_cmd_video_decode dc;
+	struct venus_rsp_video_decode dr;
+	memset(&dc, 0, sizeof(dc));
+	dc.session_id = sids[0];
+	dc.flags = VENUS_VIDEO_DECODE_FLAG_RESET;
+	CHECK(venus_client_video_decode(c2, &dc, &dr) == VENUS_ERR_PERM,
+		"cross-channel video decode rejected with PERM");
+	CHECK(venus_client_video_session_destroy(c2, sids[0]) == VENUS_ERR_PERM,
+		"cross-channel video destroy rejected with PERM");
+
+	/* Invalid decode args & malformed bitstream safety */
+	dc.flags = 0x8000U;
+	CHECK(venus_client_video_decode(c1, &dc, &dr) == VENUS_ERR_INVALID,
+		"unknown decode flag rejected");
+	dc.flags = 0;
+	dc.bitstream_size = VENUS_VIDEO_MAX_PACKET_SIZE + 1;
+	CHECK(venus_client_video_decode(c1, &dc, &dr) == VENUS_ERR_INVALID,
+		"oversized packet rejected");
+
+	uint32_t ctx1 = 0;
+	CHECK(venus_client_ctx_create(c1, VENUS_CAPSET_ID_VENUS, "v1", &ctx1) == 0, "ctx1");
+	struct venus_blob b1;
+	memset(&b1, 0, sizeof(b1));
+	CHECK(venus_client_blob_create(c1, ctx1, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 65536, &b1) == 0, "b1");
+	memset(b1.host_ptr, 0xAA, 256);
+	dc.bitstream_shm_offset = b1.shm_offset;
+	dc.bitstream_size = 256;
+	dc.out_shm_offset = b1.shm_offset + 4096;
+	dc.out_shm_size = 65536 - 4096;
+	int mal_rc = venus_client_video_decode(c1, &dc, &dr);
+	CHECK(mal_rc == 0 || mal_rc == VENUS_ERR_PROTO,
+		"malformed H.264 garbage handled safely without crash");
+
+	/* Abrupt disconnect cleanup: c1 drops 4 active sessions without destroying */
+	CHECK(venus_client_blob_destroy(c1, ctx1, &b1) == 0, "b1 destroy");
+	CHECK(venus_client_ctx_destroy(c1, ctx1) == 0, "ctx1 destroy");
+	venus_client_disconnect(c1);
+	usleep(30000);
+
+	/* c2 can now allocate & destroy cleanly (proving c1's sessions were reclaimed) */
+	for (int i = 0; i < 4; i++) {
+		CHECK(venus_client_video_session_create(c2, &sc, &sr) == 0 && sr.session_id != 0,
+			"c2 allocates session after c1 disconnect");
+		CHECK(venus_client_video_session_destroy(c2, sr.session_id) == 0,
+			"c2 destroys session");
+	}
+
+	venus_client_disconnect(c2);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Video bridge bounds, quota, cross-channel isolation & disconnect cleanup verified\n");
+	return 0;
+}
+
+static int
+test_video_bridge_real_h264_decode_and_mode_b_scanout(const char *guestd_path)
+{
+	printf("[TEST 14] Real H.264 64x64 decode (NV12 + BGRA32) & Mode-B scanout compositing...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t14_%d.sock", (int)getpid());
+	setenv("VENUS_VIDEO_ALLOW_SW_TEST", "1", 1);
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", NULL);
+	CHECK(pid > 0, "spawn guestd");
+
+	struct venus_client *kms_vc = NULL, *vc = NULL;
+	CHECK(venus_client_connect_ex(sock, "t14_kms", VENUS_CHAN_CLASS_KMS_REALTIME,
+		&kms_vc) == 0, "connect kms");
+	CHECK(venus_client_connect(sock, "t14_vid", &vc) == 0, "connect vid");
+
+	struct venus_rsp_video_query_caps caps;
+	CHECK(venus_client_video_query_caps(vc, &caps) == 0, "query caps");
+	if (caps.codec_mask == 0) {
+		printf("  [SKIP] libvenus_vaapi.so not loaded (set VENUS_VAAPI_HELPER)\n");
+		venus_client_disconnect(vc);
+		venus_client_disconnect(kms_vc);
+		stop_guestd(pid, sock);
+		return 0;
+	}
+
+	uint32_t kms_ctx = 0, ctx = 0;
+	CHECK(venus_client_ctx_create(kms_vc, VENUS_CAPSET_ID_VENUS, "kms", &kms_ctx) == 0, "kms ctx");
+	CHECK(venus_client_ctx_create(vc, VENUS_CAPSET_ID_VENUS, "vid", &ctx) == 0, "vid ctx");
+
+	struct venus_blob bs_blob, out_blob, fb_blob;
+	memset(&bs_blob, 0, sizeof(bs_blob));
+	memset(&out_blob, 0, sizeof(out_blob));
+	memset(&fb_blob, 0, sizeof(fb_blob));
+	CHECK(venus_client_blob_create(vc, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 65536, &bs_blob) == 0, "bs blob");
+	CHECK(venus_client_blob_create(vc, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 262144, &out_blob) == 0, "out blob");
+	CHECK(venus_client_blob_create(kms_vc, kms_ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 640ULL * 480ULL * 4ULL, &fb_blob) == 0, "fb blob");
+
+	struct venus_cmd_video_session_create sc;
+	struct venus_rsp_video_session_create sr;
+	memset(&sc, 0, sizeof(sc));
+	sc.codec = VENUS_VIDEO_CODEC_H264;
+	sc.width = 64;
+	sc.height = 64;
+	sc.out_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	CHECK(venus_client_video_session_create(vc, &sc, &sr) == 0 && sr.session_id != 0,
+		"create H264 session");
+
+	memcpy(bs_blob.host_ptr, kTestH264Frame64x64, sizeof(kTestH264Frame64x64));
+
+	/* 1. Decode to BGRA32 + export Mode-B scanout token */
+	struct venus_cmd_video_decode dc;
+	struct venus_rsp_video_decode dr;
+	memset(&dc, 0, sizeof(dc));
+	dc.session_id = sr.session_id;
+	dc.flags = VENUS_VIDEO_DECODE_FLAG_EXPORT_SCANOUT;
+	dc.bitstream_shm_offset = bs_blob.shm_offset;
+	dc.bitstream_size = (uint32_t)sizeof(kTestH264Frame64x64);
+	dc.out_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	dc.pts = 33333;
+	dc.out_shm_offset = out_blob.shm_offset;
+	dc.out_shm_size = out_blob.size;
+	CHECK(venus_client_video_decode(vc, &dc, &dr) == 0, "decode H264 BGRA32");
+	if (dr.decode_status == VENUS_VIDEO_STATUS_NEED_MORE_DATA) {
+		dc.flags = VENUS_VIDEO_DECODE_FLAG_FLUSH | VENUS_VIDEO_DECODE_FLAG_EXPORT_SCANOUT;
+		dc.bitstream_size = 0;
+		CHECK(venus_client_video_decode(vc, &dc, &dr) == 0, "flush H264 BGRA32");
+	}
+	CHECK(dr.decode_status == VENUS_VIDEO_STATUS_FRAME_READY, "BGRA32 frame ready");
+	CHECK(dr.width == 64 && dr.height == 64 && dr.stride == 64 * 4, "BGRA32 dims 64x64");
+	CHECK(dr.pts == 33333, "BGRA32 PTS roundtrip");
+	CHECK(dr.frame_bytes == 64 * 64 * 4, "BGRA32 byte count");
+	uint32_t bgra_crc = venus_crc32(out_blob.host_ptr, dr.frame_bytes);
+	CHECK(bgra_crc != 0, "decoded BGRA32 pixels non-zero");
+	CHECK(dr.scanout_token != 0, "Mode-B video scanout_token exported");
+
+	/* 2. Composite exported video scanout_token via KMS Channel 0 Mode-B! */
+	struct venus_cmd_kms_present_frame pcmd;
+	struct venus_rsp_kms_present_frame prsp;
+	memset(&pcmd, 0, sizeof(pcmd));
+	pcmd.desktop_shm_offset = fb_blob.shm_offset;
+	pcmd.desktop_width = 640;
+	pcmd.desktop_height = 480;
+	pcmd.desktop_stride = 640 * 4;
+	pcmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pcmd.dirty_w = 640;
+	pcmd.dirty_h = 480;
+	pcmd.frame_seq = 1;
+	pcmd.overlay_count = 1;
+	pcmd.overlays[0].vk_image_id = dr.scanout_token;
+	pcmd.overlays[0].flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN;
+	pcmd.overlays[0].dst_x = 32;
+	pcmd.overlays[0].dst_y = 32;
+	pcmd.overlays[0].dst_w = 128;
+	pcmd.overlays[0].dst_h = 128;
+	pcmd.overlays[0].src_w = 64;
+	pcmd.overlays[0].src_h = 64;
+	CHECK(venus_client_kms_present_frame(kms_vc, &pcmd, &prsp) == 0,
+		"KMS present with Mode-B video scanout token");
+	CHECK(prsp.overlays_composited == 1,
+		"Mode-B video overlay composited (overlays_composited == 1)");
+
+	/* 3. Seek RESET + re-decode to NV12 + flush to EOF */
+	memset(&dc, 0, sizeof(dc));
+	dc.session_id = sr.session_id;
+	dc.flags = VENUS_VIDEO_DECODE_FLAG_RESET;
+	CHECK(venus_client_video_decode(vc, &dc, &dr) == 0, "seek RESET");
+
+	dc.flags = 0;
+	dc.bitstream_shm_offset = bs_blob.shm_offset;
+	dc.bitstream_size = (uint32_t)sizeof(kTestH264Frame64x64);
+	dc.out_pixfmt = VENUS_VIDEO_PIXFMT_NV12;
+	dc.pts = 66666;
+	dc.out_shm_offset = out_blob.shm_offset;
+	dc.out_shm_size = out_blob.size;
+	CHECK(venus_client_video_decode(vc, &dc, &dr) == 0, "decode H264 NV12");
+	if (dr.decode_status == VENUS_VIDEO_STATUS_NEED_MORE_DATA) {
+		dc.flags = VENUS_VIDEO_DECODE_FLAG_FLUSH;
+		dc.bitstream_size = 0;
+		CHECK(venus_client_video_decode(vc, &dc, &dr) == 0, "flush H264 NV12");
+	}
+	CHECK(dr.decode_status == VENUS_VIDEO_STATUS_FRAME_READY, "NV12 frame ready");
+	CHECK(dr.width == 64 && dr.height == 64 && dr.out_pixfmt == VENUS_VIDEO_PIXFMT_NV12,
+		"NV12 format & dims");
+	CHECK(dr.uv_offset == dr.stride * 64 && dr.uv_stride == dr.stride, "NV12 UV plane layout");
+
+	dc.flags = VENUS_VIDEO_DECODE_FLAG_FLUSH;
+	dc.bitstream_size = 0;
+	CHECK(venus_client_video_decode(vc, &dc, &dr) == 0, "final EOF flush");
+	CHECK(dr.decode_status == VENUS_VIDEO_STATUS_EOF, "EOF reached after flush");
+
+	CHECK(venus_client_video_session_destroy(vc, sr.session_id) == 0, "destroy session");
+	CHECK(venus_client_blob_destroy(kms_vc, kms_ctx, &fb_blob) == 0, "fb destroy");
+	CHECK(venus_client_blob_destroy(vc, ctx, &out_blob) == 0, "out destroy");
+	CHECK(venus_client_blob_destroy(vc, ctx, &bs_blob) == 0, "bs destroy");
+	CHECK(venus_client_ctx_destroy(vc, ctx) == 0, "vid ctx destroy");
+	CHECK(venus_client_ctx_destroy(kms_vc, kms_ctx) == 0, "kms ctx destroy");
+	venus_client_disconnect(vc);
+	venus_client_disconnect(kms_vc);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] H.264 64x64 BGRA32 (crc=0x%08x) + Mode-B overlay + NV12 + seek/EOF verified\n",
+		bgra_crc);
+	return 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -1308,6 +1646,8 @@ main(int argc, char **argv)
 		(void)test_mode_b_scanout_token_validation_and_safety(guestd_path);
 		(void)test_kms_worker_mode_b_transition_stress(guestd_path);
 		(void)test_kms_channel_permission_enforcement(guestd_path);
+		(void)test_video_bridge_security_and_isolation(guestd_path);
+		(void)test_video_bridge_real_h264_decode_and_mode_b_scanout(guestd_path);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}

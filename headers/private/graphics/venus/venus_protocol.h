@@ -194,6 +194,10 @@ enum venus_opcode {
 	VENUS_CMD_BLOB_SYNC		= 0x0013,
 	VENUS_CMD_BLOB_GET_MAP_INFO	= 0x0014,
 	VENUS_CMD_BLOB_EXPORT_SCANOUT	= 0x0015,
+	VENUS_CMD_VIDEO_QUERY_CAPS	= 0x0016,
+	VENUS_CMD_VIDEO_SESSION_CREATE	= 0x0017,
+	VENUS_CMD_VIDEO_DECODE		= 0x0018,
+	VENUS_CMD_VIDEO_SESSION_DESTROY	= 0x0019,
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -208,6 +212,9 @@ enum venus_opcode {
 	VENUS_RSP_POWER_STATE		= 0x8012,
 	VENUS_RSP_BLOB_GET_MAP_INFO	= 0x8014,
 	VENUS_RSP_BLOB_EXPORT_SCANOUT	= 0x8015,
+	VENUS_RSP_VIDEO_QUERY_CAPS	= 0x8016,
+	VENUS_RSP_VIDEO_SESSION_CREATE	= 0x8017,
+	VENUS_RSP_VIDEO_DECODE		= 0x8018,
 
 	VENUS_EVT_FENCE_SIGNAL		= 0x9001,
 	VENUS_EVT_GUEST_SHUTDOWN	= 0x9002,
@@ -448,6 +455,109 @@ struct venus_evt_fence_signal {
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_evt_fence_signal) == 16,
 	"venus_evt_fence_signal size mismatch");
+
+/* -------------------------------------------------------------------------- */
+/* Hardware Video Decode Bridge (VA-API in Guest -> RenkuOS Host)             */
+/* -------------------------------------------------------------------------- */
+
+enum venus_video_codec {
+	VENUS_VIDEO_CODEC_H264		= 1,
+	VENUS_VIDEO_CODEC_HEVC		= 2,
+	VENUS_VIDEO_CODEC_VP9		= 3,
+	VENUS_VIDEO_CODEC_AV1		= 4,
+	VENUS_VIDEO_CODEC_MPEG2		= 5,
+	VENUS_VIDEO_CODEC_VC1		= 6,
+};
+
+#define VENUS_VIDEO_CODEC_BIT(c)	(1U << (uint32_t)(c))
+
+enum venus_video_pixfmt {
+	VENUS_VIDEO_PIXFMT_NV12		= 1,	/* Y (w*h) + interleaved UV (w*h/2) */
+	VENUS_VIDEO_PIXFMT_BGRA32	= 2,	/* Packed BGRA8888 (Haiku B_RGB32) */
+};
+
+#define VENUS_VIDEO_DECODE_FLAG_FLUSH		(1U << 0) /* EOF drain */
+#define VENUS_VIDEO_DECODE_FLAG_RESET		(1U << 1) /* Seek flush/reset */
+#define VENUS_VIDEO_DECODE_FLAG_EXPORT_SCANOUT	(1U << 2) /* Export Mode-B token */
+
+enum venus_video_decode_status {
+	VENUS_VIDEO_STATUS_FRAME_READY		= 0,
+	VENUS_VIDEO_STATUS_NEED_MORE_DATA	= 1,
+	VENUS_VIDEO_STATUS_EOF			= 2,
+};
+
+#define VENUS_VIDEO_MAX_DIMENSION	8192U
+#define VENUS_VIDEO_MAX_EXTRADATA	65536U
+#define VENUS_VIDEO_MAX_PACKET_SIZE	(16U * 1024U * 1024U)
+
+struct venus_rsp_video_query_caps {
+	uint32_t hw_backend;	/* 0 = none/SW test, 1 = Linux VA-API */
+	uint32_t codec_mask;	/* Bitmask of VENUS_VIDEO_CODEC_BIT(...) */
+	uint32_t max_width;
+	uint32_t max_height;
+	uint32_t pixfmt_mask;	/* Bitmask of (1U << VENUS_VIDEO_PIXFMT_*) */
+	uint32_t flags;		/* Bit 0: Mode-B scanout export supported */
+	char driver_name[40];	/* VA-API vendor string (NUL-terminated) */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_video_query_caps) == 64,
+	"venus_rsp_video_query_caps size mismatch");
+
+struct venus_cmd_video_session_create {
+	uint32_t codec;			/* enum venus_video_codec */
+	uint32_t width;
+	uint32_t height;
+	uint32_t out_pixfmt;		/* enum venus_video_pixfmt */
+	uint64_t extradata_shm_offset;	/* Client BAR4 SHM offset (0 if none) */
+	uint32_t extradata_size;	/* Bytes (<= VENUS_VIDEO_MAX_EXTRADATA) */
+	uint32_t flags;			/* Reserved (0) */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_session_create) == 32,
+	"venus_cmd_video_session_create size mismatch");
+
+struct venus_rsp_video_session_create {
+	uint32_t session_id;
+	uint32_t hw_active;	/* 1 if hardware VA-API active, 0 if SW test */
+	uint32_t out_pixfmt;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_video_session_create) == 16,
+	"venus_rsp_video_session_create size mismatch");
+
+struct venus_cmd_video_decode {
+	uint32_t session_id;
+	uint32_t flags;			/* VENUS_VIDEO_DECODE_FLAG_* */
+	uint64_t bitstream_shm_offset;	/* Client BAR4 SHM offset */
+	uint32_t bitstream_size;	/* Bytes (0 allowed for FLUSH/RESET) */
+	uint32_t out_pixfmt;		/* 0 = session default, or override */
+	int64_t pts;			/* Presentation timestamp (microseconds) */
+	uint64_t out_shm_offset;	/* Client BAR4 SHM offset for decoded frame */
+	uint64_t out_shm_size;		/* Capacity of output SHM buffer in bytes */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_decode) == 48,
+	"venus_cmd_video_decode size mismatch");
+
+struct venus_rsp_video_decode {
+	uint32_t decode_status;		/* enum venus_video_decode_status */
+	uint32_t width;			/* Decoded frame width */
+	uint32_t height;		/* Decoded frame height */
+	uint32_t stride;		/* Y/BGRA row stride in bytes */
+	uint32_t uv_offset;		/* Byte offset to UV plane (NV12 only) */
+	uint32_t uv_stride;		/* UV row stride in bytes (NV12 only) */
+	uint32_t out_pixfmt;		/* enum venus_video_pixfmt */
+	uint32_t scanout_token;		/* Non-zero if EXPORT_SCANOUT succeeded */
+	int64_t pts;			/* Reordered output frame PTS */
+	uint32_t frame_bytes;		/* Total bytes written to out_shm_offset */
+	uint32_t interlaced;		/* 1 if interlaced frame */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_video_decode) == 48,
+	"venus_rsp_video_decode size mismatch");
+
+struct venus_cmd_video_session_destroy {
+	uint32_t session_id;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_session_destroy) == 8,
+	"venus_cmd_video_session_destroy size mismatch");
 
 /* -------------------------------------------------------------------------- */
 /* Host Control Socket Handshake (RenkuOS client <-> gpu_microvm / guestd)    */
