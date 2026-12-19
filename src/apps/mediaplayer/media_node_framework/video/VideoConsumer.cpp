@@ -24,6 +24,7 @@
 #include "ColorSpaceToString.h"
 #include "NodeManager.h"
 #include "VideoTarget.h"
+#include <graphics/venus/venus_video_overlay.h>
 
 
 // debugging
@@ -578,9 +579,16 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 	bigtime_t now = TimeSource()->Now();
 	if (RunMode() == B_OFFLINE
 		|| now < buffer->Header()->start_time + kMaxBufferLateness) {
+		renku_video_overlay_io overlayIo;
+		bool hasOverlay = renku_video_overlay_unpack_reserved(
+			buffer->Header()->u.raw_video._reserved_, &overlayIo) != 0;
+		bool skippedCpuCopy = hasOverlay
+			&& (overlayIo.out_flags
+				& RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY) != 0;
+
 		// Only display the buffer if it's not too late, or if we are
 		// in B_OFFLINE run-mode.
-		if (!fOurBuffers) {
+		if (!fOurBuffers && !skippedCpuCopy) {
 			memcpy(fBitmap[index]->Bits(), buffer->Data(),
 				fBitmap[index]->BitsLength());
 		}
@@ -590,7 +598,11 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 
 		fTargetLock.Lock();
 		if (fTarget) {
-			fTarget->SetBitmap(fBitmap[index]);
+			fTarget->SetBitmap(fBitmap[index], hasOverlay ? &overlayIo : NULL);
+			if (fManager != NULL) {
+				fManager->SetModeBVideoZeroCopyActive(
+					fTarget->IsModeBZeroCopyActive());
+			}
 			if (fOurBuffers) {
 				// recycle the previous but not the current buffer
 				if (fLastBufferIndex >= 0)
@@ -621,6 +633,8 @@ VideoConsumer::_UnsetTargetBuffer()
 {
 	fTargetLock.Lock();
 	if (fLastBufferIndex >= 0) {
+		if (fManager != NULL)
+			fManager->SetModeBVideoZeroCopyActive(false);
 		if (fTarget)
 			fTarget->SetBitmap(NULL);
 		if (fOurBuffers)

@@ -2269,6 +2269,7 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 
 					VkImage src_img = 0;
 					uint32_t src_img_w = 0, src_img_h = 0;
+					int src_img_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
 					if ((ov->flags & VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN) != 0) {
 						VkBuffer copy_vk_buf = 0;
@@ -2314,38 +2315,50 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						struct VkImageMemoryBarrier oimb;
 						memset(&oimb, 0, sizeof(oimb));
 						oimb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-						oimb.srcAccessMask = 0;
-						oimb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-						oimb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-						oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 						oimb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 						oimb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 						oimb.image = copy_vk_img;
 						oimb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 						oimb.subresourceRange.levelCount = 1;
 						oimb.subresourceRange.layerCount = 1;
-						vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-							VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
 
-						struct VkBufferImageCopy oreg;
-						memset(&oreg, 0, sizeof(oreg));
-						oreg.bufferOffset = copy_buf_off;
-						oreg.bufferRowLength = copy_row_pixels;
-						oreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-						oreg.imageSubresource.layerCount = 1;
-						oreg.imageExtent.width = copy_w;
-						oreg.imageExtent.height = copy_h;
-						oreg.imageExtent.depth = 1;
-						vk->CmdCopyBufferToImage(cb, copy_vk_buf,
-							copy_vk_img,
-							VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &oreg);
+						if (copy_vk_buf != 0) {
+							oimb.srcAccessMask = 0;
+							oimb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+							oimb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+							oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+							vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+								VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
 
-						oimb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-						oimb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-						oimb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-						oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-						vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-							VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
+							struct VkBufferImageCopy oreg;
+							memset(&oreg, 0, sizeof(oreg));
+							oreg.bufferOffset = copy_buf_off;
+							oreg.bufferRowLength = copy_row_pixels;
+							oreg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+							oreg.imageSubresource.layerCount = 1;
+							oreg.imageExtent.width = copy_w;
+							oreg.imageExtent.height = copy_h;
+							oreg.imageExtent.depth = 1;
+							vk->CmdCopyBufferToImage(cb, copy_vk_buf,
+								copy_vk_img,
+								VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &oreg);
+
+							oimb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+							oimb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+							oimb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+							oimb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+							vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+								VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
+						} else {
+							/* Zero-copy imported DMA-BUF VkImage from VA-API VPP */
+							oimb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+							oimb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+							oimb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+							oimb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+							vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+								VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &oimb);
+							src_img_layout = VK_IMAGE_LAYOUT_GENERAL;
+						}
 
 						src_img = copy_vk_img;
 						src_img_w = copy_w;
@@ -2408,7 +2421,7 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						(uint32_t)(dy1 - dy0) == (uint32_t)sy1)
 						? 0 /* VK_FILTER_NEAREST */ : 1 /* VK_FILTER_LINEAR */;
 					vk->CmdBlitImage(cb, src_img,
-						VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+						src_img_layout,
 						k->scanout_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 						1, &blit, ov_filter);
 					overlays_done++;

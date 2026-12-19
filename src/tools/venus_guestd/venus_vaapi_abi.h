@@ -18,7 +18,10 @@
 extern "C" {
 #endif
 
-#define VENUS_VAAPI_ABI_VERSION	1U
+#define VENUS_VAAPI_ABI_VERSION	2U
+
+#define VENUS_VAAPI_FRAME_FLAG_DMABUF	(1U << 0) /* export_slot/generation valid; fd>=0 on first export */
+#define VENUS_VAAPI_FRAME_FLAG_VPP	(1U << 1) /* converted on GPU via VAEntrypointVideoProc */
 
 struct venus_vaapi_caps {
 	uint32_t abi_version;
@@ -41,7 +44,20 @@ struct venus_vaapi_frame_info {
 	uint32_t frame_bytes;
 	int64_t pts;
 	uint32_t interlaced;
-	uint32_t reserved;
+	uint32_t frame_flags;	/* VENUS_VAAPI_FRAME_FLAG_* */
+	/* Optional zero-copy DMA-BUF export for Mode-B KMS overlay (ping-pong slot 0/1).
+	 * When (frame_flags & VENUS_VAAPI_FRAME_FLAG_DMABUF) != 0:
+	 *  - export_dmabuf_fd >= 0 on first export for (export_slot, export_generation);
+	 *    ownership of export_dmabuf_fd transfers to the caller (must import or close).
+	 *  - export_dmabuf_fd == -1 on subsequent frames reusing the same BO slot. */
+	int32_t export_dmabuf_fd;
+	uint32_t export_slot;
+	uint32_t export_generation;
+	uint32_t export_pitch;
+	uint32_t export_offset;
+	uint32_t export_drm_fourcc;
+	uint32_t export_size;
+	uint64_t export_modifier;
 };
 
 typedef void *(*venus_vaapi_init_fn)(const char *drm_render_node,

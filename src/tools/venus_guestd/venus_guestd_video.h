@@ -6,8 +6,9 @@
  * Guest-side hardware video decode dispatcher for venus_guestd.
  * Loads libvenus_vaapi.so dynamically via dlopen() so venus_guestd itself
  * remains zero-external-dep, enforces strict per-channel session isolation
- * and SHM bounds validation, and supports optional Mode-B zero-readback
- * scanout token export directly into the KMS compositor.
+ * and SHM bounds validation, and supports ping-pong Mode-B zero-readback
+ * scanout token export (via zero-copy DMA-BUF VkImage import when available,
+ * with staging fallback for software/llvmpipe TDD).
  */
 
 #ifndef _RENKU_VENUS_GUESTD_VIDEO_H_
@@ -17,6 +18,21 @@
 
 #define GUESTD_MAX_VIDEO_SESSIONS	16U
 #define GUESTD_MAX_VIDEO_PER_CHAN	4U
+#define GUESTD_VIDEO_SCANOUT_SLOTS	2U
+
+struct guest_video_scanout_slot {
+	uint32_t token;
+	uint32_t generation;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	bool is_dmabuf;
+	VkBuffer vk_buf;
+	VkDeviceMemory vk_buf_mem;
+	void *vk_buf_ptr;
+	VkImage vk_img;
+	VkDeviceMemory vk_img_mem;
+};
 
 struct guest_video_session {
 	bool in_use;
@@ -26,16 +42,9 @@ struct guest_video_session {
 	uint32_t default_pixfmt;
 	uint32_t hw_active;
 	void *impl;
-	/* Optional Mode-B scanout export state (synchronized via g->vk_lock) */
-	uint32_t scanout_token;
-	uint32_t scanout_w;
-	uint32_t scanout_h;
-	uint32_t scanout_stride;
-	VkBuffer scanout_vk_buf;
-	VkDeviceMemory scanout_vk_mem;
-	void *scanout_vk_ptr;
-	VkImage scanout_vk_img;
-	VkDeviceMemory scanout_vk_img_mem;
+	uint32_t staging_next_slot;
+	bool dmabuf_import_failed;
+	struct guest_video_scanout_slot slots[GUESTD_VIDEO_SCANOUT_SLOTS];
 };
 
 struct guest_video_state {
@@ -59,8 +68,10 @@ guestd_video_token_in_use(struct guestd_state *g, uint32_t tok)
 	if (g->video == NULL || tok == 0)
 		return false;
 	for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
-		if (g->video->sessions[i].scanout_token == tok)
-			return true;
+		for (size_t j = 0; j < GUESTD_VIDEO_SCANOUT_SLOTS; j++) {
+			if (g->video->sessions[i].slots[j].token == tok)
+				return true;
+		}
 	}
 	return false;
 }
@@ -122,56 +133,233 @@ guestd_video_init(struct guestd_state *g)
 	}
 	if (v->caps.hw_backend != 0)
 		g->vk_has_video_decode = true;
-	fprintf(stderr, "venus_guestd: video bridge active (backend=%u driver='%s' codecs=0x%x)\n",
-		v->caps.hw_backend, v->caps.driver_name, v->caps.codec_mask);
+	fprintf(stderr, "venus_guestd: video bridge active (backend=%u driver='%s' codecs=0x%x drm_mod=%d)\n",
+		v->caps.hw_backend, v->caps.driver_name, v->caps.codec_mask,
+		g->vk_has_drm_modifier ? 1 : 0);
 	return true;
 }
 
 static void
-guestd_video_release_scanout_vk(struct guestd_state *g,
-	struct guest_video_session *s, bool clear_token)
+guestd_video_release_scanout_slot(struct guestd_state *g,
+	struct guest_video_scanout_slot *sl, bool clear_token)
 {
-	if (s == NULL)
+	if (sl == NULL)
 		return;
-	bool has_vk = (s->scanout_vk_buf != 0 || s->scanout_vk_mem != 0 ||
-		s->scanout_vk_img != 0 || s->scanout_vk_img_mem != 0);
+	bool has_vk = (sl->vk_buf != 0 || sl->vk_buf_mem != 0 ||
+		sl->vk_img != 0 || sl->vk_img_mem != 0);
 	if (!has_vk && !clear_token)
 		return;
 
 	guestd_kms_worker_wait_idle(g);
 	pthread_mutex_lock(&g->vk_lock);
 	if (clear_token)
-		s->scanout_token = 0;
-	s->scanout_w = 0;
-	s->scanout_h = 0;
-	s->scanout_stride = 0;
+		sl->token = 0;
+	sl->generation = 0;
+	sl->width = 0;
+	sl->height = 0;
+	sl->stride = 0;
+	sl->is_dmabuf = false;
 	if (g->vk_ready && has_vk) {
 		(void)guestd_vk_drain_in_flight(g);
-		if (s->scanout_vk_ptr != NULL && s->scanout_vk_mem != 0) {
-			g->vk.UnmapMemory(g->vk_device, s->scanout_vk_mem);
-			s->scanout_vk_ptr = NULL;
+		if (sl->vk_buf_ptr != NULL && sl->vk_buf_mem != 0) {
+			g->vk.UnmapMemory(g->vk_device, sl->vk_buf_mem);
+			sl->vk_buf_ptr = NULL;
 		}
-		if (s->scanout_vk_buf != 0) {
-			g->vk.DestroyBuffer(g->vk_device, s->scanout_vk_buf, NULL);
-			s->scanout_vk_buf = 0;
+		if (sl->vk_buf != 0) {
+			g->vk.DestroyBuffer(g->vk_device, sl->vk_buf, NULL);
+			sl->vk_buf = 0;
 		}
-		if (s->scanout_vk_mem != 0) {
-			g->vk.FreeMemory(g->vk_device, s->scanout_vk_mem, NULL);
-			s->scanout_vk_mem = 0;
+		if (sl->vk_buf_mem != 0) {
+			g->vk.FreeMemory(g->vk_device, sl->vk_buf_mem, NULL);
+			sl->vk_buf_mem = 0;
 		}
-		if (s->scanout_vk_img != 0) {
-			g->vk.DestroyImage(g->vk_device, s->scanout_vk_img, NULL);
-			s->scanout_vk_img = 0;
+		if (sl->vk_img != 0) {
+			g->vk.DestroyImage(g->vk_device, sl->vk_img, NULL);
+			sl->vk_img = 0;
 		}
-		if (s->scanout_vk_img_mem != 0) {
-			g->vk.FreeMemory(g->vk_device, s->scanout_vk_img_mem, NULL);
-			s->scanout_vk_img_mem = 0;
+		if (sl->vk_img_mem != 0) {
+			g->vk.FreeMemory(g->vk_device, sl->vk_img_mem, NULL);
+			sl->vk_img_mem = 0;
 		}
 	}
 	pthread_mutex_unlock(&g->vk_lock);
 }
 
-static bool
+static void
+guestd_video_release_all_scanouts(struct guestd_state *g,
+	struct guest_video_session *s, bool clear_token)
+{
+	if (s == NULL)
+		return;
+	for (size_t i = 0; i < GUESTD_VIDEO_SCANOUT_SLOTS; i++)
+		guestd_video_release_scanout_slot(g, &s->slots[i], clear_token);
+}
+
+static uint32_t
+guestd_video_update_scanout_dmabuf(struct guestd_state *g,
+	struct guest_video_session *s, struct venus_vaapi_frame_info *info)
+{
+	int fd = info->export_dmabuf_fd;
+	info->export_dmabuf_fd = -1;
+
+	if (s->dmabuf_import_failed || !g->vk_ready || !g->vk_has_drm_modifier ||
+	    g->vk.GetMemoryFdPropertiesKHR == NULL || g->vk.CmdBlitImage == NULL ||
+	    info->export_slot >= GUESTD_VIDEO_SCANOUT_SLOTS ||
+	    info->width == 0 || info->height == 0 ||
+	    info->width > VENUS_VIDEO_MAX_DIMENSION ||
+	    info->height > VENUS_VIDEO_MAX_DIMENSION) {
+		if (fd >= 0)
+			close(fd);
+		return 0;
+	}
+
+	struct guest_video_scanout_slot *sl = &s->slots[info->export_slot];
+
+	/* Fast path: reuse already-imported DMA-BUF VkImage for this ping-pong slot */
+	if (fd < 0) {
+		if (sl->is_dmabuf && sl->token != 0 && sl->vk_img != 0 &&
+		    sl->generation == info->export_generation &&
+		    sl->width == info->width && sl->height == info->height)
+			return sl->token;
+		return 0;
+	}
+
+	/* First-time import for this (slot, generation): validate plane layout */
+	uint64_t plane_bytes = (uint64_t)info->export_pitch * (uint64_t)info->height;
+	if (info->export_pitch < info->width * 4U ||
+	    plane_bytes > 256ULL * 1024ULL * 1024ULL ||
+	    (info->export_size != 0 &&
+	     ((uint64_t)info->export_offset > (uint64_t)info->export_size ||
+	      plane_bytes > (uint64_t)info->export_size - (uint64_t)info->export_offset))) {
+		close(fd);
+		s->dmabuf_import_failed = true;
+		return 0;
+	}
+
+	guestd_video_release_scanout_slot(g, sl, false);
+
+	struct vk_funcs *vk = &g->vk;
+	VkImage vk_img = 0;
+	VkDeviceMemory vk_img_mem = 0;
+
+	struct VkSubresourceLayout plane_layout;
+	memset(&plane_layout, 0, sizeof(plane_layout));
+	plane_layout.offset = info->export_offset;
+	plane_layout.size = 0;
+	plane_layout.rowPitch = info->export_pitch;
+
+	struct VkImageDrmFormatModifierExplicitCreateInfoEXT mod_ci;
+	memset(&mod_ci, 0, sizeof(mod_ci));
+	mod_ci.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+	mod_ci.drmFormatModifier = info->export_modifier;
+	mod_ci.drmFormatModifierPlaneCount = 1U;
+	mod_ci.pPlaneLayouts = &plane_layout;
+
+	struct VkExternalMemoryImageCreateInfo emi;
+	memset(&emi, 0, sizeof(emi));
+	emi.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+	emi.pNext = &mod_ci;
+	emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+	struct VkImageCreateInfo ici;
+	memset(&ici, 0, sizeof(ici));
+	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	ici.pNext = &emi;
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = VK_FORMAT_B8G8R8A8_UNORM;
+	ici.extent.width = info->width;
+	ici.extent.height = info->height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vk->CreateImage(g->vk_device, &ici, NULL, &vk_img) != VK_SUCCESS)
+		goto fail;
+
+	struct VkMemoryRequirements imr;
+	memset(&imr, 0, sizeof(imr));
+	vk->GetImageMemoryRequirements(g->vk_device, vk_img, &imr);
+
+	struct VkMemoryFdPropertiesKHR fd_props;
+	memset(&fd_props, 0, sizeof(fd_props));
+	fd_props.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR;
+	if (vk->GetMemoryFdPropertiesKHR(g->vk_device,
+	    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props) != VK_SUCCESS)
+		goto fail;
+
+	uint32_t combined_bits = imr.memoryTypeBits & fd_props.memoryTypeBits;
+	uint32_t imt = vk_find_memory_type(&g->vk_mem_props, combined_bits,
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (imt == UINT32_MAX)
+		imt = vk_find_memory_type(&g->vk_mem_props, combined_bits, 0);
+	if (imt == UINT32_MAX)
+		goto fail;
+
+	struct VkMemoryDedicatedAllocateInfo ded;
+	memset(&ded, 0, sizeof(ded));
+	ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+	ded.image = vk_img;
+
+	struct VkImportMemoryFdInfoKHR imp;
+	memset(&imp, 0, sizeof(imp));
+	imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+	imp.pNext = &ded;
+	imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	imp.fd = fd;
+
+	VkDeviceSize alloc_size = imr.size;
+	if (info->export_size != 0 && (VkDeviceSize)info->export_size > alloc_size)
+		alloc_size = (VkDeviceSize)info->export_size;
+
+	struct VkMemoryAllocateInfo mai;
+	memset(&mai, 0, sizeof(mai));
+	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	mai.pNext = &imp;
+	mai.allocationSize = alloc_size;
+	mai.memoryTypeIndex = imt;
+
+	if (vk->AllocateMemory(g->vk_device, &mai, NULL, &vk_img_mem) != VK_SUCCESS)
+		goto fail;
+	/* Per Vulkan spec, successful AllocateMemory takes ownership of fd. */
+	fd = -1;
+
+	if (vk->BindImageMemory(g->vk_device, vk_img, vk_img_mem, 0) != VK_SUCCESS)
+		goto fail;
+
+	pthread_mutex_lock(&g->vk_lock);
+	if (sl->token == 0)
+		sl->token = guestd_alloc_scanout_token(g);
+	if (sl->token == 0) {
+		pthread_mutex_unlock(&g->vk_lock);
+		goto fail;
+	}
+	sl->generation = info->export_generation;
+	sl->width = info->width;
+	sl->height = info->height;
+	sl->stride = info->export_pitch;
+	sl->is_dmabuf = true;
+	sl->vk_img = vk_img;
+	sl->vk_img_mem = vk_img_mem;
+	uint32_t out_tok = sl->token;
+	pthread_mutex_unlock(&g->vk_lock);
+	return out_tok;
+
+fail:
+	if (fd >= 0)
+		close(fd);
+	if (vk_img != 0)
+		vk->DestroyImage(g->vk_device, vk_img, NULL);
+	if (vk_img_mem != 0)
+		vk->FreeMemory(g->vk_device, vk_img_mem, NULL);
+	s->dmabuf_import_failed = true;
+	return 0;
+}
+
+static uint32_t
 guestd_video_update_scanout_vk(struct guestd_state *g,
 	struct guest_video_session *s, const uint8_t *bgra_src,
 	uint32_t width, uint32_t height, uint32_t stride)
@@ -180,11 +368,14 @@ guestd_video_update_scanout_vk(struct guestd_state *g,
 	    g->vk.CmdBlitImage == NULL || bgra_src == NULL ||
 	    width == 0 || height == 0 || width > VENUS_VIDEO_MAX_DIMENSION ||
 	    height > VENUS_VIDEO_MAX_DIMENSION || stride < width * 4U)
-		return false;
+		return 0;
 
-	if (s->scanout_vk_buf == 0 || s->scanout_vk_img == 0 ||
-	    s->scanout_w != width || s->scanout_h != height) {
-		guestd_video_release_scanout_vk(g, s, false);
+	uint32_t idx = s->staging_next_slot % GUESTD_VIDEO_SCANOUT_SLOTS;
+	struct guest_video_scanout_slot *sl = &s->slots[idx];
+
+	if (sl->is_dmabuf || sl->vk_buf == 0 || sl->vk_img == 0 ||
+	    sl->width != width || sl->height != height) {
+		guestd_video_release_scanout_slot(g, sl, false);
 
 		struct vk_funcs *vk = &g->vk;
 		VkImage vk_img = 0;
@@ -257,20 +448,21 @@ guestd_video_update_scanout_vk(struct guestd_state *g,
 			goto fail;
 
 		pthread_mutex_lock(&g->vk_lock);
-		if (s->scanout_token == 0)
-			s->scanout_token = guestd_alloc_scanout_token(g);
-		if (s->scanout_token == 0) {
+		if (sl->token == 0)
+			sl->token = guestd_alloc_scanout_token(g);
+		if (sl->token == 0) {
 			pthread_mutex_unlock(&g->vk_lock);
 			goto fail;
 		}
-		s->scanout_vk_img = vk_img;
-		s->scanout_vk_img_mem = vk_img_mem;
-		s->scanout_vk_buf = vk_buf;
-		s->scanout_vk_mem = vk_buf_mem;
-		s->scanout_vk_ptr = vk_ptr;
-		s->scanout_w = width;
-		s->scanout_h = height;
-		s->scanout_stride = width * 4U;
+		sl->is_dmabuf = false;
+		sl->vk_img = vk_img;
+		sl->vk_img_mem = vk_img_mem;
+		sl->vk_buf = vk_buf;
+		sl->vk_buf_mem = vk_buf_mem;
+		sl->vk_buf_ptr = vk_ptr;
+		sl->width = width;
+		sl->height = height;
+		sl->stride = width * 4U;
 		pthread_mutex_unlock(&g->vk_lock);
 		goto copy_pixels;
 
@@ -285,20 +477,22 @@ guestd_video_update_scanout_vk(struct guestd_state *g,
 			vk->DestroyImage(g->vk_device, vk_img, NULL);
 		if (vk_img_mem != 0)
 			vk->FreeMemory(g->vk_device, vk_img_mem, NULL);
-		return false;
+		return 0;
 	}
 
 copy_pixels:
 	pthread_mutex_lock(&g->vk_lock);
 	(void)guestd_vk_drain_in_flight(g);
-	if (s->scanout_vk_ptr != NULL) {
+	if (sl->vk_buf_ptr != NULL) {
 		size_t rb = (size_t)width * 4U;
-		uint8_t *dp = (uint8_t *)s->scanout_vk_ptr;
+		uint8_t *dp = (uint8_t *)sl->vk_buf_ptr;
 		for (uint32_t y = 0; y < height; y++)
 			memcpy(dp + (size_t)y * rb, bgra_src + (size_t)y * stride, rb);
 	}
+	uint32_t out_tok = sl->token;
 	pthread_mutex_unlock(&g->vk_lock);
-	return s->scanout_token != 0;
+	s->staging_next_slot = (idx + 1U) % GUESTD_VIDEO_SCANOUT_SLOTS;
+	return out_tok;
 }
 
 static bool
@@ -311,15 +505,18 @@ guestd_video_find_scanout(struct guestd_state *g, uint32_t scanout_token,
 		return false;
 	for (size_t i = 0; i < GUESTD_MAX_VIDEO_SESSIONS; i++) {
 		struct guest_video_session *s = &g->video->sessions[i];
-		if (s->scanout_token == scanout_token &&
-		    s->scanout_vk_buf != 0 && s->scanout_vk_img != 0 &&
-		    s->scanout_w > 0 && s->scanout_h > 0) {
-			*out_buf = s->scanout_vk_buf;
-			*out_img = s->scanout_vk_img;
-			*out_w = s->scanout_w;
-			*out_h = s->scanout_h;
-			*out_stride = s->scanout_stride;
-			return true;
+		for (size_t j = 0; j < GUESTD_VIDEO_SCANOUT_SLOTS; j++) {
+			struct guest_video_scanout_slot *sl = &s->slots[j];
+			if (sl->token == scanout_token &&
+			    sl->vk_img != 0 && sl->width > 0 && sl->height > 0 &&
+			    (sl->is_dmabuf || sl->vk_buf != 0)) {
+				*out_buf = sl->is_dmabuf ? 0 : sl->vk_buf;
+				*out_img = sl->vk_img;
+				*out_w = sl->width;
+				*out_h = sl->height;
+				*out_stride = sl->stride;
+				return true;
+			}
 		}
 	}
 	return false;
@@ -331,7 +528,7 @@ guestd_video_destroy_session_entry(struct guestd_state *g,
 {
 	if (s == NULL || !s->in_use)
 		return;
-	guestd_video_release_scanout_vk(g, s, true);
+	guestd_video_release_all_scanouts(g, s, true);
 	if (s->impl != NULL && g->video != NULL && g->video->session_destroy != NULL) {
 		g->video->session_destroy(g->video->ctx, s->impl);
 		s->impl = NULL;
@@ -342,6 +539,8 @@ guestd_video_destroy_session_entry(struct guestd_state *g,
 	s->codec = 0;
 	s->default_pixfmt = 0;
 	s->hw_active = 0;
+	s->staging_next_slot = 0;
+	s->dmabuf_import_failed = false;
 }
 
 static void
@@ -393,7 +592,8 @@ guestd_handle_video_query_caps(struct guestd_state *g,
 		rsp.max_width = g->video->caps.max_width;
 		rsp.max_height = g->video->caps.max_height;
 		rsp.pixfmt_mask = g->video->caps.pixfmt_mask;
-		rsp.flags = g->vk_ready ? 1U : 0U;
+		rsp.flags = (g->vk_ready ? 1U : 0U)
+			| (g->vk_has_drm_modifier ? 2U : 0U);
 		snprintf(rsp.driver_name, sizeof(rsp.driver_name), "%s",
 			g->video->caps.driver_name);
 	}
@@ -579,22 +779,33 @@ guestd_handle_video_decode(struct guestd_state *g,
 	uint8_t *out_ptr = NULL;
 	size_t out_cap = 0;
 	if ((cmd.flags & VENUS_VIDEO_DECODE_FLAG_RESET) == 0) {
-		if (cmd.out_shm_size == 0 ||
-		    !guestd_shm_range_valid_ch(g, g->active_ch,
-		        cmd.out_shm_offset, cmd.out_shm_size)) {
-			rsp_hdr.status = VENUS_ERR_INVALID;
-			guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
-			return;
+		if (cmd.out_shm_size == 0) {
+			/* Zero-SHM Mode-B decode is only valid with EXPORT_SCANOUT */
+			if (!want_scanout || !g->vk_has_drm_modifier || s->dmabuf_import_failed) {
+				rsp_hdr.status = want_scanout ? VENUS_ERR_NOTSUP : VENUS_ERR_INVALID;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				return;
+			}
+		} else {
+			if (!guestd_shm_range_valid_ch(g, g->active_ch,
+			    cmd.out_shm_offset, cmd.out_shm_size)) {
+				rsp_hdr.status = VENUS_ERR_INVALID;
+				guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+				return;
+			}
+			out_ptr = g->shm_base + cmd.out_shm_offset;
+			out_cap = (size_t)cmd.out_shm_size;
 		}
-		out_ptr = g->shm_base + cmd.out_shm_offset;
-		out_cap = (size_t)cmd.out_shm_size;
 	}
 
 	struct venus_vaapi_frame_info info;
 	memset(&info, 0, sizeof(info));
+	info.export_dmabuf_fd = -1;
 	int rc = g->video->session_decode(g->video->ctx, s->impl, pkt_ptr,
 		cmd.bitstream_size, cmd.pts, cmd.flags, pixfmt, out_ptr, out_cap, &info);
 	if (rc != 0) {
+		if (info.export_dmabuf_fd >= 0)
+			close(info.export_dmabuf_fd);
 		rsp_hdr.status = rc;
 		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
 		return;
@@ -612,10 +823,25 @@ guestd_handle_video_decode(struct guestd_state *g,
 	rsp.interlaced = info.interlaced;
 
 	if (want_scanout && info.decode_status == VENUS_VIDEO_STATUS_FRAME_READY &&
-	    info.out_pixfmt == VENUS_VIDEO_PIXFMT_BGRA32 && out_ptr != NULL) {
-		if (guestd_video_update_scanout_vk(g, s, out_ptr,
-		    info.width, info.height, info.stride))
-			rsp.scanout_token = s->scanout_token;
+	    info.out_pixfmt == VENUS_VIDEO_PIXFMT_BGRA32) {
+		if ((info.frame_flags & VENUS_VAAPI_FRAME_FLAG_DMABUF) != 0)
+			rsp.scanout_token = guestd_video_update_scanout_dmabuf(g, s, &info);
+		if (rsp.scanout_token == 0 && out_ptr != NULL) {
+			rsp.scanout_token = guestd_video_update_scanout_vk(g, s, out_ptr,
+				info.width, info.height, info.stride);
+		}
+	}
+
+	if (info.export_dmabuf_fd >= 0)
+		close(info.export_dmabuf_fd);
+
+	if (want_scanout && out_ptr == NULL &&
+	    info.decode_status == VENUS_VIDEO_STATUS_FRAME_READY &&
+	    rsp.scanout_token == 0) {
+		/* Packet was already consumed; signal IO error so host disables zero-copy without re-feeding */
+		rsp_hdr.status = VENUS_ERR_IO;
+		guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+		return;
 	}
 
 	guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));

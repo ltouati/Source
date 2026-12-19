@@ -103,6 +103,7 @@ typedef uint64_t VkPipelineCache;
 #define VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR		1000074000
 #define VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR		1000074001
 #define VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO	1000127001
+#define VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT	1000158004
 #define VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT	1000178000
 #define VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT	1000178001
 #define VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT	0x00000080U
@@ -117,6 +118,7 @@ typedef uint64_t VkPipelineCache;
 #define VK_IMAGE_VIEW_TYPE_2D			1
 #define VK_IMAGE_TILING_OPTIMAL			0
 #define VK_IMAGE_TILING_LINEAR			1
+#define VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT	1000158000
 #define VK_IMAGE_USAGE_TRANSFER_SRC_BIT		0x00000001U
 #define VK_IMAGE_USAGE_TRANSFER_DST_BIT		0x00000002U
 #define VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT	0x00000010U
@@ -147,6 +149,7 @@ typedef uint64_t VkPipelineCache;
 #define VK_ACCESS_TRANSFER_READ_BIT		0x00000800U
 #define VK_ACCESS_TRANSFER_WRITE_BIT		0x00001000U
 #define VK_ACCESS_HOST_READ_BIT			0x00002000U
+#define VK_ACCESS_MEMORY_WRITE_BIT		0x00010000U
 #define VK_QUEUE_FAMILY_IGNORED			(~0U)
 #define VK_ATTACHMENT_LOAD_OP_CLEAR		1
 #define VK_ATTACHMENT_LOAD_OP_DONT_CARE		2
@@ -360,6 +363,14 @@ struct VkSubresourceLayout {
 	VkDeviceSize rowPitch;
 	VkDeviceSize arrayPitch;
 	VkDeviceSize depthPitch;
+};
+
+struct VkImageDrmFormatModifierExplicitCreateInfoEXT {
+	int sType;
+	const void *pNext;
+	uint64_t drmFormatModifier;
+	uint32_t drmFormatModifierPlaneCount;
+	const struct VkSubresourceLayout *pPlaneLayouts;
 };
 
 struct VkImageSubresourceRange {
@@ -1169,6 +1180,7 @@ struct guestd_state {
 	uint32_t vk_queue_flags;
 	bool vk_has_ext_mem_host;
 	bool vk_has_dmabuf_export;
+	bool vk_has_drm_modifier;
 	bool vk_has_video_decode;
 	bool vk_is_hw_gpu;
 	uint32_t next_scanout_token;
@@ -1551,12 +1563,18 @@ guestd_init_vulkan(struct guestd_state *g)
 	/* Probe optional zero-copy, DMA-BUF export, and Vulkan Video extensions */
 	g->vk_has_ext_mem_host = false;
 	g->vk_has_dmabuf_export = false;
+	g->vk_has_drm_modifier = false;
 	g->vk_has_video_decode = false;
 	bool has_ext_mem = false;
 	bool has_ext_mem_fd = false;
 	bool has_ext_mem_dmabuf = false;
 	bool has_get_mem_req2 = false;
 	bool has_dedicated_alloc = false;
+	bool has_drm_modifier = false;
+	bool has_img_fmt_list = false;
+	bool has_bind_mem2 = false;
+	bool has_ycbcr_conv = false;
+	bool has_maint1 = false;
 	if (vk->EnumerateDeviceExtensionProperties != NULL) {
 		uint32_t ext_cnt = 0;
 		if (vk->EnumerateDeviceExtensionProperties(g->vk_phys, NULL, &ext_cnt, NULL) == VK_SUCCESS &&
@@ -1578,6 +1596,16 @@ guestd_init_vulkan(struct guestd_state *g)
 							has_get_mem_req2 = true;
 						else if (strcmp(exts[e].extensionName, "VK_KHR_dedicated_allocation") == 0)
 							has_dedicated_alloc = true;
+						else if (strcmp(exts[e].extensionName, "VK_EXT_image_drm_format_modifier") == 0)
+							has_drm_modifier = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_image_format_list") == 0)
+							has_img_fmt_list = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_bind_memory2") == 0)
+							has_bind_mem2 = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_sampler_ycbcr_conversion") == 0)
+							has_ycbcr_conv = true;
+						else if (strcmp(exts[e].extensionName, "VK_KHR_maintenance1") == 0)
+							has_maint1 = true;
 						else if (strcmp(exts[e].extensionName, "VK_KHR_video_decode_queue") == 0)
 							g->vk_has_video_decode = true;
 					}
@@ -1588,6 +1616,7 @@ guestd_init_vulkan(struct guestd_state *g)
 	}
 	bool want_dmabuf = g->vk_is_hw_gpu && has_ext_mem_fd && has_ext_mem_dmabuf
 		&& vk->GetImageSubresourceLayout != NULL && vk->CmdBlitImage != NULL;
+	bool want_drm_modifier = want_dmabuf && has_drm_modifier;
 
 	uint32_t qcount = 0;
 	vk->GetPhysicalDeviceQueueFamilyProperties(g->vk_phys, &qcount, NULL);
@@ -1618,7 +1647,7 @@ guestd_init_vulkan(struct guestd_state *g)
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 
-	const char *dev_exts[8];
+	const char *dev_exts[16];
 	uint32_t dev_ext_count = 0;
 	if (g->vk_has_ext_mem_host)
 		dev_exts[dev_ext_count++] = "VK_EXT_external_memory_host";
@@ -1632,6 +1661,18 @@ guestd_init_vulkan(struct guestd_state *g)
 		if (has_dedicated_alloc)
 			dev_exts[dev_ext_count++] = "VK_KHR_dedicated_allocation";
 	}
+	uint32_t base_dmabuf_ext_count = dev_ext_count;
+	if (want_drm_modifier) {
+		if (has_img_fmt_list)
+			dev_exts[dev_ext_count++] = "VK_KHR_image_format_list";
+		if (has_bind_mem2)
+			dev_exts[dev_ext_count++] = "VK_KHR_bind_memory2";
+		if (has_ycbcr_conv)
+			dev_exts[dev_ext_count++] = "VK_KHR_sampler_ycbcr_conversion";
+		if (has_maint1)
+			dev_exts[dev_ext_count++] = "VK_KHR_maintenance1";
+		dev_exts[dev_ext_count++] = "VK_EXT_image_drm_format_modifier";
+	}
 
 	struct VkDeviceCreateInfo dci;
 	memset(&dci, 0, sizeof(dci));
@@ -1642,17 +1683,25 @@ guestd_init_vulkan(struct guestd_state *g)
 	dci.ppEnabledExtensionNames = dev_ext_count ? dev_exts : NULL;
 
 	if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS) {
-		if (dev_ext_count > 0) {
+		bool created = false;
+		if (want_drm_modifier) {
+			/* Retry with base DMA-BUF extensions (without DRM format modifier) */
+			want_drm_modifier = false;
+			dci.enabledExtensionCount = base_dmabuf_ext_count;
+			dci.ppEnabledExtensionNames = base_dmabuf_ext_count ? dev_exts : NULL;
+			created = (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) == VK_SUCCESS);
+		}
+		if (!created && dev_ext_count > 0) {
 			/* Retry without optional external-memory extensions */
 			g->vk_has_ext_mem_host = false;
 			want_dmabuf = false;
+			want_drm_modifier = false;
 			dci.enabledExtensionCount = 0;
 			dci.ppEnabledExtensionNames = NULL;
-			if (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) != VK_SUCCESS)
-				goto fail;
-		} else {
-			goto fail;
+			created = (vk->CreateDevice(g->vk_phys, &dci, NULL, &g->vk_device) == VK_SUCCESS);
 		}
+		if (!created)
+			goto fail;
 	}
 
 	if (g->vk_has_ext_mem_host && vk->GetDeviceProcAddr != NULL) {
@@ -1672,6 +1721,8 @@ guestd_init_vulkan(struct guestd_state *g)
 			vk->GetDeviceProcAddr(g->vk_device, "vkGetMemoryFdPropertiesKHR");
 		if (vk->GetMemoryFdKHR != NULL)
 			g->vk_has_dmabuf_export = true;
+		if (want_drm_modifier && vk->GetMemoryFdPropertiesKHR != NULL)
+			g->vk_has_drm_modifier = true;
 	}
 
 	vk->GetDeviceQueue(g->vk_device, g->vk_queue_family, 0, &g->vk_queue);

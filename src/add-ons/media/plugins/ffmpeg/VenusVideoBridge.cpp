@@ -93,7 +93,8 @@ VenusVideoBridge::VenusVideoBridge()
 	fCtxId(0),
 	fSessionId(0),
 	fBitstreamBlob(NULL),
-	fOutputBlob(NULL)
+	fOutputBlob(NULL),
+	fSupportsZeroCopyScanout(false)
 {
 	fDriverName[0] = '\0';
 }
@@ -169,6 +170,7 @@ VenusVideoBridge::Create(AVCodecID codecId, int width, int height,
 		return NULL;
 	}
 	bridge->fClient = client;
+	bridge->fSupportsZeroCopyScanout = ((caps.flags & 2U) != 0);
 	snprintf(bridge->fDriverName, sizeof(bridge->fDriverName), "%s",
 		caps.driver_name);
 
@@ -219,8 +221,9 @@ VenusVideoBridge::Create(AVCodecID codecId, int width, int height,
 	}
 
 	bridge->fSessionId = rsp.session_id;
-	fprintf(stderr, "AVCodecDecoder: Reverse Venus VA-API active (%s, %dx%d)\n",
-		bridge->fDriverName, width, height);
+	fprintf(stderr, "AVCodecDecoder: Reverse Venus VA-API active (%s, %dx%d, dmabuf_zc=%d)\n",
+		bridge->fDriverName, width, height,
+		bridge->fSupportsZeroCopyScanout ? 1 : 0);
 	return bridge;
 }
 
@@ -289,18 +292,25 @@ VenusVideoBridge::_EnsureOutputCapacity(size_t needed)
 void
 VenusVideoBridge::_FillAVFrame(AVFrame* outFrame, uint32 width, uint32 height,
 	uint32 stride, uint32 uvOffset, uint32 uvStride, uint32 outPixfmt,
-	int64_t pts, uint32 interlaced) const
+	int64_t pts, uint32 interlaced, bool zeroCopy) const
 {
-	struct venus_blob* outBlob
-		= static_cast<struct venus_blob*>(fOutputBlob);
-	uint8_t* base = static_cast<uint8_t*>(outBlob->host_ptr);
-
 	av_frame_unref(outFrame);
 	outFrame->width = (int)width;
 	outFrame->height = (int)height;
 	outFrame->pts = pts;
 	outFrame->best_effort_timestamp = pts;
 	outFrame->flags = (interlaced != 0) ? AV_FRAME_FLAG_INTERLACED : 0;
+
+	if (zeroCopy) {
+		outFrame->format = AV_PIX_FMT_BGRA;
+		outFrame->data[0] = NULL;
+		outFrame->linesize[0] = 0;
+		return;
+	}
+
+	struct venus_blob* outBlob
+		= static_cast<struct venus_blob*>(fOutputBlob);
+	uint8_t* base = static_cast<uint8_t*>(outBlob->host_ptr);
 
 	if (outPixfmt == VENUS_VIDEO_PIXFMT_BGRA32) {
 		outFrame->format = AV_PIX_FMT_BGRA;
@@ -317,9 +327,14 @@ VenusVideoBridge::_FillAVFrame(AVFrame* outFrame, uint32 width, uint32 height,
 
 status_t
 VenusVideoBridge::DecodePacket(const uint8_t* data, size_t size, int64_t pts,
-	bool wantBgra32, AVFrame* outFrame, bool* outFrameReady)
+	bool wantBgra32, bool exportScanout, bool skipCpuCopy, AVFrame* outFrame,
+	bool* outFrameReady, uint32* outScanoutToken, bool* outSkippedCpuCopy)
 {
 	*outFrameReady = false;
+	if (outScanoutToken != NULL)
+		*outScanoutToken = 0;
+	if (outSkippedCpuCopy != NULL)
+		*outSkippedCpuCopy = false;
 	if (fClient == NULL || fSessionId == 0 || outFrame == NULL)
 		return B_NO_INIT;
 	if (size > VENUS_VIDEO_MAX_PACKET_SIZE)
@@ -338,32 +353,56 @@ VenusVideoBridge::DecodePacket(const uint8_t* data, size_t size, int64_t pts,
 	if (data != NULL && size > 0)
 		memcpy(bsBlob->host_ptr, data, size);
 
+	bool doZeroCopy = exportScanout && skipCpuCopy && wantBgra32
+		&& fSupportsZeroCopyScanout;
+
 	struct venus_cmd_video_decode cmd;
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.session_id = fSessionId;
-	cmd.flags = 0;
+	cmd.flags = exportScanout ? VENUS_VIDEO_DECODE_FLAG_EXPORT_SCANOUT : 0;
 	cmd.bitstream_shm_offset = bsBlob->shm_offset;
 	cmd.bitstream_size = (uint32_t)size;
-	cmd.out_pixfmt = wantBgra32
+	cmd.out_pixfmt = (wantBgra32 || exportScanout)
 		? VENUS_VIDEO_PIXFMT_BGRA32 : VENUS_VIDEO_PIXFMT_NV12;
 	cmd.pts = pts;
-	cmd.out_shm_offset = outBlob->shm_offset;
-	cmd.out_shm_size = outBlob->size;
+	if (doZeroCopy) {
+		cmd.out_shm_offset = 0;
+		cmd.out_shm_size = 0;
+	} else {
+		cmd.out_shm_offset = outBlob->shm_offset;
+		cmd.out_shm_size = outBlob->size;
+	}
 
 	struct venus_rsp_video_decode rsp;
 	memset(&rsp, 0, sizeof(rsp));
 	const VenusVideoApi& api = get_venus_video_api();
 	int rc = api.video_decode(fClient, &cmd, &rsp);
+	if (rc == VENUS_ERR_NOTSUP && doZeroCopy) {
+		fSupportsZeroCopyScanout = false;
+		doZeroCopy = false;
+		cmd.out_shm_offset = outBlob->shm_offset;
+		cmd.out_shm_size = outBlob->size;
+		memset(&rsp, 0, sizeof(rsp));
+		rc = api.video_decode(fClient, &cmd, &rsp);
+	}
 	if (rc != 0)
 		return B_ERROR;
 
 	if (rsp.decode_status == VENUS_VIDEO_STATUS_FRAME_READY) {
-		if (rsp.frame_bytes > outBlob->size || rsp.width == 0 || rsp.height == 0)
+		if (rsp.width == 0 || rsp.height == 0)
+			return B_ERROR;
+		if (!doZeroCopy && rsp.frame_bytes > outBlob->size)
+			return B_ERROR;
+		if (doZeroCopy && rsp.scanout_token == 0)
 			return B_ERROR;
 		_FillAVFrame(outFrame, rsp.width, rsp.height, rsp.stride,
 			rsp.uv_offset, rsp.uv_stride, rsp.out_pixfmt, rsp.pts,
-			rsp.interlaced);
+			rsp.interlaced, doZeroCopy);
 		*outFrameReady = true;
+		if (outScanoutToken != NULL)
+			*outScanoutToken = rsp.scanout_token;
+		if (outSkippedCpuCopy != NULL)
+			*outSkippedCpuCopy = doZeroCopy;
 		return B_OK;
 	}
 	if (rsp.decode_status == VENUS_VIDEO_STATUS_EOF)
@@ -373,10 +412,15 @@ VenusVideoBridge::DecodePacket(const uint8_t* data, size_t size, int64_t pts,
 }
 
 status_t
-VenusVideoBridge::FlushDrain(bool wantBgra32, AVFrame* outFrame,
-	bool* outFrameReady)
+VenusVideoBridge::FlushDrain(bool wantBgra32, bool exportScanout,
+	bool skipCpuCopy, AVFrame* outFrame, bool* outFrameReady,
+	uint32* outScanoutToken, bool* outSkippedCpuCopy)
 {
 	*outFrameReady = false;
+	if (outScanoutToken != NULL)
+		*outScanoutToken = 0;
+	if (outSkippedCpuCopy != NULL)
+		*outSkippedCpuCopy = false;
 	if (fClient == NULL || fSessionId == 0 || outFrame == NULL)
 		return B_LAST_BUFFER_ERROR;
 	struct venus_blob* outBlob
@@ -384,28 +428,54 @@ VenusVideoBridge::FlushDrain(bool wantBgra32, AVFrame* outFrame,
 	if (outBlob == NULL)
 		return B_LAST_BUFFER_ERROR;
 
+	bool doZeroCopy = exportScanout && skipCpuCopy && wantBgra32
+		&& fSupportsZeroCopyScanout;
+
 	struct venus_cmd_video_decode cmd;
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.session_id = fSessionId;
-	cmd.flags = VENUS_VIDEO_DECODE_FLAG_FLUSH;
-	cmd.out_pixfmt = wantBgra32
+	cmd.flags = VENUS_VIDEO_DECODE_FLAG_FLUSH
+		| (exportScanout ? VENUS_VIDEO_DECODE_FLAG_EXPORT_SCANOUT : 0);
+	cmd.out_pixfmt = (wantBgra32 || exportScanout)
 		? VENUS_VIDEO_PIXFMT_BGRA32 : VENUS_VIDEO_PIXFMT_NV12;
-	cmd.out_shm_offset = outBlob->shm_offset;
-	cmd.out_shm_size = outBlob->size;
+	if (doZeroCopy) {
+		cmd.out_shm_offset = 0;
+		cmd.out_shm_size = 0;
+	} else {
+		cmd.out_shm_offset = outBlob->shm_offset;
+		cmd.out_shm_size = outBlob->size;
+	}
 
 	struct venus_rsp_video_decode rsp;
 	memset(&rsp, 0, sizeof(rsp));
 	const VenusVideoApi& api = get_venus_video_api();
 	int rc = api.video_decode(fClient, &cmd, &rsp);
+	if (rc == VENUS_ERR_NOTSUP && doZeroCopy) {
+		fSupportsZeroCopyScanout = false;
+		doZeroCopy = false;
+		cmd.out_shm_offset = outBlob->shm_offset;
+		cmd.out_shm_size = outBlob->size;
+		memset(&rsp, 0, sizeof(rsp));
+		rc = api.video_decode(fClient, &cmd, &rsp);
+	}
 	if (rc != 0 || rsp.decode_status != VENUS_VIDEO_STATUS_FRAME_READY)
 		return B_LAST_BUFFER_ERROR;
 
-	if (rsp.frame_bytes > outBlob->size || rsp.width == 0 || rsp.height == 0)
+	if (rsp.width == 0 || rsp.height == 0)
+		return B_LAST_BUFFER_ERROR;
+	if (!doZeroCopy && rsp.frame_bytes > outBlob->size)
+		return B_LAST_BUFFER_ERROR;
+	if (doZeroCopy && rsp.scanout_token == 0)
 		return B_LAST_BUFFER_ERROR;
 
 	_FillAVFrame(outFrame, rsp.width, rsp.height, rsp.stride,
-		rsp.uv_offset, rsp.uv_stride, rsp.out_pixfmt, rsp.pts, rsp.interlaced);
+		rsp.uv_offset, rsp.uv_stride, rsp.out_pixfmt, rsp.pts, rsp.interlaced,
+		doZeroCopy);
 	*outFrameReady = true;
+	if (outScanoutToken != NULL)
+		*outScanoutToken = rsp.scanout_token;
+	if (outSkippedCpuCopy != NULL)
+		*outSkippedCpuCopy = doZeroCopy;
 	return B_OK;
 }
 
@@ -433,7 +503,8 @@ VenusVideoBridge::VenusVideoBridge()
 	fCtxId(0),
 	fSessionId(0),
 	fBitstreamBlob(NULL),
-	fOutputBlob(NULL)
+	fOutputBlob(NULL),
+	fSupportsZeroCopyScanout(false)
 {
 	fDriverName[0] = '\0';
 }
@@ -447,17 +518,27 @@ VenusVideoBridge::Create(AVCodecID, int, int, const uint8_t*, int)
 }
 
 status_t
-VenusVideoBridge::DecodePacket(const uint8_t*, size_t, int64_t, bool,
-	AVFrame*, bool* outFrameReady)
+VenusVideoBridge::DecodePacket(const uint8_t*, size_t, int64_t, bool, bool,
+	bool, AVFrame*, bool* outFrameReady, uint32* outScanoutToken,
+	bool* outSkippedCpuCopy)
 {
 	*outFrameReady = false;
+	if (outScanoutToken != NULL)
+		*outScanoutToken = 0;
+	if (outSkippedCpuCopy != NULL)
+		*outSkippedCpuCopy = false;
 	return B_NOT_SUPPORTED;
 }
 
 status_t
-VenusVideoBridge::FlushDrain(bool, AVFrame*, bool* outFrameReady)
+VenusVideoBridge::FlushDrain(bool, bool, bool, AVFrame*, bool* outFrameReady,
+	uint32* outScanoutToken, bool* outSkippedCpuCopy)
 {
 	*outFrameReady = false;
+	if (outScanoutToken != NULL)
+		*outScanoutToken = 0;
+	if (outSkippedCpuCopy != NULL)
+		*outSkippedCpuCopy = false;
 	return B_LAST_BUFFER_ERROR;
 }
 

@@ -184,6 +184,10 @@ private:
 			enum AVPixelFormat	fLastPixfmt;
 
 			VenusVideoBridge*	fVenusVideo;
+			struct renku_video_overlay_io* fVenusOverlayIo;
+			uint32				fVenusScanoutToken;
+			bool				fVenusSkippedCpuCopy;
+			bool				fVenusInterlacedSeen;
 };
 
 #endif // AVCODEC_DECODER_H
