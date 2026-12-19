@@ -1979,10 +1979,11 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			svm_vcpu_guest_dbregs_leave(vcpu);
 			os_preempt_enable();
 
-			if (haiku_vcpu_wait_hlt(vcpu, svm_hlt_has_work,
-			    cpudata) == EINTR) {
+			int wret = haiku_vcpu_wait_hlt(vcpu, svm_hlt_has_work,
+			    cpudata);
+			if (wret != 0) {
 				exit->reason = NVMM_VCPU_EXIT_NONE;
-				return EINTR;
+				return (wret == EAGAIN) ? 0 : wret;
 			}
 
 			os_preempt_disable();
@@ -2006,8 +2007,13 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 #endif
 
 		/* If no reason to return to userland, keep rolling. */
-		if (os_return_needed()) {
-			if (exit->reason == NVMM_VCPU_EXIT_NONE) {
+		if (os_return_needed()
+#ifdef __HAIKU__
+		    || __atomic_load_n(&mach->wlock_waiters, __ATOMIC_ACQUIRE) > 0
+#endif
+		    ) {
+			if (exit->reason == NVMM_VCPU_EXIT_NONE &&
+			    os_return_needed()) {
 				error = EINTR;
 			}
 			break;

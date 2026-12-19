@@ -97,6 +97,9 @@ struct nvmm_machine {
 	time_t time;
 	struct nvmm_owner *owner;
 	os_rwl_t lock;
+#ifdef __HAIKU__
+	volatile int32_t wlock_waiters;
+#endif
 
 	/* Comm */
 	os_vmobj_t *commvmobj;

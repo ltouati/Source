@@ -23,3 +23,8 @@ SimpleTest libnvmm_preempt_race :
 	h_preempt_race.c
 	: libnvmm.so libbsd.so
 ;
+
+SimpleTest libnvmm_hlt_wlock :
+	h_hlt_wlock_test.c
+	: libnvmm.so libbsd.so
+;

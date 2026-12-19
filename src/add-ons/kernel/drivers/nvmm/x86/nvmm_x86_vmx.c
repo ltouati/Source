@@ -2705,10 +2705,11 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			vmx_vcpu_guest_dbregs_leave(vcpu);
 			vmx_vmcs_leave(vcpu);
 
-			if (haiku_vcpu_wait_hlt(vcpu, vmx_hlt_has_work,
-			    cpudata) == EINTR) {
+			int wret = haiku_vcpu_wait_hlt(vcpu, vmx_hlt_has_work,
+			    cpudata);
+			if (wret != 0) {
 				exit->reason = NVMM_VCPU_EXIT_NONE;
-				return EINTR;
+				return (wret == EAGAIN) ? 0 : wret;
 			}
 
 			vmx_vmcs_enter(vcpu);
@@ -2738,13 +2739,17 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 #endif
 
 		/* If no reason to return to userland, keep rolling. */
-		if (os_return_needed()) {
+		if (os_return_needed()
+#ifdef __HAIKU__
+		    || __atomic_load_n(&mach->wlock_waiters, __ATOMIC_ACQUIRE) > 0
+#endif
+		    ) {
 			if (exit->reason == NVMM_VCPU_EXIT_NONE) {
 				vmx_vcpu_guest_misc_leave(vcpu);
 				vmx_vcpu_guest_dbregs_leave(vcpu);
 				cpudata->vmcs_launched = launched;
 				vmx_vmcs_leave(vcpu);
-				return EINTR;
+				return os_return_needed() ? EINTR : 0;
 			}
 			break;
 		}
