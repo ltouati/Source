@@ -1367,6 +1367,9 @@ nvmm_pt_dispatch_mach(struct nvmm_owner *owner, nvmm_machid_t machid,
 	case NVMM_IOC_IOMMU_UNMAP:
 		error = nvmm_pt_iommu_unmap(mach, data);
 		break;
+	case NVMM_IOC_PCI_KDL_FB:
+		error = nvmm_pt_pci_kdl_fb(mach, data);
+		break;
 	default:
 		error = EINVAL;
 		break;
@@ -1467,6 +1470,9 @@ nvmm_ioctl(struct nvmm_owner *owner, unsigned long cmd, void *data)
 	case NVMM_IOC_IOMMU_UNMAP:
 		return nvmm_pt_dispatch_mach(owner,
 			((struct nvmm_ioc_iommu_unmap *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_KDL_FB:
+		return nvmm_pt_dispatch_mach(owner,
+			((struct nvmm_ioc_pci_kdl_fb *)data)->machid, cmd, data);
 	default:
 		return EINVAL;
 	}

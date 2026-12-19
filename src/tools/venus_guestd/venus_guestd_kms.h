@@ -461,6 +461,16 @@ struct kms_state {
 	uint32_t saved_backlight;
 	bool backlight_saved;
 
+	/* On-Screen KDL live linear scanout aperture probe (read-only MMIO) */
+	uint32_t kdl_pci_vendor;
+	uint32_t kdl_bar_index;
+	uint64_t kdl_bar_size;
+	int kdl_mmio_fd;
+	const volatile uint32_t *kdl_disp_mmio;
+	bool kdl_logged;
+	uint64_t kdl_last_offset;
+	uint32_t kdl_last_valid;
+
 	struct kms_output outputs[VENUS_KMS_MAX_OUTPUTS];
 	struct venus_rsp_kms_get_config cfg;
 
@@ -1155,6 +1165,107 @@ kms_probe_drm_outputs(struct guestd_state *g, struct kms_state *k, bool is_repro
 }
 
 static void
+kms_init_kdl_aperture(struct kms_state *k, int card_idx)
+{
+	if (k == NULL || card_idx < 0 || card_idx >= 16)
+		return;
+
+	char link_path[128];
+	char target[256];
+	snprintf(link_path, sizeof(link_path), "/sys/class/drm/card%d/device",
+		card_idx);
+	ssize_t n = readlink(link_path, target, sizeof(target) - 1);
+	if (n <= 0)
+		return;
+	target[n] = '\0';
+
+	const char *bdf = strrchr(target, '/');
+	bdf = (bdf != NULL) ? (bdf + 1) : target;
+	if (!is_valid_pci_bdf(bdf))
+		return;
+
+	char path[320];
+	uint32_t vid = 0;
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", bdf);
+	if (!read_hex_file(path, &vid) || vid == RENKU_VENUS_PCI_VENDOR_ID)
+		return;
+
+	uint64_t bar_size[6] = { 0 };
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource", bdf);
+	FILE *rf = fopen(path, "r");
+	if (rf == NULL)
+		return;
+	for (int b = 0; b < 6; b++) {
+		unsigned long long start = 0, end = 0, flags = 0;
+		if (fscanf(rf, "%llx %llx %llx", &start, &end, &flags) != 3)
+			break;
+		if (end > start)
+			bar_size[b] = (uint64_t)(end - start + 1ULL);
+	}
+	fclose(rf);
+
+	k->kdl_pci_vendor = vid;
+	if (vid == 0x8086U && bar_size[0] >= 0x80000ULL && bar_size[2] > 0) {
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource0", bdf);
+		int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+		if (fd < 0)
+			return;
+		void *m = mmap(NULL, 0x4000, PROT_READ, MAP_SHARED, fd, 0x70000);
+		if (m == MAP_FAILED) {
+			close(fd);
+			return;
+		}
+		k->kdl_mmio_fd = fd;
+		k->kdl_disp_mmio = (const volatile uint32_t *)m;
+		k->kdl_bar_index = 2U;
+		k->kdl_bar_size = bar_size[2];
+		fprintf(stderr,
+			"venus_guestd: KDL scanout probe ready on Intel %s (BAR2=%llu MiB)\n",
+			bdf, (unsigned long long)(bar_size[2] >> 20));
+	}
+}
+
+
+static void
+kms_publish_kdl_scanout(struct guestd_state *g, struct kms_state *k,
+	uint32_t w, uint32_t h, uint32_t stride, uint32_t depth)
+{
+	if (g == NULL || g->ch0_hdr == NULL || k == NULL)
+		return;
+
+	struct venus_kdl_scanout_snapshot snap;
+	memset(&snap, 0, sizeof(snap));
+
+	uint64_t bar_off = 0;
+	if (w > 0 && h > 0 && stride > 0 && k->kdl_disp_mmio != NULL
+	    && venus_kdl_igd_probe_linear_plane(k->kdl_disp_mmio, stride, h,
+			k->kdl_bar_size, &bar_off)) {
+		snap.valid = 1U;
+		snap.bar_index = k->kdl_bar_index;
+		snap.width = w;
+		snap.height = h;
+		snap.stride = stride;
+		snap.depth = depth;
+		snap.bar_offset = bar_off;
+	}
+
+	if (snap.valid != k->kdl_last_valid
+	    || (snap.valid != 0 && snap.bar_offset != k->kdl_last_offset)) {
+		venus_kdl_scanout_publish(&g->ch0_hdr->kdl_scanout, &snap);
+		k->kdl_last_valid = snap.valid;
+		k->kdl_last_offset = snap.bar_offset;
+		if (snap.valid != 0 && !k->kdl_logged) {
+			k->kdl_logged = true;
+			fprintf(stderr,
+				"venus_guestd: KDL linear scanout exported BAR%u+0x%llx %ux%u %ubpp stride=%u\n",
+				snap.bar_index, (unsigned long long)snap.bar_offset,
+				snap.width, snap.height, snap.depth, snap.stride);
+		}
+	}
+}
+
+
+static void
 guestd_kms_init(struct guestd_state *g)
 {
 	if (g->kms != NULL)
@@ -1164,6 +1275,7 @@ guestd_kms_init(struct guestd_state *g)
 		return;
 	k->drm_fd = -1;
 	k->uevent_fd = -1;
+	k->kdl_mmio_fd = -1;
 	k->initialized = true;
 	kms_populate_default_virtual_output(k);
 	k->cfg.vram_composite_active = g->vk_ready ? 1U : 0U;
@@ -1241,6 +1353,7 @@ guestd_kms_init(struct guestd_state *g)
 						}
 					}
 					k->uevent_fd = kms_open_uevent_socket();
+					kms_init_kdl_aperture(k, card);
 					fprintf(stderr, "venus_guestd: KMS ready on '%s' (%u output(s), atomic=%d, uevent_fd=%d)\n",
 						k->cfg.driver_name, found,
 						k->drm_atomic_cap ? 1 : 0, k->uevent_fd);
@@ -2407,9 +2520,18 @@ guestd_kms_destroy(struct guestd_state *g)
 	struct kms_state *k = g->kms;
 	if (k == NULL)
 		return;
+	kms_publish_kdl_scanout(g, k, 0, 0, 0, 0);
 	for (uint32_t i = 0; i < VENUS_KMS_MAX_OUTPUTS; i++)
 		kms_teardown_output(g, k, &k->outputs[i], false);
 	kms_destroy_staging(g, k);
+	if (k->kdl_disp_mmio != NULL) {
+		munmap((void *)(uintptr_t)k->kdl_disp_mmio, 0x4000);
+		k->kdl_disp_mmio = NULL;
+	}
+	if (k->kdl_mmio_fd >= 0) {
+		close(k->kdl_mmio_fd);
+		k->kdl_mmio_fd = -1;
+	}
 	if (k->uevent_fd >= 0)
 		close(k->uevent_fd);
 	if (k->drm_fd >= 0)
@@ -2665,8 +2787,10 @@ guestd_handle_kms_set_mode(struct guestd_state *g, const struct venus_msg_header
 			cmd.dpms_state == VENUS_KMS_DPMS_SUSPEND ||
 			cmd.dpms_state == VENUS_KMS_DPMS_STAND_BY);
 		if (turning_off) {
-			if (cmd.output_id == 0)
+			if (cmd.output_id == 0) {
 				kms_save_and_blank_backlight(k);
+				kms_publish_kdl_scanout(g, k, 0, 0, 0, 0);
+			}
 			if (k->drm_active) {
 				kms_blank_output(k, ko);
 				if (cmd.output_id == 0) {
@@ -3514,6 +3638,10 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				drm_flipped = kms_drm_flip_fb(k, o, flip_slot->fb_id, want_vsync);
 				if (drm_flipped) {
 					o->dmabuf_next = (o->dmabuf_next + 1U) % KMS_DMABUF_SLOTS;
+					if (cmd.output_id == 0) {
+						kms_publish_kdl_scanout(g, k, o->dmabuf_w, o->dmabuf_h,
+							flip_slot->pitch, o->dmabuf_10bit ? 30U : 32U);
+					}
 				} else {
 					fprintf(stderr, "venus_guestd: DMA-BUF page flip failed on out[%u]; using dumb-buffer fallback\n",
 						o->output_id);
@@ -3526,6 +3654,12 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 					cmd.desktop_width, cmd.desktop_height,
 					cmd.desktop_width * 4U,
 					0, 0, cmd.desktop_width, cmd.desktop_height);
+				if (drm_flipped && cmd.output_id == 0) {
+					kms_publish_kdl_scanout(g, k, o->drm_fb_w, o->drm_fb_h,
+						o->drm_fb_pitch, 32U);
+				}
+			} else if (clamshell_blank_out0) {
+				kms_publish_kdl_scanout(g, k, 0, 0, 0, 0);
 			}
 
 			/* Auto-mirror composited VRAM image to secondary DRM outputs */
@@ -3648,6 +3782,7 @@ guestd_handle_power_state(struct guestd_state *g, const struct venus_msg_header 
 			if (g->vk_ready && g->vk.DeviceWaitIdle != NULL)
 				g->vk.DeviceWaitIdle(g->vk_device);
 			kms_save_and_blank_backlight(k);
+			kms_publish_kdl_scanout(g, k, 0, 0, 0, 0);
 			if (k->drm_active) {
 				for (uint32_t oi = 0; oi < VENUS_KMS_MAX_OUTPUTS; oi++) {
 					if (k->outputs[oi].active)

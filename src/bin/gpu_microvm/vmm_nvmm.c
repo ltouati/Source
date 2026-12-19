@@ -99,6 +99,7 @@ struct microvm_state {
 	bool suspended;
 	bool watchdog_tripped;
 	uint32_t watchdog_sec;
+	uint32_t kdl_notified_seq;
 };
 
 static struct microvm_state *g_vm = NULL;
@@ -157,6 +158,9 @@ vm_power_thread(void *opaque)
 	bool last_ac_online = true;
 	uint64_t next_policy_retry_sec = 0;
 	uint32_t policy_retry_backoff = 1U;
+	uint32_t last_kdl_seq = 0;
+	bool kdl_registered = false;
+	bool kdl_logged = false;
 	char sock_path[sizeof(vm->venus_dev.socket_path)];
 	snprintf(sock_path, sizeof(sock_path), "%s", vm->venus_dev.socket_path);
 
@@ -176,6 +180,51 @@ vm_power_thread(void *opaque)
 
 		if (stop)
 			break;
+
+		/*
+		 * Sync live linear scanout aperture from ch0 SHM -> nvmm ->
+		 * frame_buffer_update() so On-Screen KDL renders directly onto the
+		 * active GPU display surface even while Linux microVM is frozen.
+		 */
+		if (vm->pt_slots[0].active && vm->shm_hva != NULL
+		    && !vm->watchdog_tripped && !g_stop_requested) {
+			const struct venus_shm_header *khdr =
+				(const struct venus_shm_header *)vm->shm_hva;
+			uint32_t kseq = venus_atomic_load_acq(&khdr->kdl_scanout.seq);
+			if (kseq != last_kdl_seq && (kseq & 1U) == 0) {
+				struct venus_kdl_scanout_snapshot ksnap;
+				uint32_t read_seq = 0;
+				if (venus_kdl_scanout_read(&khdr->kdl_scanout, &ksnap,
+				    &read_seq)) {
+					if (ksnap.valid != 0U) {
+						if (nvmm_pci_set_kdl_fb(&vm->mach,
+						    vm->pt_slots[0].pt_handle, true,
+						    ksnap.bar_index, ksnap.bar_offset,
+						    ksnap.width, ksnap.height,
+						    ksnap.stride, ksnap.depth) == 0) {
+							kdl_registered = true;
+							if (!kdl_logged) {
+								kdl_logged = true;
+								fprintf(stderr,
+									"gpu_microvm: On-Screen KDL scanout synced "
+									"BAR%u+0x%llx %ux%u %ubpp stride=%u\n",
+									ksnap.bar_index,
+									(unsigned long long)ksnap.bar_offset,
+									ksnap.width, ksnap.height,
+									ksnap.depth, ksnap.stride);
+								fflush(stderr);
+							}
+						}
+					} else if (kdl_registered) {
+						(void)nvmm_pci_set_kdl_fb(&vm->mach,
+							vm->pt_slots[0].pt_handle, false,
+							0, 0, 0, 0, 0, 0);
+						kdl_registered = false;
+					}
+					last_kdl_seq = read_seq;
+				}
+			}
+		}
 
 		if (req == 1 || req == 2) {
 			uint32_t target = (req == 1) ? VENUS_POWER_CMD_SUSPEND
@@ -362,6 +411,10 @@ vm_power_thread(void *opaque)
 			}
 			break;
 		}
+	}
+	if (kdl_registered && vm->pt_slots[0].active) {
+		(void)nvmm_pci_set_kdl_fb(&vm->mach, vm->pt_slots[0].pt_handle,
+			false, 0, 0, 0, 0, 0, 0);
 	}
 	return NULL;
 }
@@ -953,6 +1006,18 @@ vm_mem_callback(struct nvmm_mem *mem)
 			uint32_t val = 0;
 			memcpy(&val, mem->data, mem->size <= 4 ? mem->size : 4);
 			venus_pci_dev_mmio_write(&vm->venus_dev, bar0_off, val);
+			if (bar0_off == VENUS_REG_DOORBELL_G2H && vm->shm_hva != NULL
+			    && vm->power_thread_started) {
+				const struct venus_shm_header *khdr =
+					(const struct venus_shm_header *)vm->shm_hva;
+				uint32_t kseq = venus_atomic_load_rlx(&khdr->kdl_scanout.seq);
+				if (kseq != vm->kdl_notified_seq && (kseq & 1U) == 0
+				    && pthread_mutex_trylock(&vm->power_lock) == 0) {
+					vm->kdl_notified_seq = kseq;
+					pthread_cond_signal(&vm->power_cond);
+					pthread_mutex_unlock(&vm->power_lock);
+				}
+			}
 		} else {
 			uint32_t val = venus_pci_dev_mmio_read(&vm->venus_dev,
 				bar0_off);

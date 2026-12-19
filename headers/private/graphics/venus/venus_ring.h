@@ -59,6 +59,7 @@
 	atomic_thread_fence(memory_order_seq_cst)
 #endif
 
+#include "venus_kdl_scanout.h"
 #include "venus_protocol.h"
 
 #ifdef __cplusplus
@@ -104,6 +105,22 @@ struct venus_channel_dir {
 VENUS_STATIC_ASSERT(sizeof(struct venus_channel_dir)
 	== VENUS_CACHELINE_SIZE + (VENUS_MAX_CHANNELS * VENUS_CACHELINE_SIZE),
 	"venus_channel_dir size mismatch");
+
+/* Cacheline 25 (64 bytes): Live linear scanout aperture for On-Screen KDL */
+struct venus_kdl_scanout_info {
+	VENUS_ATOMIC(uint32_t) seq;	/* Seqlock: odd = updating, even = stable */
+	uint32_t valid;			/* 1 = active linear scanout, 0 = none */
+	uint32_t bar_index;		/* Primary GPU PCI BAR index (0..5) */
+	uint32_t width;			/* Scanout width in pixels */
+	uint32_t height;		/* Scanout height in pixels */
+	uint32_t stride;		/* Row stride in bytes */
+	uint32_t depth;			/* 16, 24, 30, or 32 */
+	uint32_t flags;			/* Reserved (0) */
+	uint64_t bar_offset;		/* Page-aligned byte offset in PCI BAR */
+	uint8_t _pad[24];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_kdl_scanout_info) == VENUS_CACHELINE_SIZE,
+	"venus_kdl_scanout_info must be exactly one cacheline (64 bytes)");
 
 /* -------------------------------------------------------------------------- */
 /* Shared-Memory Control Page (4096 bytes at BAR2 / slot offset 0)            */
@@ -168,11 +185,70 @@ struct venus_shm_header {
 	VENUS_ATOMIC(uint64_t) guest_heartbeat;
 	uint8_t _pad_kms[VENUS_CACHELINE_SIZE - 16];
 
-	uint8_t _reserved[VENUS_SHM_HEADER_SIZE - (8 * VENUS_CACHELINE_SIZE)
+	/* Cacheline 25: Live linear scanout aperture for On-Screen KDL (ch0) */
+	struct venus_kdl_scanout_info kdl_scanout;
+
+	uint8_t _reserved[VENUS_SHM_HEADER_SIZE - (9 * VENUS_CACHELINE_SIZE)
 		- sizeof(struct venus_channel_dir)];
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_shm_header) == VENUS_SHM_HEADER_SIZE,
 	"venus_shm_header must be exactly 4096 bytes");
+
+
+/* Seqlock publish (guest writer) for live linear KDL scanout descriptor */
+static inline void
+venus_kdl_scanout_publish(struct venus_kdl_scanout_info *info,
+	const struct venus_kdl_scanout_snapshot *snap)
+{
+	if (info == NULL || snap == NULL)
+		return;
+	uint32_t s = venus_atomic_load_rlx(&info->seq);
+	if ((s & 1U) != 0)
+		s++;
+	venus_atomic_store_rel(&info->seq, s + 1U);
+	venus_atomic_fence_seq();
+	info->valid = snap->valid;
+	info->bar_index = snap->bar_index;
+	info->width = snap->width;
+	info->height = snap->height;
+	info->stride = snap->stride;
+	info->depth = snap->depth;
+	info->flags = 0;
+	info->bar_offset = snap->bar_offset;
+	venus_atomic_store_rel(&info->seq, s + 2U);
+}
+
+
+/* Seqlock read (host reader) for live linear KDL scanout descriptor */
+static inline bool
+venus_kdl_scanout_read(const struct venus_kdl_scanout_info *info,
+	struct venus_kdl_scanout_snapshot *out, uint32_t *out_seq)
+{
+	if (info == NULL || out == NULL)
+		return false;
+	for (uint32_t attempt = 0; attempt < 8U; attempt++) {
+		uint32_t s1 = venus_atomic_load_acq(&info->seq);
+		if ((s1 & 1U) != 0)
+			continue;
+		struct venus_kdl_scanout_snapshot tmp;
+		tmp.valid = info->valid;
+		tmp.bar_index = info->bar_index;
+		tmp.width = info->width;
+		tmp.height = info->height;
+		tmp.stride = info->stride;
+		tmp.depth = info->depth;
+		tmp.bar_offset = info->bar_offset;
+		venus_atomic_fence_seq();
+		uint32_t s2 = venus_atomic_load_acq(&info->seq);
+		if (s1 == s2) {
+			*out = tmp;
+			if (out_seq != NULL)
+				*out_seq = s1;
+			return true;
+		}
+	}
+	return false;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                    */

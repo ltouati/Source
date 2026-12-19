@@ -6,6 +6,8 @@
 #include "boot_probe.h"
 
 #include <graphics/venus/venus_hybrid_policy.h>
+#include <graphics/venus/venus_kdl_scanout.h>
+#include <graphics/venus/venus_ring.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -429,6 +431,102 @@ test_hybrid_policy_and_ac(void)
 }
 
 
+static void
+test_kdl_scanout_aperture(void)
+{
+	uint64_t map_size = 0;
+
+	// Valid Retina 2880x1800 XRGB8888 (32bpp) and XRGB2101010 (30bpp) in 256 MiB BAR2
+	CHECK(venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+		0x02000000ULL, 2880, 1800, 11520, 32, 4096, &map_size));
+	CHECK(map_size == (((uint64_t)11520 * 1800 + 4095ULL) & ~4095ULL));
+	CHECK(venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+		0x04000000ULL, 2880, 1800, 11520, 30, 4096, &map_size));
+
+	// Reject invalid BAR, I/O BAR, unaligned HPA/offset, bad depth/dims/stride
+	CHECK(!venus_kdl_validate_bar_fb(6, 0xd0000000ULL, 256ULL << 20, false,
+		0, 1920, 1080, 7680, 32, 4096, &map_size));
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, true,
+		0, 1920, 1080, 7680, 32, 4096, &map_size));
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000001ULL, 256ULL << 20, false,
+		0, 1920, 1080, 7680, 32, 4096, &map_size));
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+		0x123ULL, 1920, 1080, 7680, 32, 4096, &map_size));
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+		0, 1920, 1080, 7676, 32, 4096, &map_size));
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+		0, 1920, 1080, 7680, 8, 4096, &map_size));
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+		0, 32, 32, 128, 32, 4096, &map_size));
+	// Reject OOB and uint64 overflow
+	CHECK(!venus_kdl_validate_bar_fb(2, 0xd0000000ULL, 256ULL << 20, false,
+		(256ULL << 20) - 4096ULL, 2880, 1800, 11520, 32, 4096, &map_size));
+	CHECK(!venus_kdl_validate_bar_fb(2, UINT64_MAX - 0xFFFULL, 256ULL << 20, false,
+		0x1000ULL, 1920, 1080, 7680, 32, 4096, &map_size));
+
+	// Intel display register linear plane probing (Gen4-8 bytes & Gen9+ 64B blocks)
+	uint32_t regs[0x4000 / 4];
+	memset(regs, 0, sizeof(regs));
+	uint64_t surf_off = 0;
+
+	// Pipe 0 disabled, Pipe 1 X-tiled (must skip), Pipe 2 linear Gen7.5 Haswell
+	regs[(1 * 0x1000 + VENUS_IGD_DISP_PLANE_CTL) / 4] =
+		VENUS_IGD_DISP_PLANE_ENABLE | (1U << 10);
+	regs[(1 * 0x1000 + VENUS_IGD_DISP_PLANE_STRIDE) / 4] = 11520U;
+	regs[(1 * 0x1000 + VENUS_IGD_DISP_PLANE_SURF) / 4] = 0x01000000U;
+	CHECK(!venus_kdl_igd_probe_linear_plane(regs, 11520U, 1800U, 256ULL << 20,
+		&surf_off));
+
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_CTL) / 4] =
+		VENUS_IGD_DISP_PLANE_ENABLE;
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_STRIDE) / 4] = 11520U;
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_SURF) / 4] = 0x02000000U | 0x345U;
+	CHECK(venus_kdl_igd_probe_linear_plane(regs, 11520U, 1800U, 256ULL << 20,
+		&surf_off));
+	CHECK(surf_off == 0x02000000ULL);
+
+	// Gen9+ 64-byte stride units
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_STRIDE) / 4] = 11520U / 64U;
+	CHECK(venus_kdl_igd_probe_linear_plane(regs, 11520U, 1800U, 256ULL << 20,
+		&surf_off));
+	CHECK(surf_off == 0x02000000ULL);
+
+	// Surface outside mappable GMADR BAR2 -> rejected
+	regs[(2 * 0x1000 + VENUS_IGD_DISP_PLANE_SURF) / 4] = 0x0F000000U;
+	CHECK(!venus_kdl_igd_probe_linear_plane(regs, 11520U, 1800U, 256ULL << 20,
+		&surf_off));
+
+	// All-ones MMIO (device gone) -> rejected
+	memset(regs, 0xff, sizeof(regs));
+	CHECK(!venus_kdl_igd_probe_linear_plane(regs, 11520U, 1800U, 256ULL << 20,
+		&surf_off));
+
+	// Seqlock publish/read round-trip and torn-odd rejection
+	struct venus_kdl_scanout_info kinfo;
+	memset(&kinfo, 0, sizeof(kinfo));
+	struct venus_kdl_scanout_snapshot in = {
+		.valid = 1, .bar_index = 2, .width = 2880, .height = 1800,
+		.stride = 11520, .depth = 32, .bar_offset = 0x02000000ULL
+	};
+	struct venus_kdl_scanout_snapshot out = {0};
+	uint32_t seq = 0;
+	venus_kdl_scanout_publish(&kinfo, &in);
+	CHECK(venus_kdl_scanout_read(&kinfo, &out, &seq));
+	CHECK((seq & 1U) == 0 && seq == 2U && out.valid == 1U
+		&& out.bar_offset == 0x02000000ULL && out.width == 2880U);
+
+	// Clear to invalid
+	memset(&in, 0, sizeof(in));
+	venus_kdl_scanout_publish(&kinfo, &in);
+	CHECK(venus_kdl_scanout_read(&kinfo, &out, &seq));
+	CHECK(seq == 4U && out.valid == 0U);
+
+	// Odd in-progress sequence must not return a torn snapshot
+	venus_atomic_store_rel(&kinfo.seq, 5U);
+	CHECK(!venus_kdl_scanout_read(&kinfo, &out, &seq));
+}
+
+
 int
 main(void)
 {
@@ -437,6 +535,7 @@ main(void)
 	test_guest_profile_layouts();
 	test_hybrid_topologies();
 	test_hybrid_policy_and_ac();
-	puts("PASS: single-GPU & hybrid boot selection, companion HDA, modular/legacy profiles, and battery-aware dGPU policy");
+	test_kdl_scanout_aperture();
+	puts("PASS: single-GPU & hybrid boot selection, companion HDA, modular/legacy profiles, battery-aware dGPU policy, and KDL scanout aperture");
 	return 0;
 }

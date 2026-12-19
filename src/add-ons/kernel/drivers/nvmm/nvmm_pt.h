@@ -116,6 +116,8 @@ int nvmm_pt_iommu_map(struct nvmm_machine *mach,
 	struct nvmm_ioc_iommu_map *args);
 int nvmm_pt_iommu_unmap(struct nvmm_machine *mach,
 	struct nvmm_ioc_iommu_unmap *args);
+int nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
+	const struct nvmm_ioc_pci_kdl_fb *args);
 
 #ifdef __cplusplus
 }

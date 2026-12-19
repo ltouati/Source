@@ -164,6 +164,9 @@ int nvmm_pci_msi_map(struct nvmm_machine *mach, uint32_t pt_handle,
     uint32_t vector_index, bool use_msix, uint64_t guest_msi_addr,
     uint32_t guest_msi_data);
 int nvmm_pci_msi_unmap(struct nvmm_machine *mach, uint32_t pt_handle);
+int nvmm_pci_set_kdl_fb(struct nvmm_machine *mach, uint32_t pt_handle,
+    bool enable, uint32_t bar_index, uint64_t bar_offset,
+    uint32_t width, uint32_t height, uint32_t stride, uint32_t depth);
 int nvmm_gpa_map_mmio(struct nvmm_machine *mach, uint32_t pt_handle,
     gpaddr_t gpa, uint64_t hpa, uint64_t size, uint32_t memtype);
 int nvmm_gpa_unmap_mmio(struct nvmm_machine *mach, gpaddr_t gpa, uint64_t size);
