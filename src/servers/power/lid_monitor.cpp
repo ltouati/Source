@@ -10,6 +10,7 @@
 #include "lid_monitor.h"
 
 #include <Accelerant.h>
+#include <add-ons/network_settings/NetworkSettings.h>
 #include <FindDirectory.h>
 #include <NetworkAddress.h>
 #include <NetworkDevice.h>
@@ -76,6 +77,30 @@ signal_gpu_microvm_power(bool suspend)
 }
 
 
+static bool
+is_saved_rejoinable_network(const wireless_network& network, BString& outName)
+{
+	size_t length = strnlen(network.name, sizeof(network.name));
+	if (length == 0)
+		return false;
+
+	BString name(network.name, length);
+	BNetworkKit::BNetworkSettings settings;
+	BMessage saved;
+	if (settings.GetNetwork(name.String(), saved) != B_OK)
+		return false;
+
+	if (network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE
+		&& !saved.HasUInt32("authentication_mode")
+		&& !saved.HasString("password")) {
+		return false;
+	}
+
+	outName = name;
+	return true;
+}
+
+
 static void
 leave_wireless_network(BNetworkDevice& device)
 {
@@ -137,6 +162,7 @@ LidMonitor::LidMonitor()
 	fClosed(false),
 	fClamshell(false),
 	fLowPower(true),
+	fDisableWifi(false),
 	fSchedulerMode(-1)
 {
 	DIR* dir = opendir(kPowerDevices);
@@ -155,8 +181,21 @@ LidMonitor::LidMonitor()
 		closedir(dir);
 	}
 
+	_LoadSettings();
+}
+
+
+void
+LidMonitor::_LoadSettings()
+{
 	// "lid_closed_low_power false" in ~/config/settings/power_daemon keeps
-	// everything running while the lid is closed
+	// everything running while the lid is closed.
+	// "lid_closed_disable_wifi true" disconnects and takes down wireless
+	// interfaces while the lid is closed; the default (false) keeps Wi-Fi
+	// associated for instant reconnect on lid open.
+	fLowPower = true;
+	fDisableWifi = false;
+
 	BPath path;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
 		&& path.Append("power_daemon") == B_OK) {
@@ -164,6 +203,8 @@ LidMonitor::LidMonitor()
 		if (settings != NULL) {
 			fLowPower = get_driver_boolean_parameter(settings,
 				"lid_closed_low_power", true, true);
+			fDisableWifi = get_driver_boolean_parameter(settings,
+				"lid_closed_disable_wifi", false, true);
 			unload_driver_settings(settings);
 		}
 	}
@@ -194,6 +235,8 @@ LidMonitor::HandleEvent(int fd)
 	fClosed = closed;
 
 	syslog(LOG_INFO, "power_daemon: lid %s\n", closed ? "closed" : "open");
+	if (closed)
+		_LoadSettings();
 	if (!fLowPower)
 		return;
 
@@ -206,7 +249,8 @@ LidMonitor::HandleEvent(int fd)
 
 /*!	While the lid is closed, nobody looks at the screen or types: the screen
 	is switched off (DPMS, which also cuts the panel where the driver can),
-	the scheduler saves power, and the wireless networks are left.
+	the scheduler saves power, and wireless interfaces are optionally taken
+	down when lid_closed_disable_wifi is enabled.
 */
 void
 LidMonitor::_LidClosed()
@@ -225,26 +269,37 @@ LidMonitor::_LidClosed()
 	fSchedulerMode = get_scheduler_mode();
 	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 
-	fInterfacesDown.MakeEmpty();
-	BNetworkRoster& roster = BNetworkRoster::Default();
-	BNetworkInterface interface;
-	uint32 cookie = 0;
-	while (roster.GetNextInterface(&cookie, interface) == B_OK) {
-		int32 flags = interface.Flags();
-		if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0)
-			continue;
-		BNetworkDevice device(interface.Name());
-		if (!device.IsWireless())
-			continue;
-		leave_wireless_network(device);
-		if (interface.SetFlags(flags
-				& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING)) == B_OK)
-			fInterfacesDown.Add(interface.Name());
+	fInterfacesDown.clear();
+	if (fDisableWifi) {
+		BNetworkRoster& roster = BNetworkRoster::Default();
+		BNetworkInterface interface;
+		uint32 cookie = 0;
+		while (roster.GetNextInterface(&cookie, interface) == B_OK) {
+			int32 flags = interface.Flags();
+			if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0)
+				continue;
+			BNetworkDevice device(interface.Name());
+			if (!device.IsWireless())
+				continue;
+
+			DownInterface saved;
+			saved.interfaceName = interface.Name();
+			wireless_network network;
+			uint32 networkCookie = 0;
+			if (device.GetNextAssociatedNetwork(networkCookie, network) == B_OK)
+				is_saved_rejoinable_network(network, saved.networkName);
+
+			leave_wireless_network(device);
+			if (interface.SetFlags(flags
+					& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING))
+					== B_OK) {
+				fInterfacesDown.push_back(saved);
+			}
+		}
 	}
 
 	syslog(LOG_INFO, "power_daemon: lid closed: screen off, power saving, "
-		"%" B_PRId32 " wireless interfaces down\n",
-		fInterfacesDown.CountStrings());
+		"%" B_PRIuSIZE " wireless interfaces down\n", fInterfacesDown.size());
 }
 
 
@@ -262,16 +317,21 @@ LidMonitor::_LidOpened()
 		fSchedulerMode = -1;
 	}
 
-	// the network server joins the known networks again, and asks for an
-	// address, as at boot
-	for (int32 i = 0; i < fInterfacesDown.CountStrings(); i++) {
-		BNetworkInterface interface(fInterfacesDown.StringAt(i).String());
+	// Bring wireless interfaces back up and trigger an immediate rejoin for
+	// remembered saved networks instead of waiting for a full initial scan.
+	for (size_t i = 0; i < fInterfacesDown.size(); i++) {
+		const DownInterface& saved = fInterfacesDown[i];
+		BNetworkInterface interface(saved.interfaceName.String());
 		if (interface.AutoConfigure(AF_INET) != B_OK
 			|| (interface.Flags() & IFF_UP) == 0) {
 			interface.SetFlags(interface.Flags() | IFF_UP);
 		}
+		if (!saved.networkName.IsEmpty()) {
+			BNetworkDevice device(saved.interfaceName.String());
+			device.JoinNetwork(saved.networkName.String());
+		}
 	}
-	fInterfacesDown.MakeEmpty();
+	fInterfacesDown.clear();
 
 	// Wake Reverse Venus GPU microVM before turning the screen back on
 	if (signal_gpu_microvm_power(false))

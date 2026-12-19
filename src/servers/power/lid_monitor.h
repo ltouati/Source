@@ -9,8 +9,9 @@
 #define _LID_MONITOR_H
 
 
+#include <vector>
+
 #include <String.h>
-#include <StringList.h>
 
 #include "power_monitor.h"
 
@@ -25,6 +26,12 @@ public:
 	virtual	const std::set<int>&
 								FDs() const { return fFDs; }
 private:
+			struct DownInterface {
+				BString			interfaceName;
+				BString			networkName;
+			};
+
+			void				_LoadSettings();
 			void				_LidClosed();
 			void				_LidOpened();
 
@@ -33,9 +40,12 @@ private:
 			bool				fClamshell;
 			bool				fLowPower;
 				// what the settings ask for when the lid closes
+			bool				fDisableWifi;
+				// whether to disconnect and down Wi-Fi while lid is closed
 			int32				fSchedulerMode;
 				// before the lid closed
-			BStringList			fInterfacesDown;
+			std::vector<DownInterface>
+								fInterfacesDown;
 				// the wireless interfaces taken down when it closed
 };
 
