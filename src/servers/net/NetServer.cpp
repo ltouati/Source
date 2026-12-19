@@ -244,13 +244,20 @@ load_wifi_hint(const char* device, uint16& outFreq, BString& outSsid)
 	if (!wifi_hint_path(path))
 		return false;
 
-	FILE* file = fopen(path.Path(), "r");
-	if (file == NULL)
+	int fd = open(path.Path(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
 		return false;
+	FILE* file = fdopen(fd, "r");
+	if (file == NULL) {
+		close(fd);
+		return false;
+	}
 
 	bool found = false;
 	char line[256];
-	while (fgets(line, sizeof(line), file) != NULL) {
+	int32 count = 0;
+	while (count < 64 && fgets(line, sizeof(line), file) != NULL) {
+		count++;
 		size_t len = strlen(line);
 		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
 			line[--len] = '\0';
@@ -299,33 +306,39 @@ save_wifi_hint(const char* device, uint16 freq, const char* ssid)
 
 	typedef std::map<std::string, std::pair<uint16, std::string> > HintMap;
 	HintMap hints;
-	FILE* file = fopen(path.Path(), "r");
-	if (file != NULL) {
-		char line[256];
-		while (fgets(line, sizeof(line), file) != NULL) {
-			size_t len = strlen(line);
-			while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
-				line[--len] = '\0';
-			char* tab1 = strchr(line, '\t');
-			if (tab1 == NULL)
-				continue;
-			*tab1++ = '\0';
-			char* tab2 = strchr(tab1, '\t');
-			if (tab2 == NULL)
-				continue;
-			*tab2++ = '\0';
-			char* end = NULL;
-			long parsedFreq = strtol(tab1, &end, 10);
-			if (end == tab1 || *end != '\0'
-				|| parsedFreq < 2300 || parsedFreq > 6000)
-				continue;
-			if (!valid_wifi_hint_token(line, IF_NAMESIZE - 1)
-				|| !valid_wifi_hint_token(tab2, IEEE80211_NWID_LEN))
-				continue;
-			hints[line] = std::make_pair((uint16)parsedFreq,
-				std::string(tab2));
+	int inFd = open(path.Path(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (inFd >= 0) {
+		FILE* file = fdopen(inFd, "r");
+		if (file == NULL) {
+			close(inFd);
+		} else {
+			char line[256];
+			while (hints.size() < 64 && fgets(line, sizeof(line), file) != NULL) {
+				size_t len = strlen(line);
+				while (len > 0 && (line[len - 1] == '\n'
+						|| line[len - 1] == '\r'))
+					line[--len] = '\0';
+				char* tab1 = strchr(line, '\t');
+				if (tab1 == NULL)
+					continue;
+				*tab1++ = '\0';
+				char* tab2 = strchr(tab1, '\t');
+				if (tab2 == NULL)
+					continue;
+				*tab2++ = '\0';
+				char* end = NULL;
+				long parsedFreq = strtol(tab1, &end, 10);
+				if (end == tab1 || *end != '\0'
+					|| parsedFreq < 2300 || parsedFreq > 6000)
+					continue;
+				if (!valid_wifi_hint_token(line, IF_NAMESIZE - 1)
+					|| !valid_wifi_hint_token(tab2, IEEE80211_NWID_LEN))
+					continue;
+				hints[line] = std::make_pair((uint16)parsedFreq,
+					std::string(tab2));
+			}
+			fclose(file);
 		}
-		fclose(file);
 	}
 
 	HintMap::const_iterator existing = hints.find(device);
@@ -338,9 +351,17 @@ save_wifi_hint(const char* device, uint16 freq, const char* ssid)
 
 	char temporary[B_PATH_NAME_LENGTH + 16];
 	snprintf(temporary, sizeof(temporary), "%s.new", path.Path());
-	FILE* out = fopen(temporary, "w");
-	if (out == NULL)
+	unlink(temporary);
+	int outFd = open(temporary,
+		O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (outFd < 0)
 		return;
+	FILE* out = fdopen(outFd, "w");
+	if (out == NULL) {
+		close(outFd);
+		unlink(temporary);
+		return;
+	}
 
 	for (HintMap::const_iterator it = hints.begin(); it != hints.end(); ++it) {
 		fprintf(out, "%s\t%u\t%s\n", it->first.c_str(),
