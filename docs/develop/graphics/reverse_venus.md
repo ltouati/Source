@@ -104,9 +104,12 @@ VFIO-lite PCI passthrough layer:
   unit lacking `ECAP.PT` (Pass-Through) support, and pre-populates Pass-Through
   (`TT=10`, `DID=1`) context entries for all 256 buses before setting `TE=1`,
   ensuring host boot disks, USB, and NICs continue operating without DMA faults.
-- **DMA isolation**: `nvmm_pt_pci_attach()` requires an active VT-d domain,
-  claims exclusive PCI ownership via `reserve_device()`, runs PCIe FLR before
-  attaching, and maps only explicitly pinned VM RAM ranges into the VM's SLPT.
+- **DMA isolation**: `nvmm_pt_pci_attach()` requires an IOMMU domain and
+  claims exclusive PCI ownership via `reserve_device()`. It validates the
+  requester and prepares IOMMU resources before touching device registers.
+  On a reversible quiesce failure it restores the original PCI command and
+  Intel display-plane state before binding the requester. Supported FLR runs
+  only after a successful bind. Only explicitly pinned VM RAM is DMA-mapped.
 - **Physical address containment**: `nvmm_pt_gpa_map_mmio()` only permits
   mapping physical ranges contained within an attached device's own PCI BARs,
   only permits `NVMM_MMIO_WC` on prefetchable BARs, and rejects GPA overlaps
@@ -312,9 +315,15 @@ PCI enumeration fails, no GPU is recognized, or IOMMU status is not available.
 Invalid command-line arguments return 1. No probe result authorizes takeover.
 
 The probe is informational only. `gpu_microvm` still requires an explicit
-boot configuration to take over a PCI GPU. Do not enable automatic takeover
-until startup ordering and restoration of the native display on a failed
-attach have been validated.
+boot configuration to take over a PCI GPU. It checks all configured BDFs
+before attaching the first device; the kernel rechecks each requester while
+holding its IOMMU lock. The supervisor stops on reported passthrough startup
+failure rather than repeatedly resetting a device that may be quiesced.
+
+This does not prove native display recovery after a remapping timeout or a
+started guest reprograms the GPU. Legacy endpoints without PCIe or AF
+Transactions Pending status also lack a verified DMA drain. Automatic
+takeover remains off until those failure paths can be handled safely.
 
 
 ### Safe-Mode Recovery

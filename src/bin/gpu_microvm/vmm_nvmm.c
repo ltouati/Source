@@ -563,6 +563,26 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 	if (cfg->pt_count == 0)
 		return 0;
 
+	// Reject the entire configured set before attaching the first endpoint.
+	for (uint32_t i = 0; i < cfg->pt_count; i++) {
+		const struct microvm_pt_bdf *bdf = &cfg->pt_devs[i];
+		for (uint32_t j = 0; j < i; j++) {
+			const struct microvm_pt_bdf *other = &cfg->pt_devs[j];
+			if (bdf->segment == other->segment && bdf->bus == other->bus
+				&& bdf->dev == other->dev && bdf->func == other->func) {
+				fprintf(stderr, "gpu_microvm: duplicate passthrough device %02x:%02x.%u\n",
+					bdf->bus, bdf->dev, bdf->func);
+				return VENUS_ERR_INVALID;
+			}
+		}
+		if (nvmm_pci_check(bdf->segment, bdf->bus, bdf->dev, bdf->func) == -1) {
+			int error = errno;
+			fprintf(stderr, "gpu_microvm: preflight rejected %02x:%02x.%u: %s\n",
+				bdf->bus, bdf->dev, bdf->func, strerror(error));
+			return venus_from_errno(error);
+		}
+	}
+
 	struct nvmm_ioc_iommu_info iommu;
 	if (nvmm_iommu_info(&iommu) == -1 || !iommu.available) {
 		fprintf(stderr, "gpu_microvm: IOMMU (Intel VT-d / AMD-Vi) not available; "
@@ -577,6 +597,8 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 		iommu.snoop_coherent, iommu.passthrough_supported);
 
 	/* Pin Guest RAM and BAR2 shared memory into VT-d IOMMU domain */
+	if (g_stop_requested)
+		return VENUS_ERR_IO;
 	if (nvmm_iommu_map(&vm->mach, (uintptr_t)vm->ram_hva, 0,
 	    (size_t)vm->ram_size, NVMM_PROT_READ | NVMM_PROT_WRITE) == -1) {
 		fprintf(stderr, "gpu_microvm: nvmm_iommu_map(RAM) failed: %s\n",
@@ -584,6 +606,8 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 		return venus_from_errno(errno);
 	}
 	vm->iommu_ram_mapped = true;
+	if (g_stop_requested)
+		return VENUS_ERR_IO;
 	if (nvmm_iommu_map(&vm->mach, (uintptr_t)vm->shm_hva,
 	    VENUS_DEFAULT_BAR2_GPA, (size_t)vm->shm_size,
 	    NVMM_PROT_READ | NVMM_PROT_WRITE) == -1) {
@@ -600,6 +624,8 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 		struct microvm_pt_slot *slot = &vm->pt_slots[i];
 		const struct microvm_pt_bdf *bdf = &cfg->pt_devs[i];
 
+		if (g_stop_requested)
+			return VENUS_ERR_IO;
 		if (nvmm_pci_attach(&vm->mach, bdf->segment, bdf->bus, bdf->dev,
 		    bdf->func, &slot->info) == -1) {
 			fprintf(stderr, "gpu_microvm: nvmm_pci_attach(%02x:%02x.%u) failed: %s\n",
@@ -609,6 +635,8 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 		slot->pt_handle = slot->info.pt_handle;
 		slot->vm = vm;
 		slot->active = true;
+		if (g_stop_requested)
+			return VENUS_ERR_IO;
 
 		/*
 		 * Headless GPU microVMs do not execute legacy VGA Option ROMs.
@@ -677,6 +705,8 @@ vm_attach_passthrough_devices(struct microvm_state *vm,
 			    is_64, is_prefetch) < 0)
 				return VENUS_ERR_INVALID;
 
+			if (g_stop_requested)
+				return VENUS_ERR_IO;
 			uint32_t memtype = is_prefetch ? NVMM_MMIO_WC : NVMM_MMIO_UC;
 			if (nvmm_gpa_map_mmio(&vm->mach, slot->pt_handle, bar_gpa,
 			    bar->hpa, bar->size, memtype) == -1) {
@@ -1040,6 +1070,7 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	bool ram_mapped = false;
 	bool shm_mapped = false;
 	bool venus_dev_init = false;
+	bool guest_ready = false;
 	int rc = 0;
 
 	if (cfg == NULL || cfg->kernel_path == NULL)
@@ -1217,10 +1248,6 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 		goto out;
 	}
 
-	rc = vm_attach_passthrough_devices(&vm, cfg);
-	if (rc < 0)
-		goto out;
-
 	if (nvmm_vcpu_create(&vm.mach, 0, &vm.vcpu) == -1) {
 		fprintf(stderr, "gpu_microvm: nvmm_vcpu_create failed: %s\n",
 			strerror(errno));
@@ -1261,6 +1288,13 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	sigaction(SIGUSR1, &sa, NULL);
 	sigaction(SIGUSR2, &sa, NULL);
 	sigaction(SIGALRM, &sa, NULL);
+
+	// Finish guest-only setup and handle shutdown before touching host PCI.
+	if (g_stop_requested)
+		goto out;
+	rc = vm_attach_passthrough_devices(&vm, cfg);
+	if (rc < 0 || g_stop_requested)
+		goto out;
 
 	if (pthread_create(&vm.power_thread, NULL, vm_power_thread, &vm) == 0)
 		vm.power_thread_started = true;
@@ -1328,6 +1362,12 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 				strerror(errno));
 			rc = venus_from_errno(errno);
 			break;
+		}
+		if (!guest_ready) {
+			const struct venus_shm_header *hdr =
+				(const struct venus_shm_header *)vm.shm_hva;
+			guest_ready = (venus_atomic_load_acq(&hdr->guest_status)
+				& VENUS_STATUS_GUEST_READY) != 0;
 		}
 		if (g_stop_requested || g_watchdog_stop)
 			break;
@@ -1522,13 +1562,15 @@ microvm_run_nvmm(const struct microvm_config *cfg)
 	}
 
 out:
+	if (!guest_ready && venus_dev_init) {
+		const struct venus_shm_header *hdr =
+			(const struct venus_shm_header *)vm.shm_hva;
+		guest_ready = (venus_atomic_load_acq(&hdr->guest_status)
+			& VENUS_STATUS_GUEST_READY) != 0;
+	}
 	g_vm = NULL;
 	{
 		struct stat mst;
-		if (lstat("/tmp/renku-venus.booting", &mst) == 0 &&
-		    S_ISREG(mst.st_mode) && mst.st_uid == geteuid()) {
-			unlink("/tmp/renku-venus.booting");
-		}
 		if (lstat(MICROVM_PID_FILE, &mst) == 0 &&
 		    S_ISREG(mst.st_mode) && mst.st_uid == geteuid()) {
 			unlink(MICROVM_PID_FILE);
@@ -1577,6 +1619,13 @@ out:
 	}
 	if (mach_created)
 		nvmm_machine_destroy(&vm.mach);
+
+	// Keep App Server's boot rendezvous until devices and mappings are released.
+	struct stat marker;
+	if (lstat("/tmp/renku-venus.booting", &marker) == 0
+		&& S_ISREG(marker.st_mode) && marker.st_uid == geteuid()) {
+		unlink("/tmp/renku-venus.booting");
+	}
 	free(initrd);
 	free(bzimage);
 	pthread_cond_destroy(&vm.power_cond);
@@ -1585,6 +1634,8 @@ out:
 	pthread_mutex_destroy(&vm.halt_lock);
 	if (g_stop_requested)
 		return MICROVM_EXIT_OK;
+	if (cfg->pt_count > 0 && !guest_ready)
+		return MICROVM_EXIT_PASSTHROUGH_STARTUP;
 	if (vm.watchdog_tripped || g_watchdog_stop)
 		return MICROVM_EXIT_WATCHDOG;
 	if (rc != 0)

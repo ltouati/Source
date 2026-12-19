@@ -101,6 +101,14 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 		exit 0
 	fi
 
+	# A PCI startup failure can leave the device quiesced; do not hammer it
+	# with retries. Preserve the log for a recovery boot.
+	if [ "$RC" -eq 4 ]; then
+		echo "venus-microvm-launch: PCI startup failed; not retrying" >> "$LOG"
+		rm -f "$BOOT_MARKER" "$SOCK"
+		exit "$RC"
+	fi
+
 	NOW_TS="$(date +%s)"
 	UPTIME=$((NOW_TS - START_TS))
 	if [ "$UPTIME" -ge "$UPTIME_RESET_SEC" ]; then
