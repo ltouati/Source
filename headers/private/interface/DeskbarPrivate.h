@@ -43,8 +43,11 @@ static const uint32 kMsgExpand = 'sexp';
  * Target: kDeskbarSignature ("application/x-vnd.Be-TSKB")
  * Fields (non-"be:" namespace):
  *   "team"   (B_INT32_TYPE, team_id, optional): target team_id; defaults to
- *            message->ReturnAddress().Team(). Must match the sender's team
- *            and a team already tracked by Deskbar.
+ *            message->ReturnAddress().Team() as a convenience when omitted.
+ *            Must refer to a team already tracked by Deskbar. Note that Haiku
+ *            BMessage IPC does not carry kernel-authenticated sender identity,
+ *            so Deskbar cannot verify the sending team (matching Deskbar's
+ *            other private IPC messages).
  *   "width"  (B_INT32_TYPE, required): icon width in pixels (1..128).
  *   "height" (B_INT32_TYPE, required): icon height in pixels (1..128).
  *   "rgba"   (B_RAW_TYPE, required): raw B_RGBA32 pixel buffer of exactly
@@ -53,16 +56,21 @@ static const uint32 kMsgExpand = 'sexp';
  * Producer contract:
  *   The application registers normally via BApplication so the registrar
  *   delivers B_SOME_APP_LAUNCHED with its real team_id and MIME signature.
+ *   Because Deskbar learns about newly launched teams asynchronously from the
+ *   registrar, producers sending immediately from ReadyToRun() should use a
+ *   synchronous SendMessage() and retry briefly if B_ENTRY_NOT_FOUND is
+ *   returned.
  *   Because Deskbar groups teams sharing the same signature under a single
- *   entry, producers that want a distinct Deskbar entry and icon per hosted
- *   application should register each with a distinct signature. Once running
- *   (or whenever its icon changes), the owning team sends kMsgSetTeamIcon.
+ *   BarTeamInfo entry, the custom icon applies to that shared entry until all
+ *   teams in the group quit; producers that want a distinct Deskbar entry and
+ *   icon per hosted application should register each with a distinct
+ *   signature.
  *   Non-square icons are letterboxed (aspect ratio preserved, centered on a
  *   transparent background) when scaled to Deskbar's icon size.
  *
  * Optional reply (B_REPLY):
- *   "error"  (B_INT32_TYPE, status_t): B_OK, B_BAD_VALUE, B_PERMISSION_DENIED,
- *            or B_ENTRY_NOT_FOUND.
+ *   "error"  (B_INT32_TYPE, status_t): B_OK, B_BAD_VALUE, or
+ *            B_ENTRY_NOT_FOUND.
  */
 static const uint32 kMsgSetTeamIcon = 'stti';
 
