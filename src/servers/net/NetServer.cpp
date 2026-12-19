@@ -235,6 +235,38 @@ valid_wifi_hint_token(const char* text, size_t maxLength)
 
 
 static bool
+parse_wifi_hint_line(char* line, const char*& outDevice, uint16& outFreq,
+	const char*& outSsid)
+{
+	size_t len = strlen(line);
+	while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+		line[--len] = '\0';
+
+	char* tab1 = strchr(line, '\t');
+	if (tab1 == NULL)
+		return false;
+	*tab1++ = '\0';
+	char* tab2 = strchr(tab1, '\t');
+	if (tab2 == NULL)
+		return false;
+	*tab2++ = '\0';
+
+	char* end = NULL;
+	long freq = strtol(tab1, &end, 10);
+	if (end == tab1 || *end != '\0' || freq < 2300 || freq > 6000)
+		return false;
+	if (!valid_wifi_hint_token(line, IF_NAMESIZE - 1)
+		|| !valid_wifi_hint_token(tab2, IEEE80211_NWID_LEN))
+		return false;
+
+	outDevice = line;
+	outFreq = (uint16)freq;
+	outSsid = tab2;
+	return true;
+}
+
+
+static bool
 load_wifi_hint(const char* device, uint16& outFreq, BString& outSsid)
 {
 	if (!valid_wifi_hint_token(device, IF_NAMESIZE - 1))
@@ -258,31 +290,15 @@ load_wifi_hint(const char* device, uint16& outFreq, BString& outSsid)
 	int32 count = 0;
 	while (count < 64 && fgets(line, sizeof(line), file) != NULL) {
 		count++;
-		size_t len = strlen(line);
-		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
-			line[--len] = '\0';
-
-		char* tab1 = strchr(line, '\t');
-		if (tab1 == NULL)
-			continue;
-		*tab1++ = '\0';
-		if (strcmp(line, device) != 0)
+		const char* parsedDevice = NULL;
+		const char* parsedSsid = NULL;
+		uint16 parsedFreq = 0;
+		if (!parse_wifi_hint_line(line, parsedDevice, parsedFreq, parsedSsid)
+			|| strcmp(parsedDevice, device) != 0)
 			continue;
 
-		char* tab2 = strchr(tab1, '\t');
-		if (tab2 == NULL)
-			continue;
-		*tab2++ = '\0';
-
-		char* end = NULL;
-		long freq = strtol(tab1, &end, 10);
-		if (end == tab1 || *end != '\0' || freq < 2300 || freq > 6000)
-			continue;
-		if (!valid_wifi_hint_token(tab2, IEEE80211_NWID_LEN))
-			continue;
-
-		outFreq = (uint16)freq;
-		outSsid = tab2;
+		outFreq = parsedFreq;
+		outSsid = parsedSsid;
 		found = true;
 		break;
 	}
@@ -313,29 +329,16 @@ save_wifi_hint(const char* device, uint16 freq, const char* ssid)
 			close(inFd);
 		} else {
 			char line[256];
-			while (hints.size() < 64 && fgets(line, sizeof(line), file) != NULL) {
-				size_t len = strlen(line);
-				while (len > 0 && (line[len - 1] == '\n'
-						|| line[len - 1] == '\r'))
-					line[--len] = '\0';
-				char* tab1 = strchr(line, '\t');
-				if (tab1 == NULL)
+			for (int32 count = 0; count < 64
+				&& fgets(line, sizeof(line), file) != NULL; count++) {
+				const char* parsedDevice = NULL;
+				const char* parsedSsid = NULL;
+				uint16 parsedFreq = 0;
+				if (!parse_wifi_hint_line(line, parsedDevice, parsedFreq,
+						parsedSsid))
 					continue;
-				*tab1++ = '\0';
-				char* tab2 = strchr(tab1, '\t');
-				if (tab2 == NULL)
-					continue;
-				*tab2++ = '\0';
-				char* end = NULL;
-				long parsedFreq = strtol(tab1, &end, 10);
-				if (end == tab1 || *end != '\0'
-					|| parsedFreq < 2300 || parsedFreq > 6000)
-					continue;
-				if (!valid_wifi_hint_token(line, IF_NAMESIZE - 1)
-					|| !valid_wifi_hint_token(tab2, IEEE80211_NWID_LEN))
-					continue;
-				hints[line] = std::make_pair((uint16)parsedFreq,
-					std::string(tab2));
+				hints[parsedDevice] = std::make_pair(parsedFreq,
+					std::string(parsedSsid));
 			}
 			fclose(file);
 		}
