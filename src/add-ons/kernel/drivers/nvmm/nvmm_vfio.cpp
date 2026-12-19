@@ -21,6 +21,7 @@
 
 extern "C" {
 #include "nvmm_pt.h"
+#include "nvmm_igd_display.h"
 #include "nvmm_irqchip.h"
 #include "nvmm_vtd_logic.h"
 }
@@ -196,63 +197,76 @@ nvmm_pt_do_flr(pci_module_info *pci, uint8_t bus, uint8_t dev, uint8_t func,
 }
 
 
+struct nvmm_igd_display_snapshot {
+	area_id area;
+	volatile uint32_t *mmio;
+	struct nvmm_igd_display_state state;
+};
+
+
+static void
+nvmm_pt_release_igd_snapshot(struct nvmm_igd_display_snapshot *snapshot,
+	bool restore)
+{
+	if (snapshot->area < 0)
+		return;
+	if (restore)
+		nvmm_igd_restore(snapshot->mmio, &snapshot->state);
+	delete_area(snapshot->area);
+	snapshot->area = -1;
+}
+
+
 /*
  * Quiesce active Intel IGD UEFI GOP / i915 primary/cursor display planes BEFORE
  * disabling Bus Master or transitioning VT-d remapping on DRHD[0]. Otherwise
  * the live display engine keeps issuing DMA reads to stolen/guest RAM across
  * the VT-d transition, causing DMA faults and scrambled screen noise.
  */
-static void
+static int
 nvmm_pt_quiesce_igd_display(pci_module_info *pci, uint8_t bus, uint8_t dev,
-	uint8_t func, const struct nvmm_pt_bar_desc bars[6])
+	uint8_t func, const struct nvmm_pt_bar_desc bars[6],
+	struct nvmm_igd_display_snapshot *snapshot = NULL)
 {
-	if (bars[0].hpa == 0 || (bars[0].flags & NVMM_PT_BAR_IO) != 0 ||
-	    bars[0].size < 0x80000ULL || (bars[0].hpa & (B_PAGE_SIZE - 1)) != 0 ||
-	    bars[0].hpa > UINT64_MAX - 0x74000ULL)
-		return;
-
 	uint16_t cmd = (uint16_t)pci->read_pci_config(bus, dev, func,
 		PCI_command, 2);
+	if (cmd == UINT16_MAX)
+		return EIO;
 	if ((cmd & PCI_command_memory) == 0)
-		return;
+		return 0;
+	if (bars[0].hpa == 0 || (bars[0].flags & NVMM_PT_BAR_IO) != 0 ||
+	    bars[0].size < 0x80000ULL || (bars[0].hpa & (B_PAGE_SIZE - 1)) != 0 ||
+	    bars[0].hpa > UINT64_MAX - 0x74000ULL) {
+		return EINVAL;
+	}
 
 	void *va = NULL;
 	area_id area = map_physical_memory("nvmm_igd_quiesce",
 		(phys_addr_t)(bars[0].hpa + 0x70000ULL), 0x4000,
 		B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &va);
-	if (area < 0 || va == NULL)
-		return;
-
-	volatile uint32_t *mmio = (volatile uint32_t *)va;
-	bool disabled_any = false;
-
-	/* Pipes A, B, C: DSPxCNTR/PLANE_CTL_1 at +0x180, DSPxSURF at +0x19C */
-	for (uint32_t pipe = 0; pipe < 3; pipe++) {
-		uint32_t base = pipe * 0x1000U;
-		uint32_t ctl = mmio[(base + 0x180U) / 4U];
-		if (ctl != 0xFFFFFFFFU && (ctl & (1U << 31)) != 0) {
-			mmio[(base + 0x180U) / 4U] = ctl & ~(1U << 31);
-			mmio[(base + 0x19CU) / 4U] = 0U;
-			disabled_any = true;
-		}
-		uint32_t cur = mmio[(base + 0x080U) / 4U];
-		if (cur != 0xFFFFFFFFU && (cur & 0x3FU) != 0) {
-			mmio[(base + 0x080U) / 4U] = 0U;
-			mmio[(base + 0x084U) / 4U] = 0U;
-			disabled_any = true;
-		}
+	if (area < 0)
+		return EIO;
+	if (va == NULL) {
+		delete_area(area);
+		return EIO;
 	}
 
-	/* Readback to flush posted MMIO writes */
-	(void)mmio[0x180U / 4U];
-	delete_area(area);
+	volatile uint32_t *mmio = (volatile uint32_t *)va;
+	bool disabled_any = nvmm_igd_quiesce(mmio,
+		snapshot != NULL ? &snapshot->state : NULL);
+	if (snapshot != NULL && disabled_any) {
+		snapshot->area = area;
+		snapshot->mmio = mmio;
+	} else
+		delete_area(area);
 
 	/* Allow ~1.5 VBlanks (at 60 Hz) for double-buffered plane disable to latch */
 	if (disabled_any) {
 		dprintf("nvmm_vfio: quiesced active Intel IGD boot display planes\n");
 		snooze(25000);
 	}
+	return 0;
 }
 
 
@@ -547,32 +561,142 @@ nvmm_pt_gpa_is_pinned(struct nvmm_machine *mach, gpaddr_t gpa, size_t size)
 /* IOCTL Implementations                                                      */
 /* -------------------------------------------------------------------------- */
 
+static bool
+nvmm_pt_is_intel_igd(const pci_info &info)
+{
+	return info.bus == 0 && info.device == 2 && info.function == 0
+		&& info.vendor_id == 0x8086U && info.class_base == PCI_display;
+}
+
+
+static int
+nvmm_pt_read_endpoint(pci_module_info *pci, uint16_t segment, uint8_t bus,
+	uint8_t dev, uint8_t func, pci_info *info)
+{
+	if (segment != 0)
+		return ENOTSUP;
+	if (dev >= 32 || func >= 8)
+		return EINVAL;
+	if (!nvmm_pt_find_pci_info(pci, bus, dev, func, info))
+		return ENOENT;
+	if ((info->header_type & PCI_header_type_mask) != PCI_header_type_generic
+		|| info->class_base == PCI_bridge) {
+		return EPERM;
+	}
+	return 0;
+}
+
+
+extern "C" int
+nvmm_pt_pci_check(const struct nvmm_ioc_pci_check *args)
+{
+	if (args->reserved[0] != 0 || args->reserved[1] != 0 || args->reserved[2] != 0)
+		return EINVAL;
+	pci_module_info *pci;
+	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) != B_OK)
+		return ENODEV;
+
+	pci_info info;
+	int error = nvmm_pt_read_endpoint(pci, args->segment, args->bus, args->dev,
+		args->func, &info);
+	if (error == 0) {
+		uint32_t flags = nvmm_pt_is_intel_igd(info) ? NVMM_VTD_ATTACH_IGD_RMRR_OK : 0;
+		error = nvmm_vtd_check_device(args->segment, args->bus, args->dev,
+			args->func, flags);
+	}
+	put_module(B_PCI_MODULE_NAME);
+	return error;
+}
+
+
+struct nvmm_pt_quiesce_context {
+	pci_module_info *pci;
+	struct nvmm_pt_device *device;
+};
+
+
+static int
+nvmm_pt_wait_for_dma(const struct nvmm_pt_device *device, pci_module_info *pci)
+{
+	// For legacy endpoints without PCIe or AF TP status, retain the manual
+	// attach behavior after BME is masked. This is not a confirmed drain.
+	for (int i = 0; i < 100; i++) {
+		bool pending = false;
+		// A PCIe function can have outstanding requests even without FLR.
+		if (device->pcie_cap_off != 0) {
+			uint16_t status = (uint16_t)pci->read_pci_config(device->bus,
+				device->dev, device->func, (uint16_t)(device->pcie_cap_off + 0x0A), 2);
+			if (status == UINT16_MAX)
+				return EIO;
+			pending = (status & PCIE_DEVSTA_TRANS_PENDING) != 0;
+		}
+		if (device->af_cap_off != 0) {
+			uint8_t status = (uint8_t)pci->read_pci_config(device->bus,
+				device->dev, device->func, (uint16_t)(device->af_cap_off + 0x05), 1);
+			if (status == UINT8_MAX)
+				return EIO;
+			pending |= (status & PCI_AF_STATUS_TP) != 0;
+		}
+		if (!pending)
+			return 0;
+		snooze(1000);
+	}
+	return ETIMEDOUT;
+}
+
+
+static int
+nvmm_pt_quiesce_for_attach(void *cookie)
+{
+	struct nvmm_pt_quiesce_context *context = (struct nvmm_pt_quiesce_context *)cookie;
+	pci_module_info *pci = context->pci;
+	const struct nvmm_pt_device *device = context->device;
+	uint16_t command = (uint16_t)pci->read_pci_config(device->bus, device->dev,
+		device->func, PCI_command, 2);
+	if (command == UINT16_MAX)
+		return EIO;
+
+	struct nvmm_igd_display_snapshot snapshot = {};
+	snapshot.area = -1;
+	if (device->is_intel_igd) {
+		int error = nvmm_pt_quiesce_igd_display(pci, device->bus, device->dev,
+			device->func, device->bars, &snapshot);
+		if (error != 0)
+			return error;
+	}
+	pci->write_pci_config(device->bus, device->dev, device->func, PCI_command, 2,
+		(command & ~PCI_command_master) | PCI_command_int_disable);
+	uint16_t current = (uint16_t)pci->read_pci_config(device->bus, device->dev,
+		device->func, PCI_command, 2);
+	int error = (current & PCI_command_master) != 0
+		? EIO : nvmm_pt_wait_for_dma(device, pci);
+	if (error != 0) {
+		// The caller has not changed this requester's DMA context yet.
+		pci->write_pci_config(device->bus, device->dev, device->func,
+			PCI_command, 2, command);
+	}
+	nvmm_pt_release_igd_snapshot(&snapshot, error != 0);
+	return error;
+}
+
+
 extern "C" int
 nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 {
 	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
 	if (pt == NULL)
 		return ENOMEM;
-	if (args->segment != 0)
-		return ENOTSUP;
-	if (args->dev >= 32 || args->func >= 8)
-		return EINVAL;
 
 	pci_module_info *pci = NULL;
 	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) != B_OK)
 		return ENODEV;
 
 	pci_info pinfo;
-	if (!nvmm_pt_find_pci_info(pci, args->bus, args->dev, args->func, &pinfo)) {
+	int error = nvmm_pt_read_endpoint(pci, args->segment, args->bus, args->dev,
+		args->func, &pinfo);
+	if (error != 0) {
 		put_module(B_PCI_MODULE_NAME);
-		return ENOENT;
-	}
-
-	/* SECURITY: never allow attaching PCI/host/ISA bridges or non-endpoint headers */
-	if ((pinfo.header_type & PCI_header_type_mask) != PCI_header_type_generic ||
-	    pinfo.class_base == PCI_bridge) {
-		put_module(B_PCI_MODULE_NAME);
-		return EPERM;
+		return error;
 	}
 
 	mutex_lock(&pt->lock);
@@ -624,12 +748,8 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 	slot->func = args->func;
 	slot->reserved_pci = true;
 
-	uint32_t attach_flags = 0;
-	if (args->segment == 0 && args->bus == 0 && args->dev == 2 && args->func == 0
-	    && pinfo.vendor_id == 0x8086U && pinfo.class_base == PCI_display) {
-		slot->is_intel_igd = true;
-		attach_flags |= NVMM_VTD_ATTACH_IGD_RMRR_OK;
-	}
+	slot->is_intel_igd = nvmm_pt_is_intel_igd(pinfo);
+	uint32_t attach_flags = slot->is_intel_igd ? NVMM_VTD_ATTACH_IGD_RMRR_OK : 0;
 
 	/* Detect PCIe FLR or PCI Advanced Features (AF) FLR capability.
 	 * Skip AF FLR on Intel IGD (0000:00:02.0): Haswell/Broadwell/Skylake
@@ -641,41 +761,34 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 		PCI_CAP_ID_PCIE, &pcie_off) == B_OK && pcie_off != 0) {
 		uint32_t devcap = pci->read_pci_config(args->bus, args->dev,
 			args->func, (uint16_t)(pcie_off + 0x04), 4);
-		if ((devcap & PCIE_DEVCAP_FLR) != 0) {
-			slot->has_flr = true;
-			slot->pcie_cap_off = pcie_off;
-		}
+		slot->has_flr = (devcap & PCIE_DEVCAP_FLR) != 0;
+		slot->pcie_cap_off = pcie_off;
 	}
 	uint8_t af_off = 0;
-	if (!slot->has_flr && !slot->is_intel_igd
-	    && pci->find_pci_capability(args->bus, args->dev, args->func,
-		PCI_CAP_ID_AF, &af_off) == B_OK && af_off != 0) {
+	if (pci->find_pci_capability(args->bus, args->dev, args->func,
+			PCI_CAP_ID_AF, &af_off) == B_OK && af_off != 0) {
 		uint8_t afcap = (uint8_t)pci->read_pci_config(args->bus, args->dev,
 			args->func, (uint16_t)(af_off + 0x03), 1);
-		if ((afcap & (PCI_AF_CAP_TP | PCI_AF_CAP_FLR))
-		    == (PCI_AF_CAP_TP | PCI_AF_CAP_FLR)) {
-			slot->has_af_flr = true;
+		// AF Transactions Pending is independent of whether FLR is safe.
+		if (afcap != UINT8_MAX && (afcap & PCI_AF_CAP_TP) != 0) {
 			slot->af_cap_off = af_off;
-			dprintf("nvmm_vfio: detected PCI AF FLR on %02x:%02x.%u (cap=0x%02x)\n",
-				args->bus, args->dev, args->func, af_off);
+			slot->has_af_flr = !slot->has_flr && !slot->is_intel_igd
+				&& (afcap & PCI_AF_CAP_FLR) != 0;
+			if (slot->has_af_flr) {
+				dprintf("nvmm_vfio: detected PCI AF FLR on %02x:%02x.%u (cap=0x%02x)\n",
+					args->bus, args->dev, args->func, af_off);
+			}
 		}
 	}
 
 	nvmm_pt_read_bars(pci, &pinfo, slot->bars);
 
-	if (slot->is_intel_igd) {
-		nvmm_pt_quiesce_igd_display(pci, args->bus, args->dev, args->func,
-			slot->bars);
-	}
-
-	/* Quiesce device & perform FLR BEFORE binding to VT-d */
-	nvmm_pt_do_flr(pci, args->bus, args->dev, args->func,
-		slot->has_flr, slot->pcie_cap_off,
-		slot->has_af_flr, slot->af_cap_off);
-
-	/* Bind device into VM's isolated Intel VT-d domain */
+	// Validate the requester and prepare the IOMMU before the quiesce callback.
+	// FLR is irreversible, so leave it until after the isolated bind succeeds.
+	struct nvmm_pt_quiesce_context context = {pci, slot};
 	int vtd_err = nvmm_vtd_attach_device(pt->vtd_domain, args->segment,
-		args->bus, args->dev, args->func, attach_flags);
+		args->bus, args->dev, args->func, attach_flags,
+		nvmm_pt_quiesce_for_attach, &context);
 	if (vtd_err != 0) {
 		(void)pci->unreserve_device(args->bus, args->dev, args->func,
 			"nvmm_vfio", mach);
@@ -684,6 +797,9 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 		put_module(B_PCI_MODULE_NAME);
 		return vtd_err;
 	}
+
+	nvmm_pt_do_flr(pci, args->bus, args->dev, args->func,
+		slot->has_flr, slot->pcie_cap_off, slot->has_af_flr, slot->af_cap_off);
 
 	slot->vtd_attached = true;
 	slot->handle = ++pt->next_handle;

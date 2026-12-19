@@ -242,6 +242,14 @@ struct nvmm_ioc_iommu_info {
 	uint32_t fault_count;
 };
 
+struct nvmm_ioc_pci_check {
+	uint16_t segment;
+	uint8_t bus;
+	uint8_t dev;
+	uint8_t func;
+	uint8_t reserved[3];
+};
+
 struct nvmm_ioc_pci_attach {
 	/* input */
 	nvmm_machid_t machid;
@@ -343,5 +351,6 @@ struct nvmm_ioc_iommu_unmap {
 #define NVMM_IOC_IOMMU_MAP		_IOW ('N', 36, struct nvmm_ioc_iommu_map)
 #define NVMM_IOC_IOMMU_UNMAP		_IOW ('N', 37, struct nvmm_ioc_iommu_unmap)
 #define NVMM_IOC_IOMMU_CAPABILITY	_IOR ('N', 38, uint32_t)
+#define NVMM_IOC_PCI_CHECK		_IOW ('N', 39, struct nvmm_ioc_pci_check)
 
 #endif /* _NVMM_IOCTL_H_ */

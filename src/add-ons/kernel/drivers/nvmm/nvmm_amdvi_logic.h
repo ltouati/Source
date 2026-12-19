@@ -551,6 +551,17 @@ amdvi_device_has_ivmd(const struct amdvi_ivrs_info *info,
 	return false;
 }
 
+
+/* IVRS may route this BDF through an alias requester ID. Check both. */
+static inline bool
+amdvi_requester_has_ivmd(const struct amdvi_ivrs_info *info, uint8_t bus,
+	uint8_t dev, uint8_t func, uint16_t effective_devid)
+{
+	return amdvi_device_has_ivmd(info, bus, dev, func)
+		|| amdvi_device_has_ivmd(info, (uint8_t)(effective_devid >> 8),
+			(uint8_t)((effective_devid >> 3) & 31U), (uint8_t)(effective_devid & 7U));
+}
+
 /* -------------------------------------------------------------------------- */
 /* 256-bit Device Table Entry (DTE) Encoding / Decoding                       */
 /* -------------------------------------------------------------------------- */

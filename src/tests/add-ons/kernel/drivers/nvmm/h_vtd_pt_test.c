@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nvmm_igd_display.h"
 #include "nvmm_vtd_logic.h"
 
 /* -------------------------------------------------------------------------- */
@@ -161,6 +162,16 @@ test_vtd_caps_and_fault_decode(void)
 	assert(caps.levels == 3);
 	assert(caps.aw_code == VTD_CTX_AW_39BIT);
 	assert(caps.coherent);
+	assert(vtd_caps_supports_level(&caps, 3));
+	assert(!vtd_caps_supports_level(&caps, 4));
+	assert(!vtd_caps_supports_level(&caps, 2));
+
+	uint64_t cap48 = (1ULL << 10); /* 48-bit-only is not 39-bit support. */
+	vtd_decode_caps(cap48, 1ULL, &caps);
+	assert(vtd_caps_supports_level(&caps, 4));
+	assert(!vtd_caps_supports_level(&caps, 3));
+	/* Units with disjoint SAGAW support cannot share one VM domain. */
+	assert(vtd_level_from_sagaw((uint8_t)((cap39 & cap48) >> 8)) == 0);
 
 	/* FRCD fault record decoding */
 	uint64_t frcd_lo = 0x0000000123456000ULL;
@@ -532,6 +543,36 @@ test_vtd_pa_table_collision_delete(void)
 }
 
 
+static void
+test_igd_pre_bind_restore(void)
+{
+	uint32_t regs[NVMM_IGD_PIPE_COUNT * NVMM_IGD_PIPE_STRIDE / 4] = {0};
+	const uint32_t pipe_b = NVMM_IGD_PIPE_STRIDE / 4;
+	const uint32_t pipe_c = pipe_b * 2;
+	regs[NVMM_IGD_PLANE_CTL / 4] = NVMM_IGD_PLANE_ENABLED | 0x12000U;
+	regs[NVMM_IGD_PLANE_SURF / 4] = 0x234000U;
+	regs[pipe_b + NVMM_IGD_CURSOR_CTL / 4] = 0x23U;
+	regs[pipe_b + NVMM_IGD_CURSOR_BASE / 4] = 0x678000U;
+	regs[pipe_c + NVMM_IGD_PLANE_CTL / 4] = UINT32_MAX;
+	regs[pipe_c + NVMM_IGD_CURSOR_CTL / 4] = UINT32_MAX;
+	uint32_t original[sizeof(regs) / sizeof(regs[0])];
+	memcpy(original, regs, sizeof(regs));
+
+	struct nvmm_igd_display_state state;
+	assert(nvmm_igd_quiesce(regs, &state));
+	assert(state.planes == 1 && state.cursors == 2);
+	assert(regs[NVMM_IGD_PLANE_CTL / 4] == 0x12000U);
+	assert(regs[NVMM_IGD_PLANE_SURF / 4] == 0);
+	assert(regs[pipe_b + NVMM_IGD_CURSOR_CTL / 4] == 0);
+	assert(regs[pipe_b + NVMM_IGD_CURSOR_BASE / 4] == 0);
+	assert(regs[pipe_c + NVMM_IGD_PLANE_CTL / 4] == UINT32_MAX);
+	assert(regs[pipe_c + NVMM_IGD_CURSOR_CTL / 4] == UINT32_MAX);
+	nvmm_igd_restore(regs, &state);
+	assert(memcmp(original, regs, sizeof(regs)) == 0);
+	puts("  [PASS] test_igd_pre_bind_restore");
+}
+
+
 int
 main(void)
 {
@@ -541,6 +582,7 @@ main(void)
 	test_vtd_slpt_4level_and_3level();
 	test_pt_bar_and_config_validation();
 	test_vtd_pa_table_collision_delete();
+	test_igd_pre_bind_restore();
 	printf("All Intel VT-d & VFIO-lite tests PASSED!\n");
 	return 0;
 }

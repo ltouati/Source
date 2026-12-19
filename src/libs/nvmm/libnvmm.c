@@ -781,6 +781,19 @@ nvmm_iommu_capability(uint32_t *kind)
 }
 
 int
+nvmm_pci_check(uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func)
+{
+	struct nvmm_ioc_pci_check args;
+	memset(&args, 0, sizeof(args));
+	args.segment = segment;
+	args.bus = bus;
+	args.dev = dev;
+	args.func = func;
+	return ioctl(nvmm_fd, NVMM_IOC_PCI_CHECK, &args);
+}
+
+
+int
 nvmm_pci_attach(struct nvmm_machine *mach, uint16_t segment,
     uint8_t bus, uint8_t dev, uint8_t func,
     struct nvmm_ioc_pci_attach *out_info)
