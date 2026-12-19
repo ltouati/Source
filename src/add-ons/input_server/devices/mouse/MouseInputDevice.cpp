@@ -394,7 +394,7 @@ MouseDevice::_ControlThread()
 #endif
 
 	// touchpads only
-	touchpad_movement lastTouchpadMovement;
+	touchpad_movement lastTouchpadMovement = {};
 	bigtime_t touchpadEventTimeout = B_INFINITE_TIMEOUT;
 
 	while (fActive) {
@@ -422,17 +422,26 @@ MouseDevice::_ControlThread()
 			touchpad_read read;
 			read.timeout = touchpadEventTimeout;
 
-			status_t status = ioctl(fDevice, MS_READ_TOUCHPAD, &read, sizeof(read));
-			if (status < 0)
-				status = errno;
-			if (status == B_TIMED_OUT || status == B_WOULD_BLOCK || status == B_BAD_DATA) {
+			status_t status;
+			if (touchpadEventTimeout == 0) {
+				status = B_OK;
 				read.event = MS_READ_TOUCHPAD;
 				read.u.touchpad = lastTouchpadMovement;
-			} else if (status != B_OK && status != B_INTERRUPTED) {
-				LOG_ERROR("Mouse (touchpad) device exiting, %s\n", strerror(errno));
-				_ControlThreadCleanup();
-				// TOAST!
-				return;
+			} else {
+				status = ioctl(fDevice, MS_READ_TOUCHPAD, &read, sizeof(read));
+				if (status < 0)
+					status = errno;
+				if (status == B_TIMED_OUT || status == B_WOULD_BLOCK || status == B_BAD_DATA) {
+					read.event = MS_READ_TOUCHPAD;
+					read.u.touchpad = lastTouchpadMovement;
+				} else if (status == B_INTERRUPTED) {
+					continue;
+				} else if (status != B_OK) {
+					LOG_ERROR("Mouse (touchpad) device exiting, %s\n", strerror(errno));
+					_ControlThreadCleanup();
+					// TOAST!
+					return;
+				}
 			}
 
 			if (read.event == MS_READ_TOUCHPAD) {
