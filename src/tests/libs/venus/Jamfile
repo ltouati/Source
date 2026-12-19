@@ -29,4 +29,9 @@ if $(TARGET_ARCH) = x86_64 {
 		venus_perf_concurrency_test.c
 		: libvenus_transport.so
 	;
+
+	SimpleTest venus_audio_smoke_test :
+		venus_audio_smoke_test.cpp
+		: be media libvenus_transport.so [ TargetLibstdc++ ]
+	;
 }
