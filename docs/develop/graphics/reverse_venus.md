@@ -294,15 +294,22 @@ gpu_microvm --kernel /boot/home/bzImage \
 ### Single-GPU Boot Probe
 
 Run `gpu_microvm --probe` to report the PCI GPU and whether NVMM has an
-IOMMU available. The probe does not create a VM, reserve devices, or
-change the display. For Intel IGD it also reports the detected host and
+IOMMU available. The probe does not create a VM, reserve devices, change
+scanout, or consume pending IOMMU faults. On kernels without the capability
+query it reports IOMMU availability as unknown. For Intel IGD it also reports the detected host and
 LPC bridge IDs. Multiple display controllers are deliberately not
 selected until hybrid GPU routing is supported.
 
 The guest package builder writes a vendor marker to `data/venus/profile`
 alongside the existing kernel and initramfs paths. The probe reports a
-match only if both image files and the corresponding marker are present.
-Older guest packages without the marker still work with manual configuration.
+label match only if both nonempty image files and the exact marker are
+present; it does not validate the image contents. Older packages without
+the marker and custom vendor labels still work with manual configuration.
+
+`--probe` returns 0 for a single recognized GPU and a reported IOMMU, even
+if no guest marker matches. It returns 2 if recovery policy disables Venus,
+PCI enumeration fails, no GPU is recognized, or IOMMU status is not available.
+Invalid command-line arguments return 1. No probe result authorizes takeover.
 
 The probe is informational only. `gpu_microvm` still requires an explicit
 boot configuration to take over a PCI GPU. Do not enable automatic takeover
@@ -318,3 +325,12 @@ mode** and **Fail-safe video mode** options also disable Venus. To opt out
 persistently, set `disable_gpu_microvm true` in
 `/boot/system/settings/kernel/drivers/venus`. Both `gpu_microvm` and
 `app_server` honor these settings and leave the display to native drivers.
+Use a regular settings file: unreadable or malformed recovery settings, or
+an unrecognized value for `disable_gpu_microvm`, leave Venus disabled.
+
+For an existing boot job, update its command to
+`/boot/system/bin/venus-microvm-launch`. The packaged supervisor uses the
+packaged VMM by default and checks its `--check-boot` policy before each
+launch, including when `VMM_BIN` explicitly selects an older binary. Replace
+any separately installed supervisor; old scripts do not run this check.
+Installing these binaries does not enable a boot job.

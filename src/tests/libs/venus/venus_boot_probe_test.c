@@ -5,9 +5,16 @@
 
 #include "boot_probe.h"
 
-#include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#define CHECK(condition) do { \
+	if (!(condition)) { \
+		fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition); \
+		exit(1); \
+	} \
+} while (0)
 
 
 static struct microvm_pci_function
@@ -38,48 +45,46 @@ test_intel_bridge_pair(void)
 	microvm_probe_observe(&state, &lpc);
 	microvm_probe_observe(&state, &hda);
 	microvm_probe_observe(&state, &gpu);
-	assert(microvm_probe_select(&state, true) == MICROVM_GPU_NONE);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_NONE);
 	microvm_probe_observe(&state, &host);
 	microvm_probe_observe(&state, &other);
-	assert(microvm_probe_select(&state, true) == MICROVM_GPU_INTEL);
-	assert(microvm_probe_select(&state, false) == MICROVM_GPU_NONE);
-	assert(state.display_count == 1);
-	assert(state.intel_host_id == 0x0d04 && state.intel_lpc_id == 0x8c4b);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_INTEL);
+	CHECK(state.display_count == 1);
+	CHECK(state.intel_host_id == 0x0d04 && state.intel_lpc_id == 0x8c4b);
 
 	// Don't select either device on a hybrid system in the single-GPU phase.
 	other = pci(0, 1, 0, 0, 0x10de, 0x25a2, 3, 2);
 	microvm_probe_observe(&state, &other);
-	assert(microvm_probe_select(&state, true) == MICROVM_GPU_NONE);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_NONE);
 }
 
 
 static void
-test_discrete_and_fallback(void)
+test_discrete_and_unsupported(void)
 {
 	struct microvm_probe_state state = {0};
-	assert(microvm_probe_select(&state, true) == MICROVM_GPU_NONE);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_NONE);
 
 	struct microvm_pci_function gpu = pci(0, 1, 0, 0, 0x1002, 0x164e, 3, 0);
 	microvm_probe_observe(&state, &gpu);
-	assert(microvm_probe_select(&state, true) == MICROVM_GPU_AMD);
-	assert(strcmp(microvm_profile_name(MICROVM_GPU_AMD), "amd") == 0);
-	assert(microvm_probe_select(&state, false) == MICROVM_GPU_NONE);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_AMD);
+	CHECK(strcmp(microvm_profile_name(MICROVM_GPU_AMD), "amd") == 0);
 
 	state = (struct microvm_probe_state){0};
 	gpu = pci(0, 1, 0, 0, 0x10de, 0x25a2, 3, 2);
 	microvm_probe_observe(&state, &gpu);
-	assert(microvm_probe_select(&state, true) == MICROVM_GPU_NVIDIA);
-	assert(strcmp(microvm_profile_name(MICROVM_GPU_NVIDIA), "nvidia") == 0);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_NVIDIA);
+	CHECK(strcmp(microvm_profile_name(MICROVM_GPU_NVIDIA), "nvidia") == 0);
 
 	state.display.address.segment = 1;
-	assert(microvm_probe_select(&state, true) == MICROVM_GPU_NONE);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_NONE);
 	state.display.address.segment = 0;
 	state.display.sub_class = 1;
-	assert(microvm_probe_select(&state, true) == MICROVM_GPU_NONE);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_NONE);
 	state.display.sub_class = 0;
 	state.display.vendor_id = 0x1234; // QEMU VGA
-	assert(microvm_probe_select(&state, true) == MICROVM_GPU_NONE);
-	assert(microvm_profile_name(MICROVM_GPU_NONE) == NULL);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_NONE);
+	CHECK(microvm_profile_name(MICROVM_GPU_NONE) == NULL);
 }
 
 
@@ -87,7 +92,7 @@ int
 main(void)
 {
 	test_intel_bridge_pair();
-	test_discrete_and_fallback();
-	puts("PASS: single-GPU boot selection, bridge discovery, and native fallback");
+	test_discrete_and_unsupported();
+	puts("PASS: single-GPU boot selection, bridge discovery, and unsupported topologies");
 	return 0;
 }

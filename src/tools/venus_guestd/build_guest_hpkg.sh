@@ -10,7 +10,7 @@
 set -eu
 
 VENDOR="intel"
-VERSION="1.0.0-1"
+VERSION="1.0.0-2"
 ARCH="x86_64"
 KERNEL=""
 INITRD=""
@@ -25,7 +25,7 @@ Usage: $0 --kernel <bzImage> --initrd <initramfs.cpio.gz> [options]
 
 Options:
   --vendor <name>        GPU vendor profile (intel|amd|nvidia, default: intel)
-  --version <ver>        Package version (default: 1.0.0-1)
+  --version <ver>        Package version (default: 1.0.0-2)
   --arch <arch>          Package architecture (default: x86_64)
   --outdir <dir>         Output directory (default: .)
   --package-bin <path>   Path to Haiku 'package' tool (default: auto-detect)

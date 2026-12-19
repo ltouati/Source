@@ -20,15 +20,8 @@ SOCK="${SOCK:-/tmp/renku-venus.sock}"
 LOG="${LOG:-/var/log/venus-microvm.log}"
 PREV_LOG="${PREV_LOG:-/var/log/venus-microvm.prev.log}"
 
-if [ -n "${VMM_BIN:-}" ] && [ -x "$VMM_BIN" ]; then
-	:
-elif [ -x /boot/system/non-packaged/bin/gpu_microvm ]; then
-	VMM_BIN="/boot/system/non-packaged/bin/gpu_microvm"
-elif [ -x /boot/system/bin/gpu_microvm ]; then
-	VMM_BIN="/boot/system/bin/gpu_microvm"
-else
-	exit 1
-fi
+PACKAGED_VMM=/boot/system/bin/gpu_microvm
+VMM_BIN="${VMM_BIN:-$PACKAGED_VMM}"
 
 SHUTDOWN_REQUESTED=0
 CHILD_PID=""
@@ -53,6 +46,17 @@ WINDOW_START="$(date +%s)"
 BACKOFF_SEC="$BACKOFF_INIT"
 
 while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
+	# Check policy with the current packaged binary before changing the socket
+	# or starting any operator-specified VMM, which might be an older build.
+	BOOT_STATUS=0
+	"$PACKAGED_VMM" --check-boot || BOOT_STATUS=$?
+	case "$BOOT_STATUS" in
+		0) ;;
+		2) exit 0 ;;
+		*) echo "venus-microvm-launch: cannot check recovery policy" >&2; exit 1 ;;
+	esac
+	[ -x "$VMM_BIN" ] || exit 1
+
 	rm -f "$SOCK" "$BOOT_MARKER"
 	( umask 022; set -C; : > "$BOOT_MARKER" ) 2>/dev/null || true
 

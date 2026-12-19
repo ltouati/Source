@@ -64,10 +64,10 @@ microvm_probe_observe(struct microvm_probe_state* state,
 
 
 static inline enum microvm_gpu_profile
-microvm_probe_select(const struct microvm_probe_state* state, bool has_iommu)
+microvm_probe_select(const struct microvm_probe_state* state)
 {
 	const struct microvm_pci_function* gpu = &state->display;
-	if (!has_iommu || state->display_count != 1 || gpu->address.segment != 0
+	if (state->display_count != 1 || gpu->address.segment != 0
 		|| gpu->address.dev >= 32 || gpu->address.func >= 8
 		|| !microvm_id_valid(gpu->device_id)
 		|| (gpu->sub_class != 0 && gpu->sub_class != 2 && gpu->sub_class != 0x80)) {

@@ -147,6 +147,8 @@ int nvmm_vpic_set_irq(struct nvmm_machine *mach, int irq, bool level);
 
 /* Intel VT-d IOMMU & VFIO-lite PCIe Passthrough */
 int nvmm_iommu_info(struct nvmm_ioc_iommu_info *info);
+/* Report the IOMMU kind without reading or acknowledging fault records. */
+int nvmm_iommu_capability(uint32_t *kind);
 int nvmm_pci_attach(struct nvmm_machine *mach, uint16_t segment,
     uint8_t bus, uint8_t dev, uint8_t func,
     struct nvmm_ioc_pci_attach *out_info);

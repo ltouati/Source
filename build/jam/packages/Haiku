@@ -309,6 +309,11 @@ AddFilesToPackage demos
 SEARCH on install-wifi-firmwares.sh = [ FDirName $(HAIKU_TOP) data bin ] ;
 AddFilesToPackage bin : install-wifi-firmwares.sh ;
 
+if $(TARGET_ARCH) = x86_64 {
+	SEARCH on venus-microvm-launch = [ FDirName $(HAIKU_TOP) src bin gpu_microvm ] ;
+	AddFilesToPackage bin : venus-microvm-launch ;
+}
+
 AddSymlinkToPackage bin : trash : untrash ;
 AddSymlinkToPackage bin : less : more ;
 

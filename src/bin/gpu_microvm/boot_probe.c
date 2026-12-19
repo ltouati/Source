@@ -20,23 +20,25 @@
 
 
 static bool
-read_pci_function(device_node_cookie node, struct microvm_probe_state* probe)
+read_pci_function(device_node_cookie node, struct microvm_probe_state* probe,
+	bool* is_function)
 {
 	struct microvm_pci_function function = {0};
 	struct device_attr_info attribute = {0};
 	attribute.node_cookie = node;
-	char raw[256];
 	bool pci = false;
 	unsigned int fields = 0;
 	status_t status = B_ERROR;
 
-	for (unsigned int i = 0; i < PROBE_MAX_ATTRIBUTES; i++) {
-		attribute.value.raw.data = raw;
-		attribute.value.raw.length = sizeof(raw);
+	for (unsigned int i = 0; i <= PROBE_MAX_ATTRIBUTES; i++) {
+		attribute.value.raw.data = NULL;
+		attribute.value.raw.length = 0;
 		status = _kern_generic_syscall(DEVICE_MANAGER_SYSCALLS,
 			DM_GET_NEXT_ATTRIBUTE, &attribute, sizeof(attribute));
 		if (status != B_OK)
 			break;
+		if (i == PROBE_MAX_ATTRIBUTES)
+			return false;
 
 		const char* name = attribute.name;
 		attribute.name[sizeof(attribute.name) - 1] = '\0';
@@ -81,6 +83,7 @@ read_pci_function(device_node_cookie node, struct microvm_probe_state* probe)
 	if (fields != 255U)
 		return false;
 
+	*is_function = true;
 	microvm_probe_observe(probe, &function);
 	return true;
 }
@@ -93,8 +96,13 @@ walk_devices(device_node_cookie node, unsigned int depth, unsigned int* budget,
 	if (depth >= PROBE_MAX_DEPTH || *budget == 0)
 		return false;
 	--*budget;
-	if (!read_pci_function(node, probe))
+	bool is_function = false;
+	if (!read_pci_function(node, probe, &is_function))
 		return false;
+	// pci_root_traverse publishes every function directly under the root,
+	// including functions behind bridges. Don't scan driver subtrees.
+	if (is_function)
+		return true;
 
 	device_node_cookie child = node;
 	status_t status = _kern_generic_syscall(DEVICE_MANAGER_SYSCALLS, DM_GET_CHILD,
@@ -123,9 +131,13 @@ microvm_probe_host(struct microvm_probe_state* probe, enum microvm_iommu_status*
 		return -1;
 	}
 
-	struct nvmm_ioc_iommu_info info;
-	if (nvmm_init() == 0 && nvmm_iommu_info(&info) == 0)
-		*iommu = info.available != 0 ? MICROVM_IOMMU_AVAILABLE : MICROVM_IOMMU_UNAVAILABLE;
+	uint32_t kind;
+	if (nvmm_init() == 0 && nvmm_iommu_capability(&kind) == 0) {
+		if (kind == NVMM_IOMMU_INTEL_VTD || kind == NVMM_IOMMU_AMD_VI)
+			*iommu = MICROVM_IOMMU_AVAILABLE;
+		else if (kind == NVMM_IOMMU_NONE)
+			*iommu = MICROVM_IOMMU_UNAVAILABLE;
+	}
 	return 0;
 #else
 	return -1;

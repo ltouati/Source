@@ -31,17 +31,22 @@ has_guest_profile(const char* vendor)
 		return false;
 	}
 
+	char value[16];
+	size_t length = strlen(vendor);
+	if (length >= sizeof(value))
+		return false;
+
 	int fd = open(MICROVM_GUEST_DIR "/profile", O_RDONLY | O_NONBLOCK
 		| O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return false;
 	struct stat st;
-	char value[16];
 	ssize_t size = -1;
-	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+		&& st.st_size == (off_t)(length + 1)) {
 		size = read(fd, value, sizeof(value));
+	}
 	close(fd);
-	size_t length = strlen(vendor);
 	return size == (ssize_t)(length + 1) && value[length] == '\n'
 		&& memcmp(value, vendor, length) == 0;
 }
@@ -73,7 +78,7 @@ print_boot_probe(void)
 	}
 
 	// Report a candidate independently of IOMMU availability.
-	enum microvm_gpu_profile profile = microvm_probe_select(&probe, true);
+	enum microvm_gpu_profile profile = microvm_probe_select(&probe);
 	const char* vendor = microvm_profile_name(profile);
 	if (vendor == NULL) {
 		puts("No supported single-GPU candidate");
@@ -92,9 +97,10 @@ static void
 print_usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s (--kernel <bzImage> | --probe) [options]\n"
+		"Usage: %s (--kernel <bzImage> | --probe | --check-boot) [options]\n"
 		"Options:\n"
 		"      --probe            Report discovery without creating a VM or claiming PCI\n"
+		"      --check-boot       Check the recovery policy without starting a VM\n"
 		"  -k, --kernel <path>     Linux x86_64 bzImage path\n"
 		"  -i, --initrd <path>     Initial ramdisk (cpio/cpio.gz) path\n"
 		"  -c, --cmdline <str>     Linux kernel command line\n"
@@ -120,6 +126,14 @@ print_usage(const char *prog)
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--check-boot") == 0) {
+		if (venus_disabled_by_safe_mode()) {
+			fprintf(stderr, "gpu_microvm: disabled by safe mode or driver setting\n");
+			return 2;
+		}
+		return 0;
+	}
+
 	struct microvm_config cfg;
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.ram_size = 512ULL * 1024ULL * 1024ULL;
