@@ -13,6 +13,7 @@
 #include <getopt.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -29,6 +30,7 @@
 
 #include <graphics/venus/venus_protocol.h>
 #include <graphics/venus/venus_ring.h>
+#include <graphics/venus/venus_kms_wire.h>
 
 /* -------------------------------------------------------------------------- */
 /* Minimal ABI-exact Vulkan 1.0/1.3 definitions for dlopen("libvulkan.so.1")  */
@@ -1011,8 +1013,16 @@ struct rvk_exec_state;
 struct rvk_img_entry;
 struct kms_state;
 static bool guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset, uint64_t len);
+static bool guestd_shm_range_valid_ch(const struct guestd_state *g, uint32_t ch, uint64_t offset, uint64_t len);
 static void guestd_push_g2h(struct guestd_state *g, const struct venus_msg_header *hdr,
 	const void *payload, uint32_t payload_len);
+static void guestd_push_g2h_ch(struct guestd_state *g, uint32_t ch,
+	const struct venus_msg_header *hdr, const void *payload, uint32_t payload_len);
+static bool guestd_kms_worker_submit(struct guestd_state *g,
+	const struct venus_msg_header *req, const struct venus_cmd_kms_present_frame *cmd);
+static void guestd_kms_worker_wait_idle(struct guestd_state *g);
+static bool guestd_kms_worker_is_busy(struct guestd_state *g);
+static void guestd_drain_kms_wake_pipe(struct guestd_state *g);
 static void guestd_signal_fence(struct guestd_state *g, uint32_t ctx_id,
 	uint32_t ring_idx, uint64_t fence_id);
 static struct rvk_img_entry *guestd_find_overlay_img(struct guestd_state *g,
@@ -1037,6 +1047,19 @@ struct guestd_channel {
 	uint64_t highest_completed_fence;
 	int shm_fd;			/* Loopback private SHM fd, or -1 */
 	int client_fd;			/* Loopback attached socket fd, or -1 */
+	pthread_mutex_t g2h_lock;	/* Serializes G2H pushes (e.g. ch0 KMS worker) */
+};
+
+struct guestd_kms_worker {
+	pthread_t thread;
+	bool started;
+	pthread_mutex_t lock;
+	pthread_cond_t work_cond;
+	pthread_cond_t idle_cond;
+	bool stop;
+	bool busy;
+	struct venus_msg_header req;
+	struct venus_cmd_kms_present_frame cmd;
 };
 
 struct guestd_lb_conn {
@@ -1054,6 +1077,7 @@ struct guestd_state {
 	bool prefer_lavapipe;
 	const char *gpu_selector;
 	bool verbose;
+	uint32_t test_kms_delay_ms;	/* Loopback-only TDD latency injection */
 
 	/* Currently bound active channel view (points into channels[active_ch]) */
 	uint32_t active_ch;
@@ -1111,6 +1135,10 @@ struct guestd_state {
 	struct VkPhysicalDeviceMemoryProperties vk_mem_props;
 	struct rvk_exec_state *rvk;
 	struct kms_state *kms;
+	struct guestd_kms_worker kms_worker;
+	int kms_wake_pipe[2];
+	pthread_mutex_t bar0_lock;
+	pthread_mutex_t vk_lock;
 
 	/* Active contexts & blobs (tagged with owner_ch) */
 	struct guest_ctx_entry contexts[GUESTD_MAX_CONTEXTS];
@@ -1164,24 +1192,27 @@ guestd_save_channel(struct guestd_state *g)
 
 
 static void
-guestd_kick_host(struct guestd_state *g)
+guestd_kick_host_ch(struct guestd_state *g, uint32_t ch)
 {
-	uint32_t ch = g->active_ch;
-	uint32_t ch_bit = (ch < VENUS_MAX_CHANNELS) ? (1U << ch) : 1U;
+	if (ch >= VENUS_MAX_CHANNELS)
+		ch = 0;
+	struct guestd_channel *c = &g->channels[ch];
+	uint32_t ch_bit = 1U << ch;
 
 	if (!g->loopback && g->bar0 != NULL) {
 		/* Suppress costly nested BAR0 MMIO VM-exits while host is spinning. */
 		venus_atomic_fence_seq();
-		if (g->hdr != NULL &&
-		    venus_atomic_load_acq(&g->hdr->host_waiting) != 0) {
+		if (c->hdr != NULL &&
+		    venus_atomic_load_acq(&c->hdr->host_waiting) != 0) {
 			if (g->ch0_hdr != NULL &&
 			    g->ch0_hdr->channel_dir.magic == VENUS_CHAN_DIR_MAGIC) {
 				venus_atomic_fetch_or_acq_rel(
 					&g->ch0_hdr->channel_dir.g2h_notify_mask, ch_bit);
 			}
+			pthread_mutex_lock(&g->bar0_lock);
 			g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = ch_bit;
-			venus_atomic_store_rel(&g->hdr->g2h_doorbells,
-				venus_atomic_load_rlx(&g->hdr->g2h_doorbells) + 1);
+			pthread_mutex_unlock(&g->bar0_lock);
+			venus_atomic_fetch_add_rlx(&c->hdr->g2h_doorbells, 1);
 		}
 		return;
 	} else if (g->loopback) {
@@ -1190,15 +1221,45 @@ guestd_kick_host(struct guestd_state *g)
 		ev.magic = VENUS_CTRL_MAGIC;
 		ev.type = VENUS_CTRL_GUEST_EVENT;
 		ev.channel_id = ch;
-		int cfd = (ch < VENUS_MAX_CHANNELS) ? g->channels[ch].client_fd : -1;
+		int cfd = c->client_fd;
 		if (cfd >= 0) {
 			(void)send(cfd, &ev, sizeof(ev),
 				MSG_DONTWAIT | MSG_NOSIGNAL);
 		}
 	}
-	if (g->hdr != NULL) {
-		venus_atomic_store_rel(&g->hdr->g2h_doorbells,
-			venus_atomic_load_rlx(&g->hdr->g2h_doorbells) + 1);
+	if (c->hdr != NULL)
+		venus_atomic_fetch_add_rlx(&c->hdr->g2h_doorbells, 1);
+}
+
+
+static void
+guestd_push_g2h_ch(struct guestd_state *g, uint32_t ch,
+	const struct venus_msg_header *hdr,
+	const void *payload, uint32_t payload_len)
+{
+	if (ch >= VENUS_MAX_CHANNELS)
+		return;
+	struct guestd_channel *c = &g->channels[ch];
+	bool need_notify = false;
+	int tries = 0;
+
+	while (tries++ < 5000 && !g_quit) {
+		pthread_mutex_lock(&c->g2h_lock);
+		int rc = venus_ring_push(&c->g2h, hdr, payload, payload_len,
+			&need_notify);
+		if (rc == 0 && c->hdr != NULL)
+			venus_atomic_fetch_add_rlx(&c->hdr->g2h_messages, 1);
+		pthread_mutex_unlock(&c->g2h_lock);
+
+		if (rc == 0) {
+			if (need_notify)
+				guestd_kick_host_ch(g, ch);
+			return;
+		}
+		if (rc != VENUS_ERR_AGAIN)
+			return;
+		guestd_kick_host_ch(g, ch);
+		usleep(200);
 	}
 }
 
@@ -1207,24 +1268,7 @@ static void
 guestd_push_g2h(struct guestd_state *g, const struct venus_msg_header *hdr,
 	const void *payload, uint32_t payload_len)
 {
-	bool need_notify = false;
-	int tries = 0;
-
-	while (tries++ < 5000 && !g_quit) {
-		int rc = venus_ring_push(&g->g2h, hdr, payload, payload_len,
-			&need_notify);
-		if (rc == 0) {
-			venus_atomic_store_rel(&g->hdr->g2h_messages,
-				venus_atomic_load_rlx(&g->hdr->g2h_messages) + 1);
-			if (need_notify)
-				guestd_kick_host(g);
-			return;
-		}
-		if (rc != VENUS_ERR_AGAIN)
-			return;
-		guestd_kick_host(g);
-		usleep(200);
-	}
+	guestd_push_g2h_ch(g, g->active_ch, hdr, payload, payload_len);
 }
 
 
@@ -2469,11 +2513,14 @@ fail:
 /* -------------------------------------------------------------------------- */
 
 static bool
-guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset,
-	uint64_t len)
+guestd_shm_range_valid_ch(const struct guestd_state *g, uint32_t ch,
+	uint64_t offset, uint64_t len)
 {
-	uint64_t arena_start = g->shm_layout.arena_offset;
-	uint64_t arena_end = arena_start + g->shm_layout.arena_size;
+	if (ch >= VENUS_MAX_CHANNELS)
+		return false;
+	const struct venus_shm_layout *lay = &g->channels[ch].shm_layout;
+	uint64_t arena_start = lay->arena_offset;
+	uint64_t arena_end = arena_start + lay->arena_size;
 
 	if (len == 0)
 		return false;
@@ -2482,6 +2529,14 @@ guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset,
 	if (len > arena_end - offset)
 		return false;
 	return true;
+}
+
+
+static bool
+guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset,
+	uint64_t len)
+{
+	return guestd_shm_range_valid_ch(g, g->active_ch, offset, len);
 }
 
 
@@ -2637,6 +2692,8 @@ guestd_teardown_channel(struct guestd_state *g, uint32_t ch)
 {
 	if (ch >= VENUS_MAX_CHANNELS)
 		return;
+	if (ch == 0)
+		guestd_kms_worker_wait_idle(g);
 	struct guestd_channel *c = &g->channels[ch];
 	guestd_cleanup_channel_resources(g, ch);
 
@@ -3436,9 +3493,11 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 
 			uint8_t *dst = g->shm_base + cmd.dst_shm_offset;
 			uint64_t t0 = monotonic_ns();
+			pthread_mutex_lock(&g->vk_lock);
 			bool used_vk = guestd_vulkan_render_frame(g, dst,
 				cmd.width, cmd.height, cmd.stride, cmd.format,
 				cmd.frame_index);
+			pthread_mutex_unlock(&g->vk_lock);
 			if (!used_vk) {
 				/* Deterministic software fallback pattern */
 				uint32_t y, x;
@@ -3960,6 +4019,7 @@ loopback_disconnect_conn(struct guestd_state *g, uint32_t idx)
 
 	if (was_attached && ch < VENUS_MAX_CHANNELS) {
 		if (ch == 0) {
+			guestd_kms_worker_wait_idle(g);
 			if (g->channels[0].client_fd == fd)
 				g->channels[0].client_fd = -1;
 			guestd_cleanup_channel_resources(g, 0);
@@ -4108,8 +4168,8 @@ loopback_handle_attach(struct guestd_state *g, uint32_t idx,
 static void
 poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 {
-	struct pollfd pfds[1 + GUESTD_MAX_LOOPBACK_CONNS];
-	int slot_map[1 + GUESTD_MAX_LOOPBACK_CONNS];
+	struct pollfd pfds[2 + GUESTD_MAX_LOOPBACK_CONNS];
+	int slot_map[2 + GUESTD_MAX_LOOPBACK_CONNS];
 	nfds_t nfds = 0;
 
 	pfds[nfds].fd = g->listen_fd;
@@ -4117,6 +4177,16 @@ poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 	pfds[nfds].revents = 0;
 	slot_map[nfds] = -1;
 	nfds++;
+
+	int wake_idx = -1;
+	if (g->kms_wake_pipe[0] >= 0) {
+		wake_idx = (int)nfds;
+		pfds[nfds].fd = g->kms_wake_pipe[0];
+		pfds[nfds].events = POLLIN;
+		pfds[nfds].revents = 0;
+		slot_map[nfds] = -2;
+		nfds++;
+	}
 
 	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CONNS; i++) {
 		if (g->lb_conns[i].fd >= 0) {
@@ -4158,8 +4228,11 @@ poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 		}
 	}
 
+	if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN) != 0)
+		guestd_drain_kms_wake_pipe(g);
+
 	for (nfds_t p = 1; p < nfds; p++) {
-		if (pfds[p].revents == 0)
+		if (slot_map[p] < 0 || pfds[p].revents == 0)
 			continue;
 		uint32_t idx = (uint32_t)slot_map[p];
 		struct guestd_lb_conn *lc = &g->lb_conns[idx];
@@ -4197,9 +4270,163 @@ poll_loopback_ctrl(struct guestd_state *g, int timeout_ms)
 }
 
 
+static void *
+guestd_kms_worker_main(void *arg)
+{
+	struct guestd_state *g = (struct guestd_state *)arg;
+	struct guestd_kms_worker *w = &g->kms_worker;
+
+	for (;;) {
+		pthread_mutex_lock(&w->lock);
+		while (!w->busy && !w->stop)
+			pthread_cond_wait(&w->work_cond, &w->lock);
+		if (w->stop) {
+			pthread_mutex_unlock(&w->lock);
+			break;
+		}
+		struct venus_msg_header req = w->req;
+		struct venus_cmd_kms_present_frame cmd = w->cmd;
+		pthread_mutex_unlock(&w->lock);
+
+		guestd_kms_present_frame_exec(g, &req, &cmd);
+
+		pthread_mutex_lock(&w->lock);
+		w->busy = false;
+		pthread_cond_broadcast(&w->idle_cond);
+		pthread_mutex_unlock(&w->lock);
+
+		if (g->kms_wake_pipe[1] >= 0) {
+			uint8_t b = 1;
+			ssize_t wr = write(g->kms_wake_pipe[1], &b, 1);
+			(void)wr;
+		}
+	}
+	return NULL;
+}
+
+
+static void
+guestd_kms_worker_start(struct guestd_state *g)
+{
+	struct guestd_kms_worker *w = &g->kms_worker;
+	pthread_mutex_init(&w->lock, NULL);
+	pthread_cond_init(&w->work_cond, NULL);
+	pthread_cond_init(&w->idle_cond, NULL);
+	w->stop = false;
+	w->busy = false;
+	if (pipe(g->kms_wake_pipe) == 0) {
+		int fl0 = fcntl(g->kms_wake_pipe[0], F_GETFL, 0);
+		int fl1 = fcntl(g->kms_wake_pipe[1], F_GETFL, 0);
+		if (fl0 >= 0)
+			(void)fcntl(g->kms_wake_pipe[0], F_SETFL, fl0 | O_NONBLOCK);
+		if (fl1 >= 0)
+			(void)fcntl(g->kms_wake_pipe[1], F_SETFL, fl1 | O_NONBLOCK);
+		(void)fcntl(g->kms_wake_pipe[0], F_SETFD, FD_CLOEXEC);
+		(void)fcntl(g->kms_wake_pipe[1], F_SETFD, FD_CLOEXEC);
+	} else {
+		g->kms_wake_pipe[0] = -1;
+		g->kms_wake_pipe[1] = -1;
+	}
+	if (pthread_create(&w->thread, NULL, guestd_kms_worker_main, g) == 0)
+		w->started = true;
+}
+
+
+static bool
+guestd_kms_worker_is_busy(struct guestd_state *g)
+{
+	struct guestd_kms_worker *w = &g->kms_worker;
+	if (!w->started)
+		return false;
+	pthread_mutex_lock(&w->lock);
+	bool b = w->busy;
+	pthread_mutex_unlock(&w->lock);
+	return b;
+}
+
+
+static void
+guestd_kms_worker_wait_idle(struct guestd_state *g)
+{
+	struct guestd_kms_worker *w = &g->kms_worker;
+	if (!w->started)
+		return;
+	pthread_mutex_lock(&w->lock);
+	while (w->busy)
+		pthread_cond_wait(&w->idle_cond, &w->lock);
+	pthread_mutex_unlock(&w->lock);
+}
+
+
+static bool
+guestd_kms_worker_submit(struct guestd_state *g,
+	const struct venus_msg_header *req,
+	const struct venus_cmd_kms_present_frame *cmd)
+{
+	struct guestd_kms_worker *w = &g->kms_worker;
+	if (!w->started)
+		return false;
+	pthread_mutex_lock(&w->lock);
+	if (w->busy || w->stop) {
+		pthread_mutex_unlock(&w->lock);
+		return false;
+	}
+	w->req = *req;
+	w->cmd = *cmd;
+	w->busy = true;
+	pthread_cond_signal(&w->work_cond);
+	pthread_mutex_unlock(&w->lock);
+	return true;
+}
+
+
+static void
+guestd_kms_worker_stop(struct guestd_state *g)
+{
+	struct guestd_kms_worker *w = &g->kms_worker;
+	if (w->started) {
+		pthread_mutex_lock(&w->lock);
+		w->stop = true;
+		pthread_cond_broadcast(&w->work_cond);
+		pthread_mutex_unlock(&w->lock);
+		(void)pthread_join(w->thread, NULL);
+		w->started = false;
+	}
+	pthread_cond_destroy(&w->work_cond);
+	pthread_cond_destroy(&w->idle_cond);
+	pthread_mutex_destroy(&w->lock);
+	if (g->kms_wake_pipe[0] >= 0) {
+		close(g->kms_wake_pipe[0]);
+		g->kms_wake_pipe[0] = -1;
+	}
+	if (g->kms_wake_pipe[1] >= 0) {
+		close(g->kms_wake_pipe[1]);
+		g->kms_wake_pipe[1] = -1;
+	}
+}
+
+
+static void
+guestd_drain_kms_wake_pipe(struct guestd_state *g)
+{
+	if (g->kms_wake_pipe[0] < 0)
+		return;
+	uint8_t buf[64];
+	while (read(g->kms_wake_pipe[0], buf, sizeof(buf)) > 0)
+		;
+}
+
+
 static bool
 guestd_ch0_deferred_for_vblank(struct guestd_state *g)
 {
+	/*
+	 * While the dedicated KMS worker thread owns g->kms for an active
+	 * KMS_PRESENT_FRAME, defer subsequent Channel 0 commands so the main
+	 * loop stays 100% unblocked for 3D clients and never races on g->kms.
+	 */
+	if (guestd_kms_worker_is_busy(g))
+		return true;
 	if (g->kms == NULL || !kms_drm_flip_pending(g->kms))
 		return false;
 	if (!g->channels[0].active)
@@ -4301,12 +4528,16 @@ run_event_loop(struct guestd_state *g)
 		if (g->ch0_hdr != NULL &&
 		    (venus_atomic_load_acq(&g->ch0_hdr->host_status)
 		    & VENUS_STATUS_HOST_SHUTDOWN) != 0) {
+			guestd_kms_worker_wait_idle(g);
 			kms_blank_for_shutdown(g->kms);
 			venus_atomic_store_rel(&g->ch0_hdr->guest_status,
 				venus_atomic_load_rlx(&g->ch0_hdr->guest_status)
 				| VENUS_STATUS_GUEST_BLANKED);
-			if (!g->loopback && g->bar0 != NULL)
+			if (!g->loopback && g->bar0 != NULL) {
+				pthread_mutex_lock(&g->bar0_lock);
 				g->bar0[VENUS_REG_DOORBELL_G2H / 4U] = 1U;
+				pthread_mutex_unlock(&g->bar0_lock);
+			}
 			break;
 		}
 
@@ -4357,8 +4588,12 @@ run_event_loop(struct guestd_state *g)
 		 * Short 2 ms busy-poll after the last command so active 3D
 		 * bursts avoid wakeup latency, then drop immediately into
 		 * interrupt-driven MSI poll() (zero wakeups/sec when idle).
+		 * Skip the busy-poll while the KMS worker is active so on a
+		 * single-vCPU micro-VM the worker immediately gets the CPU to
+		 * kick off the GPU blit & DRM flip without spinning contention.
 		 */
-		if (!g->loopback && last_work_ns != 0 &&
+		if (!g->loopback && !guestd_kms_worker_is_busy(g) &&
+		    last_work_ns != 0 &&
 		    (monotonic_ns() - last_work_ns) < 2ULL * 1000000ULL) {
 #if defined(__x86_64__) || defined(__i386__)
 			__builtin_ia32_pause();
@@ -4376,15 +4611,25 @@ run_event_loop(struct guestd_state *g)
 		if (g->loopback) {
 			poll_loopback_ctrl(g, 10);
 		} else if (g->bar2_has_irq && g->bar2_fd >= 0) {
-			struct pollfd pfds[2 + VENUS_MAX_CHANNELS];
-			uint32_t vctx_ids[2 + VENUS_MAX_CHANNELS];
+			struct pollfd pfds[3 + VENUS_MAX_CHANNELS];
+			uint32_t vctx_ids[3 + VENUS_MAX_CHANNELS];
 			nfds_t nfds = 1;
 			pfds[0].fd = g->bar2_fd;
 			pfds[0].events = POLLIN;
 			pfds[0].revents = 0;
 			vctx_ids[0] = 0;
+			int wake_idx = -1;
+			if (g->kms_wake_pipe[0] >= 0) {
+				wake_idx = (int)nfds;
+				pfds[nfds].fd = g->kms_wake_pipe[0];
+				pfds[nfds].events = POLLIN;
+				pfds[nfds].revents = 0;
+				vctx_ids[nfds] = 0;
+				nfds++;
+			}
 			int drm_idx = -1;
-			if (g->kms != NULL && kms_drm_flip_pending(g->kms)) {
+			bool kms_busy = guestd_kms_worker_is_busy(g);
+			if (!kms_busy && g->kms != NULL && kms_drm_flip_pending(g->kms)) {
 				int dfd = kms_drm_event_fd(g->kms);
 				if (dfd >= 0) {
 					drm_idx = (int)nfds;
@@ -4397,7 +4642,7 @@ run_event_loop(struct guestd_state *g)
 			}
 			nfds_t virgl_start = nfds;
 			if (g->virgl.active) {
-				for (size_t i = 0; i < GUESTD_MAX_CONTEXTS && nfds < (2 + VENUS_MAX_CHANNELS); i++) {
+				for (size_t i = 0; i < GUESTD_MAX_CONTEXTS && nfds < (3 + VENUS_MAX_CHANNELS); i++) {
 					if (g->contexts[i].in_use && g->contexts[i].use_virgl &&
 					    g->contexts[i].virgl_poll_fd >= 0) {
 						pfds[nfds].fd = g->contexts[i].virgl_poll_fd;
@@ -4416,7 +4661,10 @@ run_event_loop(struct guestd_state *g)
 					ssize_t rr = read(g->bar2_fd, &seq, sizeof(seq));
 					(void)rr;
 				}
-				if (drm_idx >= 0 && (pfds[drm_idx].revents & POLLIN) != 0)
+				if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN) != 0)
+					guestd_drain_kms_wake_pipe(g);
+				if (drm_idx >= 0 && (pfds[drm_idx].revents & POLLIN) != 0 &&
+				    !guestd_kms_worker_is_busy(g))
 					kms_drain_drm_events(g->kms, 0);
 				for (nfds_t vi = virgl_start; vi < nfds; vi++) {
 					if ((pfds[vi].revents & POLLNVAL) != 0) {
@@ -4432,7 +4680,8 @@ run_event_loop(struct guestd_state *g)
 				}
 			}
 		} else {
-			if (g->kms != NULL && kms_drm_flip_pending(g->kms))
+			if (!guestd_kms_worker_is_busy(g) && g->kms != NULL &&
+			    kms_drm_flip_pending(g->kms))
 				kms_drain_drm_events(g->kms, 0);
 			usleep(4000);
 		}
@@ -4456,11 +4705,16 @@ main(int argc, char **argv)
 	g.uio_fd = -1;
 	g.shm_fd = -1;
 	g.listen_fd = -1;
+	g.kms_wake_pipe[0] = -1;
+	g.kms_wake_pipe[1] = -1;
 	g.rr_next_ch = 1U;
+	pthread_mutex_init(&g.bar0_lock, NULL);
+	pthread_mutex_init(&g.vk_lock, NULL);
 	for (uint32_t i = 0; i < VENUS_MAX_CHANNELS; i++) {
 		g.channels[i].channel_id = i;
 		g.channels[i].shm_fd = -1;
 		g.channels[i].client_fd = -1;
+		pthread_mutex_init(&g.channels[i].g2h_lock, NULL);
 	}
 	for (uint32_t i = 0; i < GUESTD_MAX_LOOPBACK_CONNS; i++)
 		g.lb_conns[i].fd = -1;
@@ -4476,13 +4730,14 @@ main(int argc, char **argv)
 		{ "shm-mb", required_argument, NULL, 's' },
 		{ "hardware-vk", no_argument, NULL, 'H' },
 		{ "gpu", required_argument, NULL, 'g' },
+		{ "test-kms-delay-ms", required_argument, NULL, 'D' },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "p:l:s:Hg:vh", long_opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "p:l:s:Hg:D:vh", long_opts, NULL)) != -1) {
 		switch (opt) {
 			case 'p':
 				pci_bdf = optarg;
@@ -4507,6 +4762,13 @@ main(int argc, char **argv)
 				g.gpu_selector = optarg;
 				g.prefer_lavapipe = (strcmp(optarg, "cpu") == 0);
 				break;
+			case 'D': {
+				unsigned long ms = strtoul(optarg, NULL, 10);
+				if (ms > 200)
+					ms = 200;
+				g.test_kms_delay_ms = (uint32_t)ms;
+				break;
+			}
 			case 'v':
 				g.verbose = true;
 				break;
@@ -4540,11 +4802,17 @@ main(int argc, char **argv)
 		return 1;
 	}
 
+	guestd_kms_worker_start(&g);
 	run_event_loop(&g);
 
+	guestd_kms_worker_stop(&g);
 	guestd_kms_destroy(&g);
-	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++)
+	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++) {
 		guestd_teardown_channel(&g, ch);
+		pthread_mutex_destroy(&g.channels[ch].g2h_lock);
+	}
+	pthread_mutex_destroy(&g.vk_lock);
+	pthread_mutex_destroy(&g.bar0_lock);
 	g.rvk = NULL;
 	if (g.vk_ready) {
 		if (g.vk_device != NULL && g.vk.DeviceWaitIdle != NULL)

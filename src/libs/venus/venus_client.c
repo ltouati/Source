@@ -217,13 +217,17 @@ venus_drain_ctrl_events(struct venus_client *c)
 
 
 static int
-venus_wait_guest_activity(struct venus_client *c, uint64_t deadline_ms)
+venus_wait_guest_activity(struct venus_client *c, uint64_t deadline_ms,
+	uint64_t target_fence)
 {
 	struct pollfd pfd;
 
 	/* Short user-space spin before blocking in poll() for fast GPU frames */
 	for (unsigned int i = 0; i < 2000; i++) {
 		if (venus_ring_used(&c->g2h) > 0)
+			return 0;
+		if (target_fence != 0 &&
+		    venus_atomic_load_acq(&c->hdr->completed_fence) >= target_fence)
 			return 0;
 #if defined(__x86_64__) || defined(__i386__)
 		__builtin_ia32_pause();
@@ -235,14 +239,16 @@ venus_wait_guest_activity(struct venus_client *c, uint64_t deadline_ms)
 		return VENUS_ERR_TIMEDOUT;
 
 	uint64_t remain = deadline_ms - now;
-	int wait_ms = (remain > 20ULL) ? 20 : (int)remain;
+	int wait_ms = (remain > 4ULL) ? 4 : (int)remain;
 	if (wait_ms < 1)
 		wait_ms = 1;
 
 	venus_atomic_store_seq(&c->hdr->host_waiting, 1);
 	venus_atomic_fence_seq();
 
-	if (venus_ring_used(&c->g2h) > 0) {
+	if (venus_ring_used(&c->g2h) > 0 ||
+	    (target_fence != 0 &&
+	     venus_atomic_load_acq(&c->hdr->completed_fence) >= target_fence)) {
 		venus_atomic_store_rel(&c->hdr->host_waiting, 0);
 		return 0;
 	}
@@ -365,7 +371,7 @@ venus_wait_reply_locked(struct venus_client *c, uint64_t request_id,
 			sched_yield();
 			continue;
 		}
-		rc = venus_wait_guest_activity(c, deadline);
+		rc = venus_wait_guest_activity(c, deadline, 0);
 		if (rc < 0)
 			return rc;
 	}
@@ -1283,7 +1289,7 @@ venus_client_wait_fence(struct venus_client *c, uint64_t fence_id,
 			sched_yield();
 			continue;
 		}
-		rc = venus_wait_guest_activity(c, deadline);
+		rc = venus_wait_guest_activity(c, deadline, fence_id);
 		if (rc < 0) {
 			venus_client_unlock(c);
 			return rc;

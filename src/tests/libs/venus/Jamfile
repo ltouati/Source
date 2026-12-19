@@ -24,4 +24,9 @@ if $(TARGET_ARCH) = x86_64 {
 		linux_boot.c
 		: libvulkan_renku_venus.so libvenus_transport.so
 	;
+
+	SimpleTest venus_perf_concurrency_test :
+		venus_perf_concurrency_test.c
+		: libvenus_transport.so
+	;
 }
