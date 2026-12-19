@@ -1014,6 +1014,13 @@ test_mode_b_scanout_token_validation_and_safety(const char *guestd_path)
 	ecmd.stride = 128; /* < width * 4 */
 	CHECK(venus_client_blob_export_scanout(c3d, ctx3d, &ecmd, &ersp) == VENUS_ERR_INVALID,
 		"undersized stride export must fail with VENUS_ERR_INVALID");
+	ecmd.stride = 256 * 4 + 2; /* non-multiple of 4 */
+	CHECK(venus_client_blob_export_scanout(c3d, ctx3d, &ecmd, &ersp) == VENUS_ERR_INVALID,
+		"unaligned stride export must fail with VENUS_ERR_INVALID");
+	ecmd.stride = 256 * 4;
+	ecmd.width = 8193; /* > 8192 max */
+	CHECK(venus_client_blob_export_scanout(c3d, ctx3d, &ecmd, &ersp) == VENUS_ERR_INVALID,
+		"oversized width export must fail with VENUS_ERR_INVALID");
 
 	/* KMS present referencing unknown/stale scanout token must not crash or composite */
 	struct venus_blob fb;
@@ -1047,6 +1054,25 @@ test_mode_b_scanout_token_validation_and_safety(const char *guestd_path)
 	CHECK(prsp.overlays_composited == 0,
 		"stale scanout token must report overlays_composited == 0");
 
+	/* Signed/unsigned overflow edge cases in overlay rects must never trigger UB or crash */
+	pcmd.frame_seq = 2;
+	pcmd.overlay_count = 2;
+	pcmd.overlays[0].dst_x = INT32_MAX - 10;
+	pcmd.overlays[0].dst_y = INT32_MAX - 10;
+	pcmd.overlays[0].dst_w = 1000;
+	pcmd.overlays[0].dst_h = 1000;
+	pcmd.overlays[0].src_w = UINT32_MAX;
+	pcmd.overlays[0].src_h = UINT32_MAX;
+	pcmd.overlays[1] = pcmd.overlays[0];
+	pcmd.overlays[1].dst_x = -500;
+	pcmd.overlays[1].dst_y = -500;
+	pcmd.overlays[1].dst_w = UINT32_MAX;
+	pcmd.overlays[1].dst_h = UINT32_MAX;
+	CHECK(venus_client_kms_present_frame(kms_vc, &pcmd, &prsp) == 0,
+		"KMS present with overflow overlay coords must be handled safely");
+	CHECK(prsp.overlays_composited == 0,
+		"overflow stale overlays must report 0 composited");
+
 	CHECK(venus_client_blob_destroy(kms_vc, kms_ctx, &fb) == 0, "fb destroy");
 	CHECK(venus_client_blob_destroy(c3d, ctx3d, &sh_blob) == 0, "sh destroy");
 	CHECK(venus_client_blob_destroy(c3d, ctx3d, &priv_blob) == 0, "priv destroy");
@@ -1056,7 +1082,199 @@ test_mode_b_scanout_token_validation_and_safety(const char *guestd_path)
 	venus_client_disconnect(kms_vc);
 	stop_guestd(pid, sock);
 
-	printf("  [PASS] Mode-B scanout token permissions, bounds, and stale-token handling verified\n");
+	printf("  [PASS] Mode-B scanout token permissions, bounds, alignment, and overflow safety verified\n");
+	return 0;
+}
+
+
+/* ========================================================================== */
+/* Test 11: KMS worker <-> sync overlay transition stress (TSan/race guard)   */
+/* ========================================================================== */
+
+struct modeb_kms_thread_args {
+	struct venus_client *kms_vc;
+	uint64_t fb_offset;
+	atomic_int *stop;
+	int frames;
+	int err;
+};
+
+static void *
+modeb_kms_transition_thread(void *arg)
+{
+	struct modeb_kms_thread_args *a = (struct modeb_kms_thread_args *)arg;
+	struct venus_cmd_kms_present_frame pcmd;
+	struct venus_rsp_kms_present_frame prsp;
+	memset(&pcmd, 0, sizeof(pcmd));
+	pcmd.desktop_shm_offset = a->fb_offset;
+	pcmd.desktop_width = 640;
+	pcmd.desktop_height = 480;
+	pcmd.desktop_stride = 640 * 4;
+	pcmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pcmd.dirty_w = 640;
+	pcmd.dirty_h = 480;
+
+	/* Alternate: 0 overlays (worker) -> SCANOUT_TOKEN (worker) -> VRAM_VK (sync wait_idle) */
+	for (int i = 0; i < 15; i++) {
+		pcmd.frame_seq = (uint32_t)(i + 1);
+		int mode = i % 3;
+		if (mode == 0) {
+			pcmd.overlay_count = 0;
+		} else if (mode == 1) {
+			pcmd.overlay_count = 1;
+			pcmd.overlays[0].vk_image_id = 0x12345678U;
+			pcmd.overlays[0].flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN;
+			pcmd.overlays[0].dst_x = 16;
+			pcmd.overlays[0].dst_y = 16;
+			pcmd.overlays[0].dst_w = 200;
+			pcmd.overlays[0].dst_h = 200;
+			pcmd.overlays[0].src_w = 200;
+			pcmd.overlays[0].src_h = 200;
+		} else {
+			pcmd.overlay_count = 1;
+			pcmd.overlays[0].vk_image_id = 9999;
+			pcmd.overlays[0].owner_ch = 1;
+			pcmd.overlays[0].flags = VENUS_KMS_OVERLAY_SRC_VRAM_VK;
+			pcmd.overlays[0].dst_x = 32;
+			pcmd.overlays[0].dst_y = 32;
+			pcmd.overlays[0].dst_w = 200;
+			pcmd.overlays[0].dst_h = 200;
+			pcmd.overlays[0].src_w = 200;
+			pcmd.overlays[0].src_h = 200;
+		}
+		int rc = venus_client_kms_present_frame(a->kms_vc, &pcmd, &prsp);
+		if (rc != 0) {
+			a->err = rc;
+			break;
+		}
+		a->frames++;
+	}
+	atomic_store(a->stop, 1);
+	return NULL;
+}
+
+static int
+test_kms_worker_mode_b_transition_stress(const char *guestd_path)
+{
+	printf("[TEST 11] KMS worker <-> sync overlay transition race & Mode-B offload stress...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t11_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", "10");
+	CHECK(pid > 0, "spawn guestd");
+
+	struct venus_client *kms_vc = NULL;
+	struct venus_client *c3d = NULL;
+	CHECK(venus_client_connect_ex(sock, "t11_kms", VENUS_CHAN_CLASS_KMS_REALTIME,
+		&kms_vc) == 0, "connect kms");
+	CHECK(venus_client_connect(sock, "t11_3d", &c3d) == 0, "connect 3d");
+
+	uint32_t kms_ctx = 0, ctx3d = 0;
+	CHECK(venus_client_ctx_create(kms_vc, VENUS_CAPSET_ID_VENUS, "kms", &kms_ctx) == 0, "kms ctx");
+	CHECK(venus_client_ctx_create(c3d, VENUS_CAPSET_ID_VENUS, "3d", &ctx3d) == 0, "3d ctx");
+
+	struct venus_blob fb;
+	memset(&fb, 0, sizeof(fb));
+	CHECK(venus_client_blob_create(kms_vc, kms_ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 640ULL * 480ULL * 4ULL, &fb) == 0, "fb blob");
+
+	atomic_int stop = 0;
+	struct modeb_kms_thread_args kargs = {
+		.kms_vc = kms_vc,
+		.fb_offset = fb.shm_offset,
+		.stop = &stop,
+		.frames = 0,
+		.err = 0,
+	};
+	pthread_t kt;
+	CHECK(pthread_create(&kt, NULL, modeb_kms_transition_thread, &kargs) == 0, "start kt");
+
+	int ops = 0;
+	while (!atomic_load(&stop) && ops < 200) {
+		CHECK(venus_client_ping(c3d, 2000) == 0, "3d ping during transition");
+		ops++;
+		usleep(1000);
+	}
+	pthread_join(kt, NULL);
+
+	CHECK(kargs.err == 0 && kargs.frames == 15, "all 15 mixed KMS transition frames succeeded");
+	CHECK(ops > 0, "3d client ran concurrently during transitions");
+
+	CHECK(venus_client_blob_destroy(kms_vc, kms_ctx, &fb) == 0, "fb destroy");
+	CHECK(venus_client_ctx_destroy(c3d, ctx3d) == 0, "3d ctx destroy");
+	CHECK(venus_client_ctx_destroy(kms_vc, kms_ctx) == 0, "kms ctx destroy");
+	venus_client_disconnect(c3d);
+	venus_client_disconnect(kms_vc);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] 15 mixed worker/Mode-B/sync KMS transitions + %d 3D pings race-free\n", ops);
+	return 0;
+}
+
+
+/* ========================================================================== */
+/* Test 12: KMS Channel 0 privilege enforcement (unprivileged ch1 rejected)   */
+/* ========================================================================== */
+
+static int
+test_kms_channel_permission_enforcement(const char *guestd_path)
+{
+	printf("[TEST 12] KMS Channel 0 privilege enforcement against unprivileged 3D clients...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t12_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "16", NULL);
+	CHECK(pid > 0, "spawn guestd");
+
+	struct venus_client *c3d = NULL;
+	CHECK(venus_client_connect(sock, "t12_unpriv", &c3d) == 0, "connect unpriv 3d");
+	CHECK((venus_client_channel_flags(c3d) & VENUS_CHAN_FLAG_KMS) == 0,
+		"normal 3d client must not receive VENUS_CHAN_FLAG_KMS");
+
+	uint32_t ctx = 0;
+	CHECK(venus_client_ctx_create(c3d, VENUS_CAPSET_ID_VENUS, "unpriv", &ctx) == 0, "ctx");
+
+	struct venus_blob fb;
+	memset(&fb, 0, sizeof(fb));
+	CHECK(venus_client_blob_create(c3d, ctx, VENUS_BLOB_MEM_GUEST,
+		VENUS_BLOB_FLAG_MAPPABLE, 0, 640ULL * 480ULL * 4ULL, &fb) == 0, "fb");
+
+	struct venus_cmd_kms_present_frame pcmd;
+	struct venus_rsp_kms_present_frame prsp;
+	memset(&pcmd, 0, sizeof(pcmd));
+	pcmd.desktop_shm_offset = fb.shm_offset;
+	pcmd.desktop_width = 640;
+	pcmd.desktop_height = 480;
+	pcmd.desktop_stride = 640 * 4;
+	pcmd.desktop_format = VENUS_PIXEL_FORMAT_BGRA8888;
+	pcmd.dirty_w = 640;
+	pcmd.dirty_h = 480;
+	pcmd.overlay_count = 1;
+	pcmd.overlays[0].vk_image_id = 1;
+	pcmd.overlays[0].flags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN;
+	CHECK(venus_client_kms_present_frame(c3d, &pcmd, &prsp) == VENUS_ERR_PERM,
+		"unprivileged client KMS_PRESENT_FRAME must fail with VENUS_ERR_PERM");
+
+	struct venus_cmd_kms_set_mode mcmd;
+	memset(&mcmd, 0, sizeof(mcmd));
+	mcmd.width = 1280;
+	mcmd.height = 720;
+	mcmd.refresh_mhz = 60000;
+	CHECK(venus_client_kms_set_mode(c3d, &mcmd) == VENUS_ERR_PERM,
+		"unprivileged client KMS_SET_MODE must fail with VENUS_ERR_PERM");
+
+	struct venus_cmd_kms_set_cursor ccmd;
+	memset(&ccmd, 0, sizeof(ccmd));
+	ccmd.visible = 1;
+	CHECK(venus_client_kms_set_cursor(c3d, &ccmd) == VENUS_ERR_PERM,
+		"unprivileged client KMS_SET_CURSOR must fail with VENUS_ERR_PERM");
+
+	CHECK(venus_client_blob_destroy(c3d, ctx, &fb) == 0, "fb destroy");
+	CHECK(venus_client_ctx_destroy(c3d, ctx) == 0, "ctx destroy");
+	venus_client_disconnect(c3d);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] All KMS commands rejected with VENUS_ERR_PERM on unprivileged ch1\n");
 	return 0;
 }
 
@@ -1088,6 +1306,8 @@ main(int argc, char **argv)
 		(void)test_kms_ch0_disconnect_mid_present(guestd_path);
 		(void)test_timeline_fence_pipelined_wakeup(guestd_path);
 		(void)test_mode_b_scanout_token_validation_and_safety(guestd_path);
+		(void)test_kms_worker_mode_b_transition_stress(guestd_path);
+		(void)test_kms_channel_permission_enforcement(guestd_path);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}

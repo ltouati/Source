@@ -21,6 +21,7 @@
 
 #include "Desktop.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -48,6 +49,7 @@
 #include <WindowInfo.h>
 #include <driver_settings.h>
 #include <syscalls.h>
+#include <venus/venus_kms_wire.h>
 
 #include "AppServer.h"
 #include "ClickTarget.h"
@@ -2342,7 +2344,21 @@ Desktop::SetWindowHardwareOverlay3D(int32 clientToken, team_id team,
 		return B_OK;
 	}
 
-	window->SetHardwareOverlay3D(scanoutToken, srcWidth, srcHeight, flags,
+	if (srcWidth == 0 || srcHeight == 0 || srcWidth > 8192 || srcHeight > 8192)
+		return B_BAD_VALUE;
+
+	if (!isfinite(viewFrameInWindow.left) || !isfinite(viewFrameInWindow.top)
+		|| !isfinite(viewFrameInWindow.right)
+		|| !isfinite(viewFrameInWindow.bottom)) {
+		return B_BAD_VALUE;
+	}
+
+	// Sanitize client overlay flags: unprivileged apps may only register
+	// scanout-token overlays (never raw VRAM_VK handles or unknown bits).
+	uint32 safeFlags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN
+		| (flags & VENUS_KMS_OVERLAY_FMT_RGBA8888);
+
+	window->SetHardwareOverlay3D(scanoutToken, srcWidth, srcHeight, safeFlags,
 		viewFrameInWindow);
 	outActive = window->IsHardwareOverlay3DActive();
 	return B_OK;
