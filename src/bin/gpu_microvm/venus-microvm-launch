@@ -24,6 +24,9 @@ if [ "$AUTO_MODE" -eq 0 ]; then
 	. "$CONF"
 	[ "${ENABLED:-0}" = "1" ] || exit 0
 	[ -f "$KERNEL" ] && [ -f "$INITRD" ] || exit 0
+else
+	# Fast exit with zero NVMM/boot-marker overhead if no guest package is installed.
+	[ -d /boot/system/data/venus ] || exit 0
 fi
 
 BOOT_MARKER="${BOOT_MARKER:-/tmp/renku-venus.booting}"
@@ -63,14 +66,11 @@ WINDOW_START="$(date +%s)"
 BACKOFF_SEC="$BACKOFF_INIT"
 
 while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
-	# Check policy with the current packaged binary before changing the socket
-	# or starting any operator-specified VMM, which might be an older build.
+	# Check policy with the current packaged binary before creating the boot
+	# marker or starting any operator-specified VMM. Never load NVMM here so
+	# the boot marker is published before app_server scans graphics drivers.
 	BOOT_STATUS=0
-	if [ "$AUTO_MODE" -eq 1 ]; then
-		"$PACKAGED_VMM" --check-auto || BOOT_STATUS=$?
-	else
-		"$PACKAGED_VMM" --check-boot || BOOT_STATUS=$?
-	fi
+	"$PACKAGED_VMM" --check-boot || BOOT_STATUS=$?
 	case "$BOOT_STATUS" in
 		0) ;;
 		2) exit 0 ;;
