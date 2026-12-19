@@ -21,10 +21,6 @@
 // a tap; this one works with all tap sensitivity settings but the lowest.
 static const uint8 kContactPressure = 40;
 
-// A touch of two or more fingers that ends within this time, without moving
-// or pressing the pad, is a tap for the right (or middle) button.
-static const bigtime_t kMultiFingerTapTimeout = 250000;
-
 // While the pad is pressed, the position changes to another finger when that
 // one moves by this much more in a report than the finger followed so far.
 static const int32 kAnchorSwitchMovement = 3;
@@ -74,15 +70,6 @@ TouchpadContactTracker::SetGeometry(uint32 maxX, uint32 maxY,
 bool
 TouchpadContactTracker::PopPendingMovement(touchpad_movement* movement)
 {
-	if (fPendingRelease) {
-		// Second half of an emulated tap click.
-		fPendingRelease = false;
-		memset(movement, 0, sizeof(*movement));
-		movement->fingerWidth = 4;
-		fLastMovement = *movement;
-		return true;
-	}
-
 	if (fHasQueuedMovement) {
 		// The frame after the pad was reported untouched for a change
 		// of the finger the position follows.
@@ -269,7 +256,7 @@ TouchpadContactTracker::ProcessFrame(int count, uint32 buttons,
 
 	if (fReanchor) {
 		fReanchor = false;
-		if (movement->buttons != 0 && !fPendingRelease) {
+		if (movement->buttons != 0) {
 			fQueuedMovement = *movement;
 			fHasQueuedMovement = true;
 			uint8 heldButtons = movement->buttons;
@@ -287,10 +274,8 @@ TouchpadContactTracker::ProcessFrame(int count, uint32 buttons,
 	// movement_maker takes an unchanged position for the end of a movement and
 	// drops what it has gathered of it, which loses slow movements; only pass
 	// on changes.
-	if (!fPendingRelease
-		&& memcmp(movement, &fLastMovement, sizeof(*movement)) == 0) {
+	if (memcmp(movement, &fLastMovement, sizeof(*movement)) == 0)
 		return false;
-	}
 
 	return true;
 }
@@ -444,91 +429,35 @@ TouchpadContactTracker::_ClickFingers(int count) const
 }
 
 
-/*!	Turns the single button under a clickpad into right and middle buttons
-	too, and multi finger taps into right and middle clicks, as i2c_elan
-	does. Returns false when the movement is not to be reported.
+/*!	Masks a resting bottom-edge thumb during clickpad press/drag while leaving
+	multi-finger click and tap button policies to userspace (movement_maker) so
+	all Input preferences (finger_click, software_button_areas, tap sensitivity)
+	are honored without double-emulation.
 */
 bool
 TouchpadContactTracker::_EmulateButtons(touchpad_movement* movement, int count)
 {
-	bigtime_t now = system_time();
-
-	if (fIgnoreContact) {
-		// The rest of a touch that was already reported as a tap.
-		if (count == 0)
-			_ResetContact();
-		return false;
-	}
-
-	if (count > 0 && fLastCount == 0) {
-		fContactStart = now;
-		fContactMaxFingers = 0;
-		fContactMoved = false;
-		fContactClicked = false;
-	}
-	fLastCount = count;
-
-	if (count >= 2) {
-		uint32 slop = max_c(fMaxX / 30, (uint32)1);
-		if (fContactMaxFingers < 2) {
-			fTapX = movement->xPosition;
-			fTapY = movement->yPosition;
-		} else if (abs((int32)movement->xPosition - (int32)fTapX)
-				> (int32)slop
-			|| abs((int32)movement->yPosition - (int32)fTapY) > (int32)slop) {
-			fContactMoved = true;
-		}
-	}
-	fContactMaxFingers = max_c(fContactMaxFingers, count);
-
-	if (movement->buttons != 0)
-		fContactClicked = true;
-
-	// A clickpad clicks as one button. A click with two fingers is a right
-	// click, and one with three fingers a middle click. Single-finger clicks
-	// anywhere on the pad stay left clicks so userspace (movement_maker) can
-	// apply optional software button areas according to Input preferences.
-	// The button is chosen when the pad goes down and kept until it comes up
-	// again. A pad with buttons of its own reports them as they are.
-	if (fButtonCount <= 1) {
-		if ((movement->buttons & TOUCHPAD_BUTTON_LEFT) != 0) {
-			if (fClickButton == 0) {
-				int fingers = _ClickFingers(count);
-				if (fingers >= 3)
-					fClickButton = TOUCHPAD_BUTTON_MIDDLE;
-				else if (fingers == 2)
-					fClickButton = TOUCHPAD_BUTTON_RIGHT;
-				else
-					fClickButton = TOUCHPAD_BUTTON_LEFT;
-			}
-			movement->buttons
-				= (movement->buttons & ~TOUCHPAD_BUTTON_LEFT) | fClickButton;
-		} else
-			fClickButton = 0;
-	}
-
-	// After a click, the rest of the touch is one finger to movement_maker,
-	// even with more on the pad: it would scroll instead of drag, and turn
-	// a held left button into the right one when a second finger comes.
-	if (fContactClicked && count >= 2) {
-		movement->fingers &= -movement->fingers;
-		movement->fingerWidth = 5;
-	}
-
-	// Tapping with two fingers is a right click, with three a middle click.
-	// It is reported as soon as the fingers start to lift; the rest of the
-	// touch is dropped so movement_maker does not see a one finger tap.
-	if (fContactMaxFingers >= 2 && count < 2 && !fContactMoved
-		&& !fContactClicked && now - fContactStart < kMultiFingerTapTimeout) {
-		uint32 button = fContactMaxFingers == 2
-			? TOUCHPAD_BUTTON_RIGHT : TOUCHPAD_BUTTON_MIDDLE;
+	if (count == 0 && movement->buttons == 0) {
 		_ResetContact();
-		fIgnoreContact = count > 0;
-		fLastCount = count;
-		memset(movement, 0, sizeof(*movement));
-		movement->buttons = button;
-		movement->fingerWidth = 4;
-		fPendingRelease = true;
+		return true;
+	}
+
+	if (fButtonCount <= 1 && (movement->buttons & TOUCHPAD_BUTTON_LEFT) != 0) {
+		if (!fContactClicked) {
+			fContactClicked = true;
+			// A single finger click, or a thumb pressing the bottom edge while
+			// another finger rests higher up, masks extra contacts to one
+			// finger so userspace performs a normal left-button click-drag
+			// rather than switching to two-finger right-click or scrolling.
+			fMaskExtraFingers = _ClickFingers(count) <= 1;
+		}
+		if (fMaskExtraFingers && count >= 2) {
+			movement->fingers &= -movement->fingers;
+			movement->fingerWidth = 5;
+		}
+	} else {
+		fContactClicked = false;
+		fMaskExtraFingers = false;
 	}
 
 	return true;
@@ -538,13 +467,6 @@ TouchpadContactTracker::_EmulateButtons(touchpad_movement* movement, int count)
 void
 TouchpadContactTracker::_ResetContact()
 {
-	fClickButton = 0;
-	fLastCount = 0;
-	fContactMaxFingers = 0;
-	fContactStart = 0;
-	fTapX = fTapY = 0;
-	fContactMoved = false;
 	fContactClicked = false;
-	fIgnoreContact = false;
-	fPendingRelease = false;
+	fMaskExtraFingers = false;
 }
