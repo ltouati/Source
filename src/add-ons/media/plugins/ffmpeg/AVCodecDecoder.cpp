@@ -14,6 +14,7 @@
 
 
 #include "AVCodecDecoder.h"
+#include <graphics/venus/venus_video_overlay.h>
 
 #include <new>
 
@@ -135,7 +136,11 @@ AVCodecDecoder::AVCodecDecoder()
 	fBufferSourceContext(NULL),
 	fFilterGraph(NULL),
 	fFilterFrame(NULL),
-	fVenusVideo(NULL)
+	fVenusVideo(NULL),
+	fVenusOverlayIo(NULL),
+	fVenusScanoutToken(0),
+	fVenusSkippedCpuCopy(false),
+	fVenusInterlacedSeen(false)
 {
 	TRACE("AVCodecDecoder::AVCodecDecoder()\n");
 }
@@ -754,16 +759,34 @@ status_t
 AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 	media_header* mediaHeader, media_decode_info* info)
 {
+	renku_video_overlay_io* overlayIo = NULL;
+	if (info != NULL && info->codec_data != NULL
+		&& info->codec_data_size == sizeof(renku_video_overlay_io)) {
+		renku_video_overlay_io* candidate
+			= static_cast<renku_video_overlay_io*>(info->codec_data);
+		if (candidate->magic == RENKU_VIDEO_OVERLAY_MAGIC) {
+			overlayIo = candidate;
+			overlayIo->out_scanout_token = 0;
+			overlayIo->out_src_width = 0;
+			overlayIo->out_src_height = 0;
+			overlayIo->out_flags = 0;
+		}
+	}
+
 	// A frame decoded now can be converted straight into outBuffer, which
 	// saves a copy of the whole picture (about 11 ms for 1080p on a JH7110);
 	// the one decoded while negotiating the format is in fDecodedData.
 	bool decodeNow = fDecodedDataSizeInBytes == 0;
 	status_t videoDecodingStatus = B_OK;
+	fVenusScanoutToken = 0;
+	fVenusSkippedCpuCopy = false;
 	if (decodeNow) {
+		fVenusOverlayIo = overlayIo;
 		fConvertTarget = static_cast<uint8_t*>(outBuffer);
 		fConvertedToTarget = false;
 		videoDecodingStatus = _DecodeNextVideoFrame();
 		fConvertTarget = NULL;
+		fVenusOverlayIo = NULL;
 	}
 
 	if (videoDecodingStatus != B_OK)
@@ -773,6 +796,14 @@ AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 	*mediaHeader = fHeader;
 	if (!decodeNow || !fConvertedToTarget)
 		memcpy(outBuffer, fDecodedData, mediaHeader->size_used);
+
+	if (overlayIo != NULL && decodeNow && fVenusScanoutToken != 0) {
+		overlayIo->out_scanout_token = fVenusScanoutToken;
+		overlayIo->out_src_width = (uint32)fOutputWidth;
+		overlayIo->out_src_height = (uint32)fOutputHeight;
+		overlayIo->out_flags = fVenusSkippedCpuCopy
+			? RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY : 0;
+	}
 
 	fDecodedDataSizeInBytes = 0;
 
@@ -1406,7 +1437,15 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 
 	if (fVenusVideo != NULL) {
 		bool wantBgra = (fOutputColorSpace == B_RGB32);
+		bool exportScanout = wantBgra && fVenusOverlayIo != NULL
+			&& (fVenusOverlayIo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT) != 0;
+		bool skipCpuCopy = exportScanout && !fVenusInterlacedSeen
+			&& (fVenusOverlayIo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY) != 0;
 		bool frameReady = false;
+		uint32 scanoutToken = 0;
+		bool skippedCpu = false;
 		do {
 			status_t loadingChunkStatus
 				= _LoadNextChunkIfNeededAndAssignStartTime();
@@ -1417,7 +1456,8 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 
 			status_t decStatus = fVenusVideo->DecodePacket(
 				fTempPacket->data, (size_t)fTempPacket->size,
-				fTempPacket->pts, wantBgra, fRawDecodedPicture, &frameReady);
+				fTempPacket->pts, wantBgra, exportScanout, skipCpuCopy,
+				fRawDecodedPicture, &frameReady, &scanoutToken, &skippedCpu);
 
 			if (decStatus == B_LAST_BUFFER_ERROR) {
 				fTempPacket->data = NULL;
@@ -1436,6 +1476,10 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 		} while (!frameReady);
 
 		if (fVenusVideo != NULL && frameReady) {
+			fVenusScanoutToken = scanoutToken;
+			fVenusSkippedCpuCopy = skippedCpu;
+			if ((fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED) != 0)
+				fVenusInterlacedSeen = true;
 			fCodecContext->pix_fmt
 				= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
 			return _HandleNewVideoFrameAndUpdateSystemState();
@@ -1738,11 +1782,24 @@ AVCodecDecoder::_FlushOneVideoFrameFromDecoderBuffer()
 {
 	if (fVenusVideo != NULL) {
 		bool wantBgra = (fOutputColorSpace == B_RGB32);
+		bool exportScanout = wantBgra && fVenusOverlayIo != NULL
+			&& (fVenusOverlayIo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT) != 0;
+		bool skipCpuCopy = exportScanout && !fVenusInterlacedSeen
+			&& (fVenusOverlayIo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY) != 0;
 		bool frameReady = false;
-		status_t rc = fVenusVideo->FlushDrain(wantBgra, fRawDecodedPicture,
-			&frameReady);
+		uint32 scanoutToken = 0;
+		bool skippedCpu = false;
+		status_t rc = fVenusVideo->FlushDrain(wantBgra, exportScanout,
+			skipCpuCopy, fRawDecodedPicture, &frameReady, &scanoutToken,
+			&skippedCpu);
 		if (rc != B_OK || !frameReady)
 			return B_LAST_BUFFER_ERROR;
+		fVenusScanoutToken = scanoutToken;
+		fVenusSkippedCpuCopy = skippedCpu;
+		if ((fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED) != 0)
+			fVenusInterlacedSeen = true;
 		fCodecContext->pix_fmt
 			= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
 		return _HandleNewVideoFrameAndUpdateSystemState();
@@ -1840,6 +1897,12 @@ AVCodecDecoder::_UpdateMediaHeaderForVideoFrame()
 status_t
 AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 {
+	if (fVenusSkippedCpuCopy) {
+		fDecodedDataSizeInBytes = fHeader.size_used;
+		fConvertedToTarget = true;
+		return B_OK;
+	}
+
 	int displayWidth = fRawDecodedPicture->width;
 	int displayHeight = fRawDecodedPicture->height;
 	AVFrame deinterlacedPicture;

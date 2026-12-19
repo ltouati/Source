@@ -19,6 +19,7 @@
 
 
 class BBitmap;
+struct renku_video_overlay_io;
 
 
 class VideoTarget {
@@ -30,6 +31,9 @@ class VideoTarget {
 			void				UnlockBitmap();
 
 	virtual	void				SetBitmap(const BBitmap* bitmap);
+	virtual	void				SetBitmap(const BBitmap* bitmap,
+									const renku_video_overlay_io* overlayInfo);
+	virtual	bool				IsModeBZeroCopyActive() const;
 			const BBitmap*		GetBitmap() const;
 
  protected:

@@ -63,8 +63,23 @@ NodeManager::NodeManager()
 	fAudioSupplier(NULL),
 	fVideoSupplier(NULL),
 	fVideoBounds(0, 0, -1, -1),
-	fPeakListener(NULL)
+	fPeakListener(NULL),
+	fModeBZeroCopyActive(0)
 {
+}
+
+
+void
+NodeManager::SetModeBVideoZeroCopyActive(bool active)
+{
+	atomic_set(&fModeBZeroCopyActive, active ? 1 : 0);
+}
+
+
+bool
+NodeManager::IsModeBVideoZeroCopyActive() const
+{
+	return atomic_get(const_cast<int32*>(&fModeBZeroCopyActive)) != 0;
 }
 
 

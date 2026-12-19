@@ -38,7 +38,7 @@ ProxyVideoSupplier::Format() const
 status_t
 ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 	const media_raw_video_format& format, bool forceGeneration,
-	bool& wasCached)
+	bool& wasCached, renku_video_overlay_io* overlayInfo)
 {
 	bigtime_t now = system_time();
 
@@ -68,14 +68,15 @@ ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 			return B_TIMED_OUT;
 		while (frame < startFrame) {
 			ret = fSupplier->ReadFrame(buffer, &performanceTime, format,
-				wasCached);
+				wasCached, NULL);
 			if (ret != B_OK)
 				return ret;
 			frame++;
 		}
 	}
 
-	ret = fSupplier->ReadFrame(buffer, &performanceTime, format, wasCached);
+	ret = fSupplier->ReadFrame(buffer, &performanceTime, format, wasCached,
+		overlayInfo);
 
 	fProcessingLatency = system_time() - now;
 

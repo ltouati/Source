@@ -1431,6 +1431,14 @@ test_video_bridge_security_and_isolation(const char *guestd_path)
 	CHECK(venus_client_video_decode(c1, &dc, &dr) == VENUS_ERR_INVALID,
 		"oversized packet rejected");
 
+	/* Zero out_shm_size without EXPORT_SCANOUT must be rejected */
+	dc.bitstream_size = 0;
+	dc.flags = 0;
+	dc.out_shm_offset = 0;
+	dc.out_shm_size = 0;
+	CHECK(venus_client_video_decode(c1, &dc, &dr) == VENUS_ERR_INVALID,
+		"zero out_shm_size without EXPORT_SCANOUT rejected");
+
 	uint32_t ctx1 = 0;
 	CHECK(venus_client_ctx_create(c1, VENUS_CAPSET_ID_VENUS, "v1", &ctx1) == 0, "ctx1");
 	struct venus_blob b1;
@@ -1571,6 +1579,34 @@ test_video_bridge_real_h264_decode_and_mode_b_scanout(const char *guestd_path)
 		"KMS present with Mode-B video scanout token");
 	CHECK(prsp.overlays_composited == 1,
 		"Mode-B video overlay composited (overlays_composited == 1)");
+
+	/* 2b. Verify ping-pong second Mode-B scanout slot on second decoded frame */
+	uint32_t tok0 = dr.scanout_token;
+	memset(&dc, 0, sizeof(dc));
+	dc.session_id = sr.session_id;
+	dc.flags = VENUS_VIDEO_DECODE_FLAG_RESET;
+	CHECK(venus_client_video_decode(vc, &dc, &dr) == 0, "reset for ping-pong");
+
+	dc.flags = VENUS_VIDEO_DECODE_FLAG_EXPORT_SCANOUT;
+	dc.bitstream_shm_offset = bs_blob.shm_offset;
+	dc.bitstream_size = (uint32_t)sizeof(kTestH264Frame64x64);
+	dc.out_pixfmt = VENUS_VIDEO_PIXFMT_BGRA32;
+	dc.pts = 50000;
+	dc.out_shm_offset = out_blob.shm_offset;
+	dc.out_shm_size = out_blob.size;
+	CHECK(venus_client_video_decode(vc, &dc, &dr) == 0, "decode 2nd BGRA32");
+	if (dr.decode_status == VENUS_VIDEO_STATUS_NEED_MORE_DATA) {
+		dc.flags = VENUS_VIDEO_DECODE_FLAG_FLUSH | VENUS_VIDEO_DECODE_FLAG_EXPORT_SCANOUT;
+		dc.bitstream_size = 0;
+		CHECK(venus_client_video_decode(vc, &dc, &dr) == 0, "flush 2nd BGRA32");
+	}
+	CHECK(dr.decode_status == VENUS_VIDEO_STATUS_FRAME_READY, "2nd BGRA32 ready");
+	CHECK(dr.scanout_token != 0 && dr.scanout_token != tok0,
+		"ping-pong exported distinct 2nd scanout token");
+	pcmd.frame_seq = 2;
+	pcmd.overlays[0].vk_image_id = dr.scanout_token;
+	CHECK(venus_client_kms_present_frame(kms_vc, &pcmd, &prsp) == 0 &&
+		prsp.overlays_composited == 1, "KMS present with 2nd ping-pong token");
 
 	/* 3. Seek RESET + re-decode to NV12 + flush to EOF */
 	memset(&dc, 0, sizeof(dc));

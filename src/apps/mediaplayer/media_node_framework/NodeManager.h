@@ -75,6 +75,9 @@ public:
 
 			void				SetPeakListener(BHandler* handler);
 
+			void				SetModeBVideoZeroCopyActive(bool active);
+			bool				IsModeBVideoZeroCopyActive() const;
+
  private:
 			status_t			_SetUpNodes(color_space preferredVideoFormat,
 									uint32 enabledNodes, bool useOverlays,
@@ -123,6 +126,7 @@ private:
 			BRect				fVideoBounds;
 
 			BHandler*			fPeakListener;
+			int32				fModeBZeroCopyActive;
 };
 
 

@@ -27,6 +27,9 @@ public:
 	virtual						~VideoView();
 
 	// BView interface
+	virtual	void				AttachedToWindow();
+	virtual	void				DetachedFromWindow();
+	virtual	void				Hide();
 	virtual	void				Draw(BRect updateRect);
 	virtual	void				MessageReceived(BMessage* message);
 	virtual	void				Pulse();
@@ -35,6 +38,9 @@ public:
 
 	// VideoTarget interface
 	virtual	void				SetBitmap(const BBitmap* bitmap);
+	virtual	void				SetBitmap(const BBitmap* bitmap,
+									const renku_video_overlay_io* overlayInfo);
+	virtual	bool				IsModeBZeroCopyActive() const;
 
 	// VideoView
 			void				GetOverlayScaleLimits(float* minScale,
@@ -61,6 +67,7 @@ private:
 			void				_AdoptGlobalSettings();
 			void				_SetOverlayMode(bool overlayMode);
 			void				_LayoutSubtitle();
+			void				_ClearModeBOverlayNoLock();
 
 private:
 			BRect				fVideoFrame;
@@ -85,6 +92,14 @@ private:
 			bool				fUseOverlays;
 			bool				fUseBilinearScaling;
 			uint32				fSubtitlePlacement;
+
+			// RenkuOS Reverse Venus Mode-B zero-readback video overlay state
+			int32				fCachedWindowToken;
+			int32				fModeBOverlayActive;
+			int32				fModeBZeroCopyActive;
+			uint32				fLastModeBToken;
+			uint32				fLastModeBSrcWidth;
+			uint32				fLastModeBSrcHeight;
 };
 
 #endif // VIDEO_VIEW_H
