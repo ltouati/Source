@@ -143,3 +143,19 @@ microvm_probe_host(struct microvm_probe_state* probe, enum microvm_iommu_status*
 	return -1;
 #endif
 }
+
+
+bool
+microvm_probe_pci_eligible(const struct microvm_pt_bdf* address)
+{
+	if (address == NULL)
+		return false;
+#ifdef __HAIKU__
+	if (nvmm_init() != 0)
+		return false;
+	return nvmm_pci_check(address->segment, address->bus, address->dev,
+		address->func) == 0;
+#else
+	return false;
+#endif
+}

@@ -20,35 +20,101 @@
 #include <unistd.h>
 
 
+#define MICROVM_AUTO_DEFAULT_RAM_MB 768ULL
+#define MICROVM_AUTO_DEFAULT_SHM_MB 256ULL
+
+
 static bool
-has_guest_profile(const char* vendor)
+resolve_auto_config(struct microvm_config* cfg, bool ram_explicit,
+	bool shm_explicit, char* kernel_path, size_t kernel_cap, char* initrd_path,
+	size_t initrd_cap, bool log_reason)
 {
-	struct stat kernel, initrd;
-	if (stat(MICROVM_GUEST_DIR "/bzImage", &kernel) < 0
-		|| stat(MICROVM_GUEST_DIR "/initramfs.cpio.gz", &initrd) < 0
-		|| !S_ISREG(kernel.st_mode) || kernel.st_size == 0
-		|| !S_ISREG(initrd.st_mode) || initrd.st_size == 0) {
+	struct microvm_probe_state probe;
+	enum microvm_iommu_status iommu;
+	if (microvm_probe_host(&probe, &iommu) != 0) {
+		if (log_reason)
+			fprintf(stderr, "gpu_microvm: auto-probe: PCI enumeration unavailable\n");
+		return false;
+	}
+	if (iommu != MICROVM_IOMMU_AVAILABLE) {
+		if (log_reason)
+			fprintf(stderr, "gpu_microvm: auto-probe: NVMM IOMMU unavailable\n");
 		return false;
 	}
 
-	char value[16];
-	size_t length = strlen(vendor);
-	if (length >= sizeof(value))
+	enum microvm_gpu_profile profile = microvm_probe_select(&probe);
+	const char* vendor = microvm_profile_name(profile);
+	if (vendor == NULL) {
+		if (log_reason)
+			fprintf(stderr, "gpu_microvm: auto-probe: no supported single-GPU candidate\n");
 		return false;
-
-	int fd = open(MICROVM_GUEST_DIR "/profile", O_RDONLY | O_NONBLOCK
-		| O_CLOEXEC | O_NOFOLLOW);
-	if (fd < 0)
-		return false;
-	struct stat st;
-	ssize_t size = -1;
-	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
-		&& st.st_size == (off_t)(length + 1)) {
-		size = read(fd, value, sizeof(value));
 	}
-	close(fd);
-	return size == (ssize_t)(length + 1) && value[length] == '\n'
-		&& memcmp(value, vendor, length) == 0;
+
+	bool is_modular = false;
+	if (!microvm_guest_profile_resolve_in(MICROVM_GUEST_DIR, vendor,
+			kernel_path, kernel_cap, initrd_path, initrd_cap, &is_modular)) {
+		if (log_reason) {
+			fprintf(stderr, "gpu_microvm: auto-probe: guest image for '%s' not installed\n",
+				vendor);
+		}
+		return false;
+	}
+
+	if (!microvm_probe_pci_eligible(&probe.display.address)) {
+		if (log_reason) {
+			fprintf(stderr,
+				"gpu_microvm: auto-probe: GPU %02x:%02x.%u failed NVMM IOMMU preflight\n",
+				probe.display.address.bus, probe.display.address.dev,
+				probe.display.address.func);
+		}
+		return false;
+	}
+
+	if (cfg == NULL)
+		return true;
+
+	cfg->kernel_path = kernel_path;
+	cfg->initrd_path = initrd_path;
+	if (!ram_explicit)
+		cfg->ram_size = MICROVM_AUTO_DEFAULT_RAM_MB * 1024ULL * 1024ULL;
+	if (!shm_explicit)
+		cfg->shm_size = MICROVM_AUTO_DEFAULT_SHM_MB * 1024ULL * 1024ULL;
+	if (cfg->cmdline == NULL)
+		cfg->cmdline = microvm_profile_default_cmdline(profile);
+
+	cfg->pt_devs[0] = probe.display.address;
+	cfg->pt_count = 1;
+
+	struct microvm_pci_function hda;
+	if (microvm_probe_find_companion_audio(&probe, profile, &hda)
+		&& microvm_probe_pci_eligible(&hda.address)) {
+		cfg->pt_devs[1] = hda.address;
+		cfg->pt_count = 2;
+	}
+
+	if (profile == MICROVM_GPU_INTEL) {
+		cfg->has_igd_host_id = true;
+		cfg->igd_host_vid = 0x8086;
+		cfg->igd_host_did = probe.intel_host_id;
+		cfg->has_igd_lpc_id = true;
+		cfg->igd_lpc_vid = 0x8086;
+		cfg->igd_lpc_did = probe.intel_lpc_id;
+	}
+
+	if (log_reason) {
+		fprintf(stderr,
+			"gpu_microvm: auto-probe selected %s (%s) GPU %02x:%02x.%u",
+			vendor, is_modular ? "modular" : "legacy",
+			probe.display.address.bus, probe.display.address.dev,
+			probe.display.address.func);
+		if (cfg->pt_count == 2) {
+			fprintf(stderr, " + HDA %02x:%02x.%u",
+				cfg->pt_devs[1].bus, cfg->pt_devs[1].dev,
+				cfg->pt_devs[1].func);
+		}
+		fprintf(stderr, "\n");
+	}
+	return true;
 }
 
 
@@ -84,11 +150,28 @@ print_boot_probe(void)
 		puts("No supported single-GPU candidate");
 		return false;
 	}
+
+	char kernel_path[512];
+	char initrd_path[512];
+	bool is_modular = false;
+	bool matched = microvm_guest_profile_resolve_in(MICROVM_GUEST_DIR, vendor,
+		kernel_path, sizeof(kernel_path), initrd_path, sizeof(initrd_path),
+		&is_modular);
 	printf("GPU profile: %s; guest vendor marker: %s\n", vendor,
-		has_guest_profile(vendor) ? "matched" : "not matched");
+		matched ? "matched" : "not matched");
+	if (matched) {
+		printf("Guest image layout: %s (%s)\n",
+			is_modular ? "modular" : "legacy", kernel_path);
+	}
 	if (profile == MICROVM_GPU_INTEL) {
 		printf("Intel bridges: host 8086:%04x, LPC 8086:%04x\n",
 			probe.intel_host_id, probe.intel_lpc_id);
+	}
+	struct microvm_pci_function hda;
+	if (microvm_probe_find_companion_audio(&probe, profile, &hda)) {
+		printf("Companion HDMI/DP HDA: %04x:%02x:%02x.%u (%04x:%04x)\n",
+			hda.address.segment, hda.address.bus, hda.address.dev,
+			hda.address.func, hda.vendor_id, hda.device_id);
 	}
 	return iommu == MICROVM_IOMMU_AVAILABLE;
 }
@@ -97,15 +180,17 @@ static void
 print_usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s (--kernel <bzImage> | --probe | --check-boot) [options]\n"
+		"Usage: %s (--kernel <bzImage> | --auto | --probe | --check-boot | --check-auto) [options]\n"
 		"Options:\n"
+		"      --auto             Auto-probe single GPU, companion HDA, and guest image\n"
+		"      --check-auto       Check safe mode, IOMMU, PCI eligibility, and guest image\n"
 		"      --probe            Report discovery without creating a VM or claiming PCI\n"
 		"      --check-boot       Check the recovery policy without starting a VM\n"
 		"  -k, --kernel <path>     Linux x86_64 bzImage path\n"
 		"  -i, --initrd <path>     Initial ramdisk (cpio/cpio.gz) path\n"
 		"  -c, --cmdline <str>     Linux kernel command line\n"
-		"  -m, --mem <MiB>         Guest RAM in MiB (default: 512)\n"
-		"  -s, --shm <MiB>         Reverse Venus BAR2 SHM in MiB, power-of-2 (default: 64)\n"
+		"  -m, --mem <MiB>         Guest RAM in MiB (default: 512, auto: 768)\n"
+		"  -s, --shm <MiB>         Reverse Venus BAR2 SHM in MiB, power-of-2 (default: 64, auto: 256)\n"
 		"  -u, --socket <path>     Host control Unix socket (default: %s)\n"
 		"  -p, --passthrough BDF   Pass through real PCIe device (bus:dev.func, repeatable)\n"
 		"  -a, --acpi-table <path> Forward extra ACPI SDT table (e.g. AMD VFCT, repeatable)\n"
@@ -133,6 +218,15 @@ main(int argc, char **argv)
 		}
 		return 0;
 	}
+	if (argc == 2 && strcmp(argv[1], "--check-auto") == 0) {
+		if (venus_disabled_by_safe_mode())
+			return 2;
+		char kernel_path[512];
+		char initrd_path[512];
+		return resolve_auto_config(NULL, false, false, kernel_path,
+			sizeof(kernel_path), initrd_path, sizeof(initrd_path), false)
+			? 0 : 2;
+	}
 
 	struct microvm_config cfg;
 	memset(&cfg, 0, sizeof(cfg));
@@ -142,6 +236,9 @@ main(int argc, char **argv)
 	cfg.num_vcpus = 1;
 	cfg.watchdog_sec = 15;
 	bool probe_only = false;
+	bool auto_mode = false;
+	bool ram_explicit = false;
+	bool shm_explicit = false;
 
 	enum {
 		OPT_VFCT_BDF = 256,
@@ -149,10 +246,12 @@ main(int argc, char **argv)
 		OPT_IGD_LPC_ID,
 		OPT_IGD_OPREGION,
 		OPT_PROBE,
+		OPT_AUTO,
 	};
 
 	static const struct option long_opts[] = {
 		{ "probe", no_argument, NULL, OPT_PROBE },
+		{ "auto", no_argument, NULL, OPT_AUTO },
 		{ "kernel", required_argument, NULL, 'k' },
 		{ "initrd", required_argument, NULL, 'i' },
 		{ "cmdline", required_argument, NULL, 'c' },
@@ -177,6 +276,9 @@ main(int argc, char **argv)
 			case OPT_PROBE:
 				probe_only = true;
 				break;
+			case OPT_AUTO:
+				auto_mode = true;
+				break;
 			case 'k':
 				cfg.kernel_path = optarg;
 				break;
@@ -193,6 +295,7 @@ main(int argc, char **argv)
 					return 1;
 				}
 				cfg.ram_size = (uint64_t)mib * 1024ULL * 1024ULL;
+				ram_explicit = true;
 				break;
 			}
 			case 's': {
@@ -202,6 +305,7 @@ main(int argc, char **argv)
 					return 1;
 				}
 				cfg.shm_size = (uint64_t)mib * 1024ULL * 1024ULL;
+				shm_explicit = true;
 				break;
 			}
 			case 'u':
@@ -305,10 +409,13 @@ main(int argc, char **argv)
 		}
 	}
 
-	if (optind != argc || (!probe_only && cfg.kernel_path == NULL)
-		|| (probe_only && (cfg.kernel_path != NULL || cfg.initrd_path != NULL
-			|| cfg.pt_count != 0 || cfg.acpi_table_count != 0 || cfg.has_vfct_bdf
-			|| cfg.has_igd_host_id || cfg.has_igd_lpc_id || cfg.igd_opregion_path != NULL))) {
+	bool has_manual_hw_args = cfg.kernel_path != NULL || cfg.initrd_path != NULL
+		|| cfg.pt_count != 0 || cfg.acpi_table_count != 0 || cfg.has_vfct_bdf
+		|| cfg.has_igd_host_id || cfg.has_igd_lpc_id
+		|| cfg.igd_opregion_path != NULL;
+	if (optind != argc || (probe_only && auto_mode)
+		|| (!probe_only && !auto_mode && cfg.kernel_path == NULL)
+		|| ((probe_only || auto_mode) && has_manual_hw_args)) {
 		print_usage(argv[0]);
 		return 1;
 	}
@@ -320,6 +427,16 @@ main(int argc, char **argv)
 
 	if (probe_only)
 		return print_boot_probe() ? 0 : 2;
+
+	char auto_kernel[512];
+	char auto_initrd[512];
+	if (auto_mode) {
+		if (!resolve_auto_config(&cfg, ram_explicit, shm_explicit,
+				auto_kernel, sizeof(auto_kernel), auto_initrd,
+				sizeof(auto_initrd), true)) {
+			return MICROVM_EXIT_OK;
+		}
+	}
 
 	int rc = microvm_run_nvmm(&cfg);
 	return (rc >= 0 && rc <= 125) ? rc : MICROVM_EXIT_ERROR;

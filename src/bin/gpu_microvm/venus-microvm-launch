@@ -8,12 +8,23 @@
 # guest kernel panic (exit 3), or guest heartbeat watchdog stall (exit 2) while
 # exiting cleanly without restart on host shutdown (SIGTERM/SIGINT or exit 0).
 
-CONF="${1:-/boot/system/settings/venus/microvm.conf}"
+DEFAULT_CONF="/boot/system/settings/venus/microvm.conf"
+AUTO_MODE=0
+if [ $# -gt 0 ]; then
+	CONF="$1"
+	[ -f "$CONF" ] || exit 0
+elif [ -f "$DEFAULT_CONF" ]; then
+	CONF="$DEFAULT_CONF"
+else
+	CONF=""
+	AUTO_MODE=1
+fi
 
-[ -f "$CONF" ] || exit 0
-. "$CONF"
-[ "${ENABLED:-0}" = "1" ] || exit 0
-[ -f "$KERNEL" ] && [ -f "$INITRD" ] || exit 0
+if [ "$AUTO_MODE" -eq 0 ]; then
+	. "$CONF"
+	[ "${ENABLED:-0}" = "1" ] || exit 0
+	[ -f "$KERNEL" ] && [ -f "$INITRD" ] || exit 0
+fi
 
 BOOT_MARKER="${BOOT_MARKER:-/tmp/renku-venus.booting}"
 SOCK="${SOCK:-/tmp/renku-venus.sock}"
@@ -21,7 +32,11 @@ LOG="${LOG:-/var/log/venus-microvm.log}"
 PREV_LOG="${PREV_LOG:-/var/log/venus-microvm.prev.log}"
 
 PACKAGED_VMM=/boot/system/bin/gpu_microvm
-VMM_BIN="${VMM_BIN:-$PACKAGED_VMM}"
+if [ "$AUTO_MODE" -eq 1 ]; then
+	VMM_BIN="$PACKAGED_VMM"
+else
+	VMM_BIN="${VMM_BIN:-$PACKAGED_VMM}"
+fi
 
 SHUTDOWN_REQUESTED=0
 SIGNAL_EPOCH=0
@@ -51,7 +66,11 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 	# Check policy with the current packaged binary before changing the socket
 	# or starting any operator-specified VMM, which might be an older build.
 	BOOT_STATUS=0
-	"$PACKAGED_VMM" --check-boot || BOOT_STATUS=$?
+	if [ "$AUTO_MODE" -eq 1 ]; then
+		"$PACKAGED_VMM" --check-auto || BOOT_STATUS=$?
+	else
+		"$PACKAGED_VMM" --check-boot || BOOT_STATUS=$?
+	fi
 	case "$BOOT_STATUS" in
 		0) ;;
 		2) exit 0 ;;
@@ -70,14 +89,18 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 	fi
 
 	# Build argv safely without eval
-	set -- --kernel "$KERNEL" --initrd "$INITRD" \
-		--mem "${MEM_MB:-768}" --shm "${SHM_MB:-256}" \
-		--watchdog-sec "$WATCHDOG_SEC"
-	[ -n "${PASSTHROUGH_BDF:-}" ] && set -- "$@" --passthrough "$PASSTHROUGH_BDF"
-	[ -n "${AUDIO_PASSTHROUGH_BDF:-}" ] && set -- "$@" --passthrough "$AUDIO_PASSTHROUGH_BDF"
-	[ -n "${IGD_HOST_ID:-}" ] && set -- "$@" --igd-host-id "$IGD_HOST_ID"
-	[ -n "${IGD_LPC_ID:-}" ] && set -- "$@" --igd-lpc-id "$IGD_LPC_ID"
-	[ -n "${CMDLINE:-}" ] && set -- "$@" --cmdline "$CMDLINE"
+	if [ "$AUTO_MODE" -eq 1 ]; then
+		set -- --auto --watchdog-sec "$WATCHDOG_SEC"
+	else
+		set -- --kernel "$KERNEL" --initrd "$INITRD" \
+			--mem "${MEM_MB:-768}" --shm "${SHM_MB:-256}" \
+			--watchdog-sec "$WATCHDOG_SEC"
+		[ -n "${PASSTHROUGH_BDF:-}" ] && set -- "$@" --passthrough "$PASSTHROUGH_BDF"
+		[ -n "${AUDIO_PASSTHROUGH_BDF:-}" ] && set -- "$@" --passthrough "$AUDIO_PASSTHROUGH_BDF"
+		[ -n "${IGD_HOST_ID:-}" ] && set -- "$@" --igd-host-id "$IGD_HOST_ID"
+		[ -n "${IGD_LPC_ID:-}" ] && set -- "$@" --igd-lpc-id "$IGD_LPC_ID"
+		[ -n "${CMDLINE:-}" ] && set -- "$@" --cmdline "$CMDLINE"
+	fi
 
 	"$VMM_BIN" "$@" > "$LOG" 2>&1 &
 	CHILD_PID=$!

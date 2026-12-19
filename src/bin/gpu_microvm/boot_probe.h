@@ -7,9 +7,15 @@
 
 #include "vmm_nvmm.h"
 
+#include <fcntl.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define MICROVM_GUEST_DIR "/boot/system/data/venus"
+#define MICROVM_PROBE_MAX_HDA 8U
 
 struct microvm_pci_function {
 	struct microvm_pt_bdf address;
@@ -22,6 +28,8 @@ struct microvm_pci_function {
 struct microvm_probe_state {
 	unsigned int display_count;
 	struct microvm_pci_function display;
+	unsigned int hda_count;
+	struct microvm_pci_function hda[MICROVM_PROBE_MAX_HDA];
 	uint16_t intel_host_id;
 	uint16_t intel_lpc_id;
 };
@@ -51,6 +59,19 @@ microvm_probe_observe(struct microvm_probe_state* state,
 	}
 
 	const struct microvm_pt_bdf* address = &function->address;
+	if (function->base_class == 0x04 && function->sub_class == 0x03
+		&& address->segment == 0 && microvm_id_valid(function->device_id)) {
+		bool is_intel_hdmi = function->vendor_id == 0x8086
+			&& address->bus == 0 && address->dev == 3 && address->func == 0;
+		bool is_discrete_hdmi = (function->vendor_id == 0x1002
+			|| function->vendor_id == 0x10de) && address->func == 1;
+		if ((is_intel_hdmi || is_discrete_hdmi)
+			&& state->hda_count < MICROVM_PROBE_MAX_HDA) {
+			state->hda[state->hda_count++] = *function;
+		}
+		return;
+	}
+
 	if (function->vendor_id != 0x8086 || function->base_class != 0x06
 		|| address->segment != 0 || address->bus != 0 || address->func != 0
 		|| !microvm_id_valid(function->device_id)) {
@@ -91,6 +112,39 @@ microvm_probe_select(const struct microvm_probe_state* state)
 }
 
 
+static inline bool
+microvm_probe_find_companion_audio(const struct microvm_probe_state* state,
+	enum microvm_gpu_profile profile, struct microvm_pci_function* out)
+{
+	if (profile == MICROVM_GPU_NONE)
+		return false;
+
+	const struct microvm_pci_function* gpu = &state->display;
+	for (unsigned int i = 0; i < state->hda_count; i++) {
+		const struct microvm_pci_function* hda = &state->hda[i];
+		if (hda->address.segment != gpu->address.segment
+			|| hda->vendor_id != gpu->vendor_id) {
+			continue;
+		}
+		if (profile == MICROVM_GPU_INTEL) {
+			if (hda->address.bus == 0 && hda->address.dev == 3
+				&& hda->address.func == 0) {
+				if (out != NULL)
+					*out = *hda;
+				return true;
+			}
+		} else if (hda->address.bus == gpu->address.bus
+			&& hda->address.dev == gpu->address.dev
+			&& hda->address.func == 1) {
+			if (out != NULL)
+				*out = *hda;
+			return true;
+		}
+	}
+	return false;
+}
+
+
 static inline const char*
 microvm_profile_name(enum microvm_gpu_profile profile)
 {
@@ -102,6 +156,121 @@ microvm_profile_name(enum microvm_gpu_profile profile)
 	}
 }
 
+
+static inline const char*
+microvm_profile_default_cmdline(enum microvm_gpu_profile profile)
+{
+	switch (profile) {
+		case MICROVM_GPU_INTEL:
+			return "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 "
+				"no-kvmclock nopv reboot=k panic=1 pci=conf1 rdinit=/init "
+				"i915.modeset=1 snd_hda_intel.single_cmd=1 snd_hda_intel.snoop=0";
+		case MICROVM_GPU_AMD:
+			return "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 "
+				"no-kvmclock nopv reboot=k panic=1 pci=conf1 rdinit=/init "
+				"amdgpu.modeset=1";
+		case MICROVM_GPU_NVIDIA:
+			return "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 "
+				"no-kvmclock nopv reboot=k panic=1 pci=conf1 rdinit=/init "
+				"nvidia-drm.modeset=1";
+		default:
+			return NULL;
+	}
+}
+
+
+static inline bool
+microvm_guest_dir_matches(const char* dir, const char* vendor,
+	char* kernel_path, size_t kernel_cap, char* initrd_path, size_t initrd_cap)
+{
+	char kernel[512];
+	char initrd[512];
+	char profile[512];
+	int klen = snprintf(kernel, sizeof(kernel), "%s/bzImage", dir);
+	int ilen = snprintf(initrd, sizeof(initrd), "%s/initramfs.cpio.gz", dir);
+	int plen = snprintf(profile, sizeof(profile), "%s/profile", dir);
+	if (klen <= 0 || (size_t)klen >= sizeof(kernel)
+		|| ilen <= 0 || (size_t)ilen >= sizeof(initrd)
+		|| plen <= 0 || (size_t)plen >= sizeof(profile)) {
+		return false;
+	}
+
+	struct stat kst, ist;
+	if (lstat(kernel, &kst) < 0 || lstat(initrd, &ist) < 0
+		|| !S_ISREG(kst.st_mode) || kst.st_size == 0
+		|| !S_ISREG(ist.st_mode) || ist.st_size == 0) {
+		return false;
+	}
+
+	char value[16];
+	size_t length = strlen(vendor);
+	if (length == 0 || length >= sizeof(value))
+		return false;
+
+	int fd = open(profile, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return false;
+	struct stat pst;
+	ssize_t size = -1;
+	if (fstat(fd, &pst) == 0 && S_ISREG(pst.st_mode)
+		&& pst.st_size == (off_t)(length + 1)) {
+		size = read(fd, value, sizeof(value));
+	}
+	close(fd);
+	if (size != (ssize_t)(length + 1) || value[length] != '\n'
+		|| memcmp(value, vendor, length) != 0) {
+		return false;
+	}
+
+	if (kernel_path != NULL) {
+		if ((size_t)klen >= kernel_cap)
+			return false;
+		memcpy(kernel_path, kernel, (size_t)klen + 1);
+	}
+	if (initrd_path != NULL) {
+		if ((size_t)ilen >= initrd_cap)
+			return false;
+		memcpy(initrd_path, initrd, (size_t)ilen + 1);
+	}
+	return true;
+}
+
+
+static inline bool
+microvm_guest_profile_resolve_in(const char* root_dir, const char* vendor,
+	char* kernel_path, size_t kernel_cap, char* initrd_path, size_t initrd_cap,
+	bool* is_modular_out)
+{
+	if (root_dir == NULL || vendor == NULL || vendor[0] == '\0')
+		return false;
+	for (const char* p = vendor; *p != '\0'; p++) {
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9')
+			|| *p == '_' || *p == '-')) {
+			return false;
+		}
+	}
+
+	char modular_dir[448];
+	int mlen = snprintf(modular_dir, sizeof(modular_dir), "%s/%s", root_dir,
+		vendor);
+	if (mlen > 0 && (size_t)mlen < sizeof(modular_dir)
+		&& microvm_guest_dir_matches(modular_dir, vendor, kernel_path,
+			kernel_cap, initrd_path, initrd_cap)) {
+		if (is_modular_out != NULL)
+			*is_modular_out = true;
+		return true;
+	}
+
+	if (microvm_guest_dir_matches(root_dir, vendor, kernel_path, kernel_cap,
+		initrd_path, initrd_cap)) {
+		if (is_modular_out != NULL)
+			*is_modular_out = false;
+		return true;
+	}
+
+	return false;
+}
+
 enum microvm_iommu_status {
 	MICROVM_IOMMU_UNKNOWN = 0,
 	MICROVM_IOMMU_UNAVAILABLE,
@@ -111,5 +280,6 @@ enum microvm_iommu_status {
 // Does not create a VM or reserve a PCI function.
 int microvm_probe_host(struct microvm_probe_state* state,
 	enum microvm_iommu_status* iommu);
+bool microvm_probe_pci_eligible(const struct microvm_pt_bdf* address);
 
 #endif /* _GPU_MICROVM_BOOT_PROBE_H_ */

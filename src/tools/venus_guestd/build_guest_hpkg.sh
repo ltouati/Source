@@ -12,6 +12,9 @@ set -eu
 VENDOR="intel"
 VERSION="1.0.0-2"
 ARCH="x86_64"
+LAYOUT="modular"
+META_MODE=0
+META_VENDORS="intel,amd,nvidia"
 KERNEL=""
 INITRD=""
 OUT_DIR="."
@@ -21,10 +24,16 @@ DRIVER_DESC="Mesa Vulkan/DRM/KMS drivers"
 
 usage() {
 	cat <<EOF
-Usage: $0 --kernel <bzImage> --initrd <initramfs.cpio.gz> [options]
+Usage:
+  $0 --kernel <bzImage> --initrd <initramfs.cpio.gz> [options]
+  $0 --meta [--vendors intel,amd,nvidia] --version <ver> [options]
 
 Options:
   --vendor <name>        GPU vendor profile (intel|amd|nvidia, default: intel)
+  --layout <mode>        Install layout: modular (/data/venus/<vendor>, default)
+                         or legacy (/data/venus, conflicts across vendors)
+  --meta                 Build renku_venus_guest meta-package requiring vendors
+  --vendors <csv>        Comma-separated vendor list for --meta (default: intel,amd,nvidia)
   --version <ver>        Package version (default: 1.0.0-2)
   --arch <arch>          Package architecture (default: x86_64)
   --outdir <dir>         Output directory (default: .)
@@ -38,6 +47,9 @@ EOF
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--vendor)      [ $# -ge 2 ] || usage; VENDOR="$2"; shift 2 ;;
+		--layout)      [ $# -ge 2 ] || usage; LAYOUT="$2"; shift 2 ;;
+		--meta)        META_MODE=1; shift 1 ;;
+		--vendors)     [ $# -ge 2 ] || usage; META_VENDORS="$2"; shift 2 ;;
 		--version)     [ $# -ge 2 ] || usage; VERSION="$2"; shift 2 ;;
 		--arch)        [ $# -ge 2 ] || usage; ARCH="$2"; shift 2 ;;
 		--kernel)      [ $# -ge 2 ] || usage; KERNEL="$2"; shift 2 ;;
@@ -54,15 +66,16 @@ done
 case "$VENDOR" in
 	*[!a-z0-9_-]*|"") echo "Error: invalid --vendor '$VENDOR'" >&2; exit 1 ;;
 esac
+case "$LAYOUT" in
+	modular|legacy) ;;
+	*) echo "Error: invalid --layout '$LAYOUT' (expected modular|legacy)" >&2; exit 1 ;;
+esac
 case "$VERSION" in
 	*[!A-Za-z0-9._~-]*|"") echo "Error: invalid --version '$VERSION'" >&2; exit 1 ;;
 esac
 case "$ARCH" in
 	*[!a-z0-9_]*|"") echo "Error: invalid --arch '$ARCH'" >&2; exit 1 ;;
 esac
-
-[ -f "$KERNEL" ] || { echo "Error: --kernel '$KERNEL' not found" >&2; usage; }
-[ -f "$INITRD" ] || { echo "Error: --initrd '$INITRD' not found" >&2; usage; }
 
 if [ -z "$PACKAGE_BIN" ]; then
 	if command -v package >/dev/null 2>&1; then
@@ -73,24 +86,90 @@ if [ -z "$PACKAGE_BIN" ]; then
 	fi
 fi
 
-PKG_NAME="renku_venus_guest_${VENDOR}"
-PKG_FILE="${OUT_DIR}/${PKG_NAME}-${VERSION}-${ARCH}.hpkg"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$OUT_DIR"
 
-mkdir -p "$STAGE/data/venus" "$OUT_DIR"
-cp "$KERNEL" "$STAGE/data/venus/bzImage"
-cp "$INITRD" "$STAGE/data/venus/initramfs.cpio.gz"
-printf '%s\n' "$VENDOR" > "$STAGE/data/venus/profile"
-chmod 0644 "$STAGE/data/venus/bzImage" "$STAGE/data/venus/initramfs.cpio.gz" \
-	"$STAGE/data/venus/profile"
+if [ "$META_MODE" -eq 1 ]; then
+	PKG_NAME="renku_venus_guest"
+	PKG_FILE="${OUT_DIR}/${PKG_NAME}-${VERSION}-${ARCH}.hpkg"
+	REQUIRES_BLOCK=""
+	OLD_IFS="$IFS"
+	IFS=','
+	for v in $META_VENDORS; do
+		case "$v" in
+			*[!a-z0-9_-]*|"") echo "Error: invalid vendor '$v' in --vendors" >&2; exit 1 ;;
+		esac
+		REQUIRES_BLOCK="${REQUIRES_BLOCK}	renku_venus_guest_${v} >= ${VERSION}
+"
+	done
+	IFS="$OLD_IFS"
+	[ -n "$REQUIRES_BLOCK" ] || { echo "Error: --vendors must not be empty" >&2; exit 1; }
+
+	cat > "$STAGE/.PackageInfo" <<EOF
+name			${PKG_NAME}
+version			${VERSION}
+architecture	${ARCH}
+summary			"RenkuOS Reverse Venus Linux GPU microVM guest bundle"
+description		"Meta-package pulling in modular RenkuOS Reverse Venus Linux GPU microVM guest images (${META_VENDORS}) installed under /boot/system/data/venus/<vendor>/."
+packager		"RenkuOS Build System"
+vendor			"RenkuOS Project"
+
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+licenses {
+	"MIT"
+}
+
+provides {
+	${PKG_NAME} = ${VERSION}
+}
+
+requires {
+	haiku >= R1~beta1
+${REQUIRES_BLOCK}}
+EOF
+	"$PACKAGE_BIN" create -C "$STAGE" "$PKG_FILE"
+	echo "Built: $PKG_FILE ($(du -h "$PKG_FILE" | awk '{print $1}'))"
+	"$PACKAGE_BIN" list "$PKG_FILE"
+	exit 0
+fi
+
+[ -f "$KERNEL" ] || { echo "Error: --kernel '$KERNEL' not found" >&2; usage; }
+[ -f "$INITRD" ] || { echo "Error: --initrd '$INITRD' not found" >&2; usage; }
+
+PKG_NAME="renku_venus_guest_${VENDOR}"
+PKG_FILE="${OUT_DIR}/${PKG_NAME}-${VERSION}-${ARCH}.hpkg"
+
+if [ "$LAYOUT" = "modular" ]; then
+	REL_DIR="data/venus/${VENDOR}"
+	PROVIDES_EXTRA=""
+	CONFLICTS_BLOCK=""
+else
+	REL_DIR="data/venus"
+	PROVIDES_EXTRA="	renku_venus_guest = ${VERSION}
+"
+	CONFLICTS_BLOCK="conflicts {
+	renku_venus_guest
+}
+"
+fi
+
+mkdir -p "$STAGE/$REL_DIR"
+cp "$KERNEL" "$STAGE/$REL_DIR/bzImage"
+cp "$INITRD" "$STAGE/$REL_DIR/initramfs.cpio.gz"
+printf '%s\n' "$VENDOR" > "$STAGE/$REL_DIR/profile"
+chmod 0644 "$STAGE/$REL_DIR/bzImage" "$STAGE/$REL_DIR/initramfs.cpio.gz" \
+	"$STAGE/$REL_DIR/profile"
 
 K_SHA="$(sha256sum "$KERNEL" | awk '{print $1}')"
 I_SHA="$(sha256sum "$INITRD" | awk '{print $1}')"
 
-cat > "$STAGE/data/venus/PROVENANCE.txt" <<EOF
+cat > "$STAGE/$REL_DIR/PROVENANCE.txt" <<EOF
 Package: ${PKG_NAME}-${VERSION}-${ARCH}
 Vendor Profile: ${VENDOR}
+Layout: ${LAYOUT} (/boot/system/${REL_DIR})
 Kernel: ${KERNEL_DESC} (sha256=${K_SHA})
 Drivers: ${DRIVER_DESC} (sha256=${I_SHA})
 
@@ -101,14 +180,14 @@ and RenkuOS venus_guestd / renku_venus.ko guest components (MIT / GPL v2).
 It is shipped independently from the MIT-licensed RenkuOS kernel and NVMM
 hypervisor and loaded exclusively into an isolated NVMM guest VM.
 EOF
-chmod 0644 "$STAGE/data/venus/PROVENANCE.txt"
+chmod 0644 "$STAGE/$REL_DIR/PROVENANCE.txt"
 
 cat > "$STAGE/.PackageInfo" <<EOF
 name			${PKG_NAME}
 version			${VERSION}
 architecture	${ARCH}
 summary			"RenkuOS Reverse Venus Linux GPU microVM guest image (${VENDOR})"
-description		"External Linux GPU microVM guest kernel and initramfs firmware image for RenkuOS Reverse Venus (${VENDOR} profile). Installs to /boot/system/data/venus/ without embedding GPLv2 binaries into the RenkuOS kernel."
+description		"External Linux GPU microVM guest kernel and initramfs firmware image for RenkuOS Reverse Venus (${VENDOR} profile). Installs to /boot/system/${REL_DIR}/ without embedding GPLv2 binaries into the RenkuOS kernel."
 packager		"RenkuOS Build System"
 vendor			"RenkuOS Project"
 
@@ -124,14 +203,9 @@ licenses {
 
 provides {
 	${PKG_NAME} = ${VERSION}
-	renku_venus_guest = ${VERSION}
-}
+${PROVIDES_EXTRA}}
 
-conflicts {
-	renku_venus_guest
-}
-
-requires {
+${CONFLICTS_BLOCK}requires {
 	haiku >= R1~beta1
 }
 EOF
