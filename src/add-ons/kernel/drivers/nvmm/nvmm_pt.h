@@ -40,8 +40,16 @@ void nvmm_vtd_domain_flush(struct nvmm_vtd_domain *domain);
 
 #define NVMM_VTD_ATTACH_IGD_RMRR_OK	(1U << 0)
 
+/* Called under the IOMMU lock only after validating the requester and
+ * preparing translation resources. A failed callback must not change the
+ * endpoint. On success it must stop host DMA before we install translation. */
+typedef int (*nvmm_iommu_quiesce_func)(void *cookie);
+
+int nvmm_vtd_check_device(uint16_t segment, uint8_t bus, uint8_t dev,
+	uint8_t func, uint32_t flags);
 int nvmm_vtd_attach_device(struct nvmm_vtd_domain *domain,
-	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func, uint32_t flags);
+	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func, uint32_t flags,
+	nvmm_iommu_quiesce_func quiesce, void *cookie);
 int nvmm_vtd_detach_device(struct nvmm_vtd_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
 
@@ -60,8 +68,11 @@ int nvmm_amdvi_domain_map_page(struct nvmm_amdvi_domain *domain,
 int nvmm_amdvi_domain_unmap_page(struct nvmm_amdvi_domain *domain, gpaddr_t gpa);
 void nvmm_amdvi_domain_flush(struct nvmm_amdvi_domain *domain);
 
+int nvmm_amdvi_check_device(uint16_t segment, uint8_t bus, uint8_t dev,
+	uint8_t func);
 int nvmm_amdvi_attach_device(struct nvmm_amdvi_domain *domain,
-	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
+	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func,
+	nvmm_iommu_quiesce_func quiesce, void *cookie);
 int nvmm_amdvi_detach_device(struct nvmm_amdvi_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
 
@@ -80,6 +91,7 @@ void nvmm_pt_machine_quiesce(struct nvmm_machine *mach);
 bool nvmm_pt_hva_is_pinned(struct nvmm_machine *mach, uintptr_t hva, size_t size);
 bool nvmm_pt_gpa_is_pinned(struct nvmm_machine *mach, gpaddr_t gpa, size_t size);
 
+int nvmm_pt_pci_check(const struct nvmm_ioc_pci_check *args);
 int nvmm_pt_pci_attach(struct nvmm_machine *mach,
 	struct nvmm_ioc_pci_attach *args);
 int nvmm_pt_pci_detach(struct nvmm_machine *mach,

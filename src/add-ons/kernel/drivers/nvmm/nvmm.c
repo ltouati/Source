@@ -1400,6 +1400,12 @@ nvmm_ioctl(struct nvmm_owner *owner, unsigned long cmd, void *data)
 	case NVMM_IOC_IOMMU_CAPABILITY:
 		*(uint32_t *)data = nvmm_vtd_get_kind();
 		return 0;
+	case NVMM_IOC_PCI_CHECK:
+#ifdef __HAIKU__
+		if (geteuid() != 0)
+			return EPERM;
+#endif
+		return nvmm_pt_pci_check(data);
 	case NVMM_IOC_PCI_ATTACH:
 		return nvmm_pt_dispatch_mach(owner,
 			((struct nvmm_ioc_pci_attach *)data)->machid, cmd, data);

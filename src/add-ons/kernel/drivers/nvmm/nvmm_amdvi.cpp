@@ -676,44 +676,67 @@ amdvi_write_dte_safe(struct amdvi_unit *u, uint16_t devid,
 }
 
 
+static int
+amdvi_check_device_locked(uint16_t segment, uint8_t bus, uint8_t dev,
+	uint8_t func, struct amdvi_unit **unit, uint16_t *effective_devid)
+{
+	if (!sAmdviAvailable)
+		return ENODEV;
+
+	uint16_t devid = amdvi_make_devid(bus, dev, func);
+	int index = amdvi_find_ivhd_for_device(&sIvrsInfo, segment, bus, dev,
+		func, &devid);
+	if (index < 0 || !sUnits[index].present)
+		return ENODEV;
+	if (amdvi_requester_has_ivmd(&sIvrsInfo, bus, dev, func, devid))
+		return EPERM;
+
+	struct amdvi_unit *u = &sUnits[index];
+	if (!u->translation_enabled
+		&& (amdvi_mmio_read64(u, AMDVI_REG_CONTROL) & AMDVI_CTRL_IOMMU_EN) != 0) {
+		return EBUSY; // Do not replace firmware-owned translation.
+	}
+	if (u->translation_enabled && amdvi_dte_is_translated(&u->devtab_va[devid]))
+		return EBUSY;
+
+	*unit = u;
+	*effective_devid = devid;
+	return 0;
+}
+
+
+extern "C" int
+nvmm_amdvi_check_device(uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func)
+{
+	struct amdvi_unit *unit;
+	uint16_t effective_devid;
+	mutex_lock(&sAmdviLock);
+	int error = amdvi_check_device_locked(segment, bus, dev, func, &unit,
+		&effective_devid);
+	mutex_unlock(&sAmdviLock);
+	return error;
+}
+
+
 extern "C" int
 nvmm_amdvi_attach_device(struct nvmm_amdvi_domain *dom, uint16_t segment,
-	uint8_t bus, uint8_t dev, uint8_t func)
+	uint8_t bus, uint8_t dev, uint8_t func, nvmm_iommu_quiesce_func quiesce,
+	void *cookie)
 {
-	if (dom == NULL)
+	if (dom == NULL || quiesce == NULL)
 		return EINVAL;
 
 	mutex_lock(&sAmdviLock);
-	if (!sAmdviAvailable) {
-		mutex_unlock(&sAmdviLock);
-		return ENODEV;
-	}
-
-	uint16_t eff_devid = amdvi_make_devid(bus, dev, func);
-	int unitIdx = amdvi_find_ivhd_for_device(&sIvrsInfo, segment, bus, dev,
-		func, &eff_devid);
-	if (unitIdx < 0 || !sUnits[unitIdx].present) {
-		mutex_unlock(&sAmdviLock);
-		return ENODEV;
-	}
-	if (amdvi_device_has_ivmd(&sIvrsInfo, bus, dev, func)) {
-		dprintf("nvmm_amdvi: refusing passthrough for IVMD-bound device "
-			"%04x:%02x:%02x.%u\n", segment, bus, dev, func);
-		mutex_unlock(&sAmdviLock);
-		return EPERM;
-	}
-
-	struct amdvi_unit *u = &sUnits[unitIdx];
-	int err = amdvi_enable_unit_translation(u);
+	struct amdvi_unit *u;
+	uint16_t eff_devid;
+	int err = amdvi_check_device_locked(segment, bus, dev, func, &u, &eff_devid);
+	if (err == 0)
+		err = quiesce(cookie);
+	if (err == 0)
+		err = amdvi_enable_unit_translation(u);
 	if (err != 0) {
 		mutex_unlock(&sAmdviLock);
 		return err;
-	}
-
-	/* Reject if already attached to another translated VM domain */
-	if (amdvi_dte_is_translated(&u->devtab_va[eff_devid])) {
-		mutex_unlock(&sAmdviLock);
-		return EBUSY;
 	}
 
 	struct amdvi_dte dte = amdvi_encode_dte_translated(

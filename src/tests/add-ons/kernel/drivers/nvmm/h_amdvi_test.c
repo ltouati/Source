@@ -220,6 +220,12 @@ test_ivrs_parser(void)
 	/* IVMD check */
 	assert(amdvi_device_has_ivmd(&info, 0, 0x14, 0));
 	assert(!amdvi_device_has_ivmd(&info, 0x11, 0, 0));
+	assert(amdvi_requester_has_ivmd(&info, 0x05, 0, 0,
+		amdvi_make_devid(0, 0x14, 0)));
+	assert(amdvi_requester_has_ivmd(&info, 0, 0x14, 0,
+		amdvi_make_devid(0x04, 0, 0)));
+	assert(!amdvi_requester_has_ivmd(&info, 0x05, 0, 0,
+		amdvi_make_devid(0x04, 0, 0)));
 
 	/* Corrupt checksum must fail */
 	buf[9] ^= 0x55U;

@@ -122,6 +122,14 @@ struct vtd_caps {
 	bool snoop_control;		/* ECAP.SC: SL-PTE SNP bit valid */
 };
 
+static inline uint8_t
+vtd_level_from_sagaw(uint8_t mask)
+{
+	if ((mask & (1U << 2)) != 0)
+		return 4;
+	return (mask & (1U << 1)) != 0 ? 3 : 0;
+}
+
 static inline void
 vtd_decode_caps(uint64_t cap, uint64_t ecap, struct vtd_caps *out)
 {
@@ -143,16 +151,17 @@ vtd_decode_caps(uint64_t cap, uint64_t ecap, struct vtd_caps *out)
 	out->iro_offset = (uint16_t)(((ecap >> 8) & 0x3FFULL) * 16ULL);
 
 	/* Prefer 4-level (48-bit) when supported, else 3-level (39-bit). */
-	if ((out->sagaw_mask & (1U << 2)) != 0) {
-		out->levels = 4;
-		out->aw_code = VTD_CTX_AW_48BIT;
-	} else if ((out->sagaw_mask & (1U << 1)) != 0) {
-		out->levels = 3;
-		out->aw_code = VTD_CTX_AW_39BIT;
-	} else {
-		out->levels = 0;
-		out->aw_code = 0;
-	}
+	out->levels = vtd_level_from_sagaw(out->sagaw_mask);
+	out->aw_code = out->levels == 4 ? VTD_CTX_AW_48BIT
+		: out->levels == 3 ? VTD_CTX_AW_39BIT : 0;
+}
+
+/* CAP.SAGAW is a bit mask, not a maximum number of levels. */
+static inline bool
+vtd_caps_supports_level(const struct vtd_caps *caps, uint8_t levels)
+{
+	return (levels == 3 || levels == 4)
+		&& (caps->sagaw_mask & (1U << (levels - 2))) != 0;
 }
 
 /*
