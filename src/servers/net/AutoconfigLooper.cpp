@@ -50,6 +50,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 
 AutoconfigLooper::~AutoconfigLooper()
 {
+	stop_watching_network(this);
 	_RemoveClient();
 	_RemoveSLAAC();
 	_RemoveDHCPv6();
@@ -179,6 +180,22 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 
 
 void
+AutoconfigLooper::_RequestAutoJoin()
+{
+	uint32_t sequence = 0;
+	if (!fAutoJoin.OnScan(system_time(),
+			(fLastMediaStatus & IFM_ACTIVE) != 0, sequence)) {
+		return;
+	}
+
+	BMessage message(kMsgAutoJoinNetwork);
+	message.AddString("device", fDevice);
+	message.AddUInt32("sequence", (uint32)sequence);
+	fTarget.SendMessage(&message, this);
+}
+
+
+void
 AutoconfigLooper::_ReadyToRun()
 {
 	start_watching_network(
@@ -205,17 +222,8 @@ AutoconfigLooper::_ReadyToRun()
 			uint32 count = 0;
 			if (device.GetNetworks(networks, count) == B_OK) {
 				delete[] networks;
-				if (count > 0 && !fJoiningNetwork) {
-					fJoiningNetwork = true;
-					fJoinStarted = system_time();
-					BMessage join(kMsgAutoJoinNetwork);
-					join.AddString("device", fDevice);
-					// These may be the results of another network: the
-					// net_server tells if it has none to join, so that
-					// the next scan is not ignored.
-					join.AddInt64("started", fJoinStarted);
-					fTarget.SendMessage(&join);
-				}
+				if (count > 0)
+					_RequestAutoJoin();
 			}
 		}
 	}
@@ -283,17 +291,7 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 
 		case B_NETWORK_WLAN_SCANNED:
 		{
-			uint32_t sequence = 0;
-			if (!fAutoJoin.OnScan(system_time(),
-					(fLastMediaStatus & IFM_ACTIVE) != 0, sequence)) {
-				// We already have a link or are already joining.
-				break;
-			}
-
-			BMessage message(kMsgAutoJoinNetwork);
-			message.AddString("device", fDevice);
-			message.AddUInt32("sequence", (uint32)sequence);
-			fTarget.SendMessage(&message, this);
+			_RequestAutoJoin();
 			break;
 		}
 	}
@@ -318,12 +316,6 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 
 		case kMsgUserJoiningNetwork:
 			fAutoJoin.OnUserJoining(system_time());
-			break;
-
-		case kMsgAutoJoinNotStarted:
-			// unless another attempt has started since
-			if (message->GetInt64("started", -1) == fJoinStarted)
-				fJoiningNetwork = false;
 			break;
 
 		case kMsgInterfaceConfigured:
