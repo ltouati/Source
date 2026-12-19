@@ -12,6 +12,7 @@ struct work_struct {
 	struct list_head entry;
 	volatile int32_t pending;
 	volatile int32_t running;
+	volatile int32_t cancelling;
 };
 
 struct delayed_work {
@@ -35,6 +36,7 @@ static inline struct delayed_work *to_delayed_work(struct work_struct *work)
 	INIT_LIST_HEAD(&(_work)->entry); \
 	(_work)->pending = 0; \
 	(_work)->running = 0; \
+	(_work)->cancelling = 0; \
 } while (0)
 
 #define INIT_DELAYED_WORK(_dwork, _func) do { \
