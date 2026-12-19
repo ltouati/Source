@@ -20,7 +20,7 @@
  };
  
  struct haiku_egl_config {
-@@ -84,8 +89,38 @@
+@@ -84,8 +89,34 @@
     _EGLSurface base;
     struct hgl_buffer *fb;
     struct pipe_fence_handle *throttle_fence;
@@ -47,19 +47,15 @@
 +static renku_glview_present_fn
 +haiku_get_glview_present_fn()
 +{
-+   static bool resolved = false;
-+   static renku_glview_present_fn fn = NULL;
-+   if (!resolved) {
-+      fn = (renku_glview_present_fn)dlsym(RTLD_DEFAULT, "renku_glview_present_scanout");
-+      resolved = true;
-+   }
++   static renku_glview_present_fn fn =
++      (renku_glview_present_fn)dlsym(RTLD_DEFAULT, "renku_glview_present_scanout");
 +   return fn;
 +}
 +
  // #pragma mark EGLSurface
  
  // Called via eglCreateWindowSurface(), drv->CreateWindowSurface().
-@@ -177,8 +212,23 @@
+@@ -177,8 +208,23 @@
        // Unset bitmap to release ownership. Bitmap will be deleted later
        // when destroying framebuffer.
        BitmapHook *bitmapHook = (BitmapHook*)hgl_surf->fb->winsysContext;
@@ -84,7 +80,7 @@
  
        hgl_destroy_st_framebuffer(hgl_surf->fb);
        free(surf);
-@@ -189,6 +239,8 @@
+@@ -189,6 +235,8 @@
  static void
  update_size(struct hgl_buffer *buffer)
  {
@@ -93,7 +89,7 @@
     uint32_t newWidth, newHeight;
     ((BitmapHook *)buffer->winsysContext)->GetSize(newWidth, newHeight);
     if (buffer->newWidth != newWidth || buffer->newHeight != newHeight) {
-@@ -220,19 +272,238 @@
+@@ -220,19 +268,238 @@
  
     _mesa_glthread_finish(st->ctx);
  
@@ -341,7 +337,7 @@
        std::swap(frontBuffer, backBuffer);
        p_atomic_inc(&buffer->base.stamp);
     }
-@@ -343,7 +614,24 @@
+@@ -343,7 +610,24 @@
     disp->DriverData = (void *)hgl_dpy;
  
     struct sw_winsys *winsys = hgl_create_sw_winsys();

@@ -2665,6 +2665,58 @@ guestd_find_overlay_img(struct guestd_state *g, uint32_t owner_ch,
 }
 
 
+static uint32_t
+guestd_alloc_scanout_token(struct guestd_state *g)
+{
+	/* Caller holds g->vk_lock. Draw an unpredictable non-zero 32-bit token
+	 * from /dev/urandom so one client cannot guess another client's token. */
+	for (int attempt = 0; attempt < 16; attempt++) {
+		uint32_t tok = 0;
+		int urfd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+		if (urfd >= 0) {
+			ssize_t n = read(urfd, &tok, sizeof(tok));
+			close(urfd);
+			if (n != (ssize_t)sizeof(tok))
+				tok = 0;
+		}
+		if (tok == 0) {
+			/* Fallback mix if /dev/urandom is absent in minimal initramfs */
+			uint64_t t = monotonic_ns() ^ ((uint64_t)(++g->next_scanout_token) * 0x9E3779B97F4A7C15ULL);
+			t ^= t >> 33;
+			t *= 0xFF51AFD7ED558CCDULL;
+			t ^= t >> 33;
+			tok = (uint32_t)(t & 0xFFFFFFFFU);
+			if (tok == 0)
+				tok = 1U;
+		}
+		bool collision = false;
+		for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
+			if (g->blobs[i].scanout_token == tok) {
+				collision = true;
+				break;
+			}
+		}
+		if (!collision)
+			return tok;
+	}
+	/* Guaranteed non-zero unique fallback */
+	for (uint32_t i = 0; i < GUESTD_MAX_BLOBS + 2U; i++) {
+		if (++g->next_scanout_token == 0)
+			g->next_scanout_token = 1U;
+		bool collision = false;
+		for (size_t j = 0; j < GUESTD_MAX_BLOBS; j++) {
+			if (g->blobs[j].scanout_token == g->next_scanout_token) {
+				collision = true;
+				break;
+			}
+		}
+		if (!collision)
+			return g->next_scanout_token;
+	}
+	return 0;
+}
+
+
 static struct guest_blob_entry *
 guestd_find_scanout_blob(struct guestd_state *g, uint32_t scanout_token)
 {
@@ -2912,9 +2964,22 @@ guestd_blob_import_scanout(struct guestd_state *g, struct guest_blob_entry *b,
 	b->scanout_format = cmd->drm_format;
 	b->scanout_offset = 0;
 	if (b->scanout_token == 0) {
-		if (++g->next_scanout_token == 0)
-			g->next_scanout_token = 1U;
-		b->scanout_token = g->next_scanout_token;
+		b->scanout_token = guestd_alloc_scanout_token(g);
+		if (b->scanout_token == 0) {
+			b->scanout_vk_img = 0;
+			b->scanout_vk_img_mem = 0;
+			b->scanout_vk_buf = 0;
+			b->scanout_vk_mem = 0;
+			b->scanout_vk_buf_ptr = NULL;
+			b->scanout_shm_map = NULL;
+			b->scanout_shm_size = 0;
+			b->scanout_width = 0;
+			b->scanout_height = 0;
+			b->scanout_stride = 0;
+			b->scanout_format = 0;
+			pthread_mutex_unlock(&g->vk_lock);
+			goto fail;
+		}
 	}
 	pthread_mutex_unlock(&g->vk_lock);
 	return true;

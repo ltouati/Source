@@ -232,26 +232,36 @@ kms_slot_mark_dirty(struct kms_dmabuf_slot *s, uint32_t x, uint32_t y,
 {
 	if (s == NULL || w == 0 || h == 0 || s->dirty_full)
 		return;
+	uint64_t x1_new = (uint64_t)x + (uint64_t)w;
+	uint64_t y1_new = (uint64_t)y + (uint64_t)h;
+	if (x1_new > UINT32_MAX)
+		x1_new = UINT32_MAX;
+	if (y1_new > UINT32_MAX)
+		y1_new = UINT32_MAX;
+	if (x1_new <= x || y1_new <= y)
+		return;
 	if (!s->dirty_valid) {
 		s->dirty_x = x;
 		s->dirty_y = y;
-		s->dirty_w = w;
-		s->dirty_h = h;
+		s->dirty_w = (uint32_t)(x1_new - x);
+		s->dirty_h = (uint32_t)(y1_new - y);
 		s->dirty_valid = true;
 		return;
 	}
 	uint32_t x0 = (x < s->dirty_x) ? x : s->dirty_x;
 	uint32_t y0 = (y < s->dirty_y) ? y : s->dirty_y;
-	uint32_t x1_old = s->dirty_x + s->dirty_w;
-	uint32_t y1_old = s->dirty_y + s->dirty_h;
-	uint32_t x1_new = x + w;
-	uint32_t y1_new = y + h;
-	uint32_t x1 = (x1_new > x1_old) ? x1_new : x1_old;
-	uint32_t y1 = (y1_new > y1_old) ? y1_new : y1_old;
+	uint64_t x1_old = (uint64_t)s->dirty_x + (uint64_t)s->dirty_w;
+	uint64_t y1_old = (uint64_t)s->dirty_y + (uint64_t)s->dirty_h;
+	uint64_t x1 = (x1_new > x1_old) ? x1_new : x1_old;
+	uint64_t y1 = (y1_new > y1_old) ? y1_new : y1_old;
+	if (x1 > UINT32_MAX)
+		x1 = UINT32_MAX;
+	if (y1 > UINT32_MAX)
+		y1 = UINT32_MAX;
 	s->dirty_x = x0;
 	s->dirty_y = y0;
-	s->dirty_w = x1 - x0;
-	s->dirty_h = y1 - y0;
+	s->dirty_w = (uint32_t)(x1 - x0);
+	s->dirty_h = (uint32_t)(y1 - y0);
 }
 
 struct kms_state {
@@ -2175,11 +2185,21 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 				} else {
 					kms_slot_mark_dirty(&k->dmabuf_slots[si], dx, dy, dw, dh);
 					for (uint32_t oi = 0; oi < cmd.overlay_count; oi++) {
-						int32_t ox = cmd.overlays[oi].dst_x < 0 ? 0 : cmd.overlays[oi].dst_x;
-						int32_t oy = cmd.overlays[oi].dst_y < 0 ? 0 : cmd.overlays[oi].dst_y;
-						kms_slot_mark_dirty(&k->dmabuf_slots[si],
-							(uint32_t)ox, (uint32_t)oy,
-							cmd.overlays[oi].dst_w, cmd.overlays[oi].dst_h);
+						int64_t ox0 = (int64_t)cmd.overlays[oi].dst_x;
+						int64_t oy0 = (int64_t)cmd.overlays[oi].dst_y;
+						int64_t ox1 = ox0 + (int64_t)cmd.overlays[oi].dst_w;
+						int64_t oy1 = oy0 + (int64_t)cmd.overlays[oi].dst_h;
+						if (ox0 < 0) ox0 = 0;
+						if (oy0 < 0) oy0 = 0;
+						if (ox1 > (int64_t)cmd.desktop_width)
+							ox1 = (int64_t)cmd.desktop_width;
+						if (oy1 > (int64_t)cmd.desktop_height)
+							oy1 = (int64_t)cmd.desktop_height;
+						if (ox0 < ox1 && oy0 < oy1) {
+							kms_slot_mark_dirty(&k->dmabuf_slots[si],
+								(uint32_t)ox0, (uint32_t)oy0,
+								(uint32_t)(ox1 - ox0), (uint32_t)(oy1 - oy0));
+						}
 					}
 				}
 			}
@@ -2326,23 +2346,32 @@ guestd_kms_present_frame_exec(struct guestd_state *g,
 						continue;
 					}
 
-					int32_t sx1 = (int32_t)(ov->src_w ? ov->src_w : src_img_w);
-					int32_t sy1 = (int32_t)(ov->src_h ? ov->src_h : src_img_h);
-					if ((uint32_t)sx1 > src_img_w)
-						sx1 = (int32_t)src_img_w;
-					if ((uint32_t)sy1 > src_img_h)
-						sy1 = (int32_t)src_img_h;
-
-					int32_t dx0 = ov->dst_x < 0 ? 0 : ov->dst_x;
-					int32_t dy0 = ov->dst_y < 0 ? 0 : ov->dst_y;
-					int32_t dx1 = ov->dst_x + (int32_t)ov->dst_w;
-					int32_t dy1 = ov->dst_y + (int32_t)ov->dst_h;
-					if (dx1 > (int32_t)cmd.desktop_width)
-						dx1 = (int32_t)cmd.desktop_width;
-					if (dy1 > (int32_t)cmd.desktop_height)
-						dy1 = (int32_t)cmd.desktop_height;
-					if (dx0 >= dx1 || dy0 >= dy1)
+					uint32_t u_sx1 = (ov->src_w != 0 && ov->src_w < src_img_w)
+						? ov->src_w : src_img_w;
+					uint32_t u_sy1 = (ov->src_h != 0 && ov->src_h < src_img_h)
+						? ov->src_h : src_img_h;
+					if (u_sx1 == 0 || u_sy1 == 0 ||
+					    u_sx1 > INT32_MAX || u_sy1 > INT32_MAX)
 						continue;
+					int32_t sx1 = (int32_t)u_sx1;
+					int32_t sy1 = (int32_t)u_sy1;
+
+					int64_t dx0_64 = (int64_t)ov->dst_x;
+					int64_t dy0_64 = (int64_t)ov->dst_y;
+					int64_t dx1_64 = dx0_64 + (int64_t)ov->dst_w;
+					int64_t dy1_64 = dy0_64 + (int64_t)ov->dst_h;
+					if (dx0_64 < 0) dx0_64 = 0;
+					if (dy0_64 < 0) dy0_64 = 0;
+					if (dx1_64 > (int64_t)cmd.desktop_width)
+						dx1_64 = (int64_t)cmd.desktop_width;
+					if (dy1_64 > (int64_t)cmd.desktop_height)
+						dy1_64 = (int64_t)cmd.desktop_height;
+					if (dx0_64 >= dx1_64 || dy0_64 >= dy1_64)
+						continue;
+					int32_t dx0 = (int32_t)dx0_64;
+					int32_t dy0 = (int32_t)dy0_64;
+					int32_t dx1 = (int32_t)dx1_64;
+					int32_t dy1 = (int32_t)dy1_64;
 
 					struct VkImageBlit blit;
 					memset(&blit, 0, sizeof(blit));
@@ -2651,14 +2680,24 @@ guestd_handle_kms_present_frame(struct guestd_state *g, const struct venus_msg_h
 	}
 
 	/*
-	 * Offload standard 2D/compositor presents (overlay_count == 0) onto the
-	 * dedicated KMS worker thread so 60 Hz scanout blits & VBlank waits never
-	 * stall 3D client channels (ch1..ch15). Mode-B RVKS overlays access
-	 * cross-channel rvk state and run synchronously on the main thread.
+	 * Offload standard 2D presents and Mode-B scanout-token overlays (whose
+	 * scanout Vk objects are synchronized via g->vk_lock + wait_idle on
+	 * teardown) onto the dedicated KMS worker thread so 60 Hz VBlank waits
+	 * never stall 3D client channels (ch1..ch15). Legacy SRC_VRAM_VK overlays
+	 * access cross-channel rvk state on the main thread, so drain the worker
+	 * first before running synchronously to avoid racing on kms_state.
 	 */
-	if (cmd.overlay_count == 0 && guestd_kms_worker_submit(g, req, &cmd))
+	bool can_offload = true;
+	for (uint32_t i = 0; i < cmd.overlay_count; i++) {
+		if ((cmd.overlays[i].flags & VENUS_KMS_OVERLAY_SRC_VRAM_VK) != 0) {
+			can_offload = false;
+			break;
+		}
+	}
+	if (can_offload && guestd_kms_worker_submit(g, req, &cmd))
 		return;
 
+	guestd_kms_worker_wait_idle(g);
 	guestd_kms_present_frame_exec(g, req, &cmd);
 }
 

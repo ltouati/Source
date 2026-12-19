@@ -83,7 +83,7 @@
  
      class BitmapHook: public ::BitmapHook {
      private:
-@@ -108,14 +157,96 @@
+@@ -108,14 +157,88 @@
          void GetSize(uint32_t &width, uint32_t &height) override;
          BBitmap *SetBitmap(BBitmap *bmp) override;
      } fBmpHook;
@@ -110,24 +110,16 @@
 +static renku_get_win_token_fn
 +renku_resolve_get_win_token()
 +{
-+    static bool resolved = false;
-+    static renku_get_win_token_fn fn = NULL;
-+    if (!resolved) {
-+        fn = (renku_get_win_token_fn)dlsym(RTLD_DEFAULT, "_renku_get_window_token");
-+        resolved = true;
-+    }
++    static renku_get_win_token_fn fn =
++        (renku_get_win_token_fn)dlsym(RTLD_DEFAULT, "_renku_get_window_token");
 +    return fn;
 +}
 +
 +static renku_set_win_overlay_fn
 +renku_resolve_set_win_overlay()
 +{
-+    static bool resolved = false;
-+    static renku_set_win_overlay_fn fn = NULL;
-+    if (!resolved) {
-+        fn = (renku_set_win_overlay_fn)dlsym(RTLD_DEFAULT, "_renku_set_window_3d_overlay");
-+        resolved = true;
-+    }
++    static renku_set_win_overlay_fn fn =
++        (renku_set_win_overlay_fn)dlsym(RTLD_DEFAULT, "_renku_set_window_3d_overlay");
 +    return fn;
 +}
 +
@@ -181,7 +173,7 @@
  
  BGLView::Display BGLView::sDisplay;
  
-@@ -204,17 +335,38 @@
+@@ -204,17 +327,38 @@
  
  void BGLView::Renderer::BitmapHook::GetSize(uint32_t &width, uint32_t &height)
  {
@@ -227,7 +219,7 @@
      return oldBmp;
  }
  
-@@ -242,8 +394,8 @@
+@@ -242,8 +386,8 @@
      }
  
      BRect viewFrame = view->Frame();
@@ -238,7 +230,7 @@
  
      eglSurf = display->eglCreateWindowSurface(display->eglDpy, display->eglCfg,
              (EGLNativeWindowType)&fBmpHook, NULL);
-@@ -252,11 +404,44 @@
+@@ -252,11 +396,44 @@
          return B_ERROR;
      }
  
@@ -283,7 +275,7 @@
      if (display->InitCheck() < B_OK)
          return;
  
-@@ -328,7 +513,8 @@
+@@ -328,7 +505,8 @@
  BGLView::LockGL()
  {
      fDisplayLock.Lock();
@@ -293,7 +285,7 @@
          fRenderer->display->eglMakeCurrent(fRenderer->display->eglDpy, fRenderer->eglSurf,
              fRenderer->eglSurf, fRenderer->eglCtx);
      }
-@@ -345,7 +531,7 @@
+@@ -345,7 +523,7 @@
              (int)lockerThread, (int)callerThread);
      }
  
@@ -302,7 +294,7 @@
          fRenderer->display->eglMakeCurrent(fRenderer->display->eglDpy, EGL_NO_SURFACE,
              EGL_NO_SURFACE, EGL_NO_CONTEXT);
      }
-@@ -362,7 +548,8 @@
+@@ -362,7 +540,8 @@
  BGLView::SwapBuffers(bool vSync)
  {
      _LockDraw();
@@ -312,7 +304,7 @@
      _UnlockDraw();
  }
  
-@@ -376,7 +563,9 @@
+@@ -376,7 +555,9 @@
  void*
  BGLView::GetGLProcAddress(const char* procName)
  {
@@ -323,7 +315,7 @@
  }
  
  status_t
-@@ -415,12 +604,30 @@
+@@ -415,12 +596,30 @@
  BGLView::Draw(BRect updateRect)
  {
      BRegion region(updateRect);
@@ -358,7 +350,7 @@
  }
  
  void
-@@ -428,10 +635,10 @@
+@@ -428,10 +627,10 @@
  {
      BView::AttachedToWindow();
  
@@ -373,7 +365,7 @@
      }
  
      // Set default OpenGL viewport:
-@@ -462,18 +669,28 @@
+@@ -462,18 +661,28 @@
  void BGLView::FrameResized(float width, float height)
  {
      BView::FrameResized(width, height);
@@ -405,7 +397,7 @@
      BView::DetachedFromWindow();
  }
  
-@@ -499,9 +716,19 @@
+@@ -499,9 +708,19 @@
  
  void BGLView::Show() {
      BView::Show();
