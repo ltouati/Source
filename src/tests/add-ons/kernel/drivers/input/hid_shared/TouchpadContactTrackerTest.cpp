@@ -6,7 +6,7 @@
  */
 
 
-/*!	Tests for TouchpadContactTracker clickpad button emulation.
+/*!	Tests for TouchpadContactTracker clickpad contact masking and pass-through.
 
 	Build and run (on Haiku, from the top of the source tree):
 		S=src/add-ons/kernel/drivers/input/hid_shared
@@ -26,6 +26,18 @@
 
 static int sPassed = 0;
 static int sFailed = 0;
+
+
+static int
+popcount(uint8 mask)
+{
+	int count = 0;
+	for (; mask != 0; mask >>= 1) {
+		if ((mask & 1) != 0)
+			count++;
+	}
+	return count;
+}
 
 
 static void
@@ -50,7 +62,6 @@ test_bottom_right_single_finger_click_is_left()
 	touchpad_contact frame[1] = { { 1, 3500, 200 } };
 	touchpad_movement mov;
 
-	// Land finger in bottom-right corner (x > maxX/2, y < maxY/5)
 	int count = tracker.AssignSlotsByProximity(frame, 1);
 	check(tracker.ProcessFrame(count, 0, &mov), "bottom-right hover emits");
 	tracker.CommitMovement(mov);
@@ -66,7 +77,6 @@ test_bottom_right_single_finger_click_is_left()
 		"bottom-right 1-finger click preserves coordinates");
 	tracker.CommitMovement(mov);
 
-	// Release click
 	count = tracker.AssignSlotsByProximity(frame, 1);
 	check(tracker.ProcessFrame(count, 0, &mov),
 		"bottom-right 1-finger release emits");
@@ -76,7 +86,7 @@ test_bottom_right_single_finger_click_is_left()
 
 
 static void
-test_thumb_bottom_right_with_index_drag_is_left()
+test_thumb_bottom_right_with_index_drag_masks_to_one_finger()
 {
 	TouchpadContactTracker tracker;
 	tracker.SetGeometry(4100, 2812, 1);
@@ -90,25 +100,27 @@ test_thumb_bottom_right_with_index_drag_is_left()
 		"index + bottom-right thumb click emits");
 	check(mov.buttons == TOUCHPAD_BUTTON_LEFT,
 		"index + bottom-right thumb click stays TOUCHPAD_BUTTON_LEFT");
+	check(popcount(mov.fingers) == 1 && mov.fingerWidth == 5,
+		"index + resting bottom thumb masks to 1 finger for drag");
 	tracker.CommitMovement(mov);
 }
 
 
 static void
-test_multi_finger_click_emulation()
+test_multi_finger_clicks_preserve_finger_count_for_userspace()
 {
 	TouchpadContactTracker tracker;
 	tracker.SetGeometry(4100, 2812, 1);
 
-	// Two fingers in main area -> right click
+	// Two fingers in main area -> preserves 2 fingers for movement_maker
 	touchpad_contact two[2] = { { 1, 1500, 1400 }, { 2, 2200, 1450 } };
 	touchpad_movement mov;
 
 	int count = tracker.AssignSlotsByProximity(two, 2);
 	check(tracker.ProcessFrame(count, TOUCHPAD_BUTTON_LEFT, &mov),
 		"2-finger click emits");
-	check(mov.buttons == TOUCHPAD_BUTTON_RIGHT,
-		"2-finger click maps to TOUCHPAD_BUTTON_RIGHT");
+	check(mov.buttons == TOUCHPAD_BUTTON_LEFT && popcount(mov.fingers) == 2,
+		"2-finger click passes 2 fingers to userspace finger_click");
 	tracker.CommitMovement(mov);
 
 	// Release all fingers
@@ -116,39 +128,41 @@ test_multi_finger_click_emulation()
 	tracker.ProcessFrame(count, 0, &mov);
 	tracker.CommitMovement(mov);
 
-	// Three fingers -> middle click
+	// Three fingers -> preserves 3 fingers for movement_maker
 	touchpad_contact three[3]
 		= { { 1, 1200, 1400 }, { 2, 2000, 1450 }, { 3, 2800, 1400 } };
 	count = tracker.AssignSlotsByProximity(three, 3);
 	check(tracker.ProcessFrame(count, TOUCHPAD_BUTTON_LEFT, &mov),
 		"3-finger click emits");
-	check(mov.buttons == TOUCHPAD_BUTTON_MIDDLE,
-		"3-finger click maps to TOUCHPAD_BUTTON_MIDDLE");
+	check(mov.buttons == TOUCHPAD_BUTTON_LEFT && popcount(mov.fingers) == 3,
+		"3-finger click passes 3 fingers to userspace finger_click");
 	tracker.CommitMovement(mov);
 }
 
 
 static void
-test_two_finger_tap_emulation()
+test_four_finger_contacts_reported_in_mask()
 {
 	TouchpadContactTracker tracker;
 	tracker.SetGeometry(4100, 2812, 1);
 
-	touchpad_contact two[2] = { { 1, 1500, 1400 }, { 2, 2200, 1450 } };
+	touchpad_contact four[4] = {
+		{ 1, 800, 1400 }, { 2, 1600, 1450 },
+		{ 3, 2400, 1450 }, { 4, 3200, 1400 }
+	};
 	touchpad_movement mov;
 
-	int count = tracker.AssignSlotsByProximity(two, 2);
-	tracker.ProcessFrame(count, 0, &mov);
+	int count = tracker.AssignSlotsByProximity(four, 4);
+	check(tracker.ProcessFrame(count, 0, &mov), "4-finger touch emits");
+	check(popcount(mov.fingers) == 4,
+		"4-finger touch sets 4 bits in fingers mask");
 	tracker.CommitMovement(mov);
 
+	// Lifting does NOT synthesize a kernel right-click tap (handled in userspace)
 	count = tracker.AssignSlotsByProximity(NULL, 0);
-	check(tracker.ProcessFrame(count, 0, &mov), "2-finger tap lift emits");
-	check(mov.buttons == TOUCHPAD_BUTTON_RIGHT,
-		"2-finger tap emits TOUCHPAD_BUTTON_RIGHT");
-	tracker.CommitMovement(mov);
-
-	check(tracker.PopPendingMovement(&mov) && mov.buttons == 0,
-		"2-finger tap queues matching button release");
+	tracker.ProcessFrame(count, 0, &mov);
+	check(mov.buttons == 0,
+		"multi-finger lift does not synthesize duplicate kernel tap button");
 }
 
 
@@ -156,9 +170,9 @@ int
 main()
 {
 	test_bottom_right_single_finger_click_is_left();
-	test_thumb_bottom_right_with_index_drag_is_left();
-	test_multi_finger_click_emulation();
-	test_two_finger_tap_emulation();
+	test_thumb_bottom_right_with_index_drag_masks_to_one_finger();
+	test_multi_finger_clicks_preserve_finger_count_for_userspace();
+	test_four_finger_contacts_reported_in_mask();
 
 	printf("\nTouchpadContactTrackerTest: %d passed, %d failed\n",
 		sPassed, sFailed);
