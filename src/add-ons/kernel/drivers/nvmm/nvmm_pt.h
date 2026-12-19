@@ -28,6 +28,7 @@ int nvmm_vtd_init(void);
 void nvmm_vtd_fini(void);
 void nvmm_vtd_quiesce_all(void);
 void nvmm_vtd_get_info(struct nvmm_ioc_iommu_info *info);
+uint32_t nvmm_vtd_get_kind(void);
 
 struct nvmm_vtd_domain *nvmm_vtd_domain_create(uint16_t domain_id);
 void nvmm_vtd_domain_destroy(struct nvmm_vtd_domain *domain);

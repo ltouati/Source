@@ -342,5 +342,6 @@ struct nvmm_ioc_iommu_unmap {
 #define NVMM_IOC_GPA_UNMAP_MMIO		_IOW ('N', 35, struct nvmm_ioc_gpa_unmap_mmio)
 #define NVMM_IOC_IOMMU_MAP		_IOW ('N', 36, struct nvmm_ioc_iommu_map)
 #define NVMM_IOC_IOMMU_UNMAP		_IOW ('N', 37, struct nvmm_ioc_iommu_unmap)
+#define NVMM_IOC_IOMMU_CAPABILITY	_IOR ('N', 38, uint32_t)
 
 #endif /* _NVMM_IOCTL_H_ */

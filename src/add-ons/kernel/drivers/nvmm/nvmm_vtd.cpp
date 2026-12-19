@@ -643,6 +643,20 @@ nvmm_vtd_quiesce_all(void)
 }
 
 
+extern "C" uint32_t
+nvmm_vtd_get_kind(void)
+{
+	mutex_lock(&sVtdLock);
+	uint32_t kind = NVMM_IOMMU_NONE;
+	if (sUseAmdvi)
+		kind = NVMM_IOMMU_AMD_VI;
+	else if (sVtdAvailable)
+		kind = NVMM_IOMMU_INTEL_VTD;
+	mutex_unlock(&sVtdLock);
+	return kind;
+}
+
+
 extern "C" void
 nvmm_vtd_get_info(struct nvmm_ioc_iommu_info *info)
 {

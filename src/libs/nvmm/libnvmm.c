@@ -771,6 +771,16 @@ nvmm_iommu_info(struct nvmm_ioc_iommu_info *info)
 }
 
 int
+nvmm_iommu_capability(uint32_t *kind)
+{
+	if (kind == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	return ioctl(nvmm_fd, NVMM_IOC_IOMMU_CAPABILITY, kind);
+}
+
+int
 nvmm_pci_attach(struct nvmm_machine *mach, uint16_t segment,
     uint8_t bus, uint8_t dev, uint8_t func,
     struct nvmm_ioc_pci_attach *out_info)
