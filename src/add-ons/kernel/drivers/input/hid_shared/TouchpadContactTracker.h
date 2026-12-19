@@ -68,8 +68,7 @@ public:
 private:
 			void				_TrackPosition(touchpad_movement* movement,
 									int count);
-			int					_ClickFingers(int count,
-									const touchpad_contact** presser) const;
+			int					_ClickFingers(int count) const;
 			bool				_EmulateButtons(touchpad_movement* movement,
 									int count);
 			void				_ResetContact();

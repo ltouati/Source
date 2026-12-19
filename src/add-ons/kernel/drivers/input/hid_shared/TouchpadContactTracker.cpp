@@ -428,25 +428,19 @@ TouchpadContactTracker::_TrackPosition(touchpad_movement* movement, int count)
 
 /*!	Counts the fingers of a click. A thumb pressing the bottom of the pad
 	while another finger rests higher up is a one finger click, so that a
-	thumb can click and the other finger drag. Returns the contact that
-	presses the pad: the lowest.
+	thumb can click and the other finger drag.
 */
 int
-TouchpadContactTracker::_ClickFingers(int count,
-	const touchpad_contact** presser) const
+TouchpadContactTracker::_ClickFingers(int count) const
 {
-	const touchpad_contact* lowest = NULL;
 	int low = 0;
 	for (int i = 0; i < HID_TOUCHPAD_MAX_CONTACTS; i++) {
 		if ((fFingerMask & (1u << i)) == 0)
 			continue;
-		if (lowest == NULL || fContacts[i].y < lowest->y)
-			lowest = &fContacts[i];
 		if (fContacts[i].y < fMaxY / 5)
 			low++;
 	}
 
-	*presser = lowest;
 	if (count == 2 && low == 1)
 		return 1;
 	return count;
@@ -493,24 +487,21 @@ TouchpadContactTracker::_EmulateButtons(touchpad_movement* movement, int count)
 	if (movement->buttons != 0)
 		fContactClicked = true;
 
-	// A clickpad clicks as one button. Like Chrome OS, a click with two
-	// fingers, or with one finger in the bottom right corner, is a right
-	// click, and one with three fingers a middle click. The button is chosen
-	// when the pad goes down and kept until it comes up again. A pad with
-	// buttons of its own reports them as they are.
+	// A clickpad clicks as one button. A click with two fingers is a right
+	// click, and one with three fingers a middle click. Single-finger clicks
+	// anywhere on the pad stay left clicks so userspace (movement_maker) can
+	// apply optional software button areas according to Input preferences.
+	// The button is chosen when the pad goes down and kept until it comes up
+	// again. A pad with buttons of its own reports them as they are.
 	if (fButtonCount <= 1) {
 		if ((movement->buttons & TOUCHPAD_BUTTON_LEFT) != 0) {
 			if (fClickButton == 0) {
-				const touchpad_contact* presser = NULL;
-				int fingers = _ClickFingers(count, &presser);
+				int fingers = _ClickFingers(count);
 				if (fingers >= 3)
 					fClickButton = TOUCHPAD_BUTTON_MIDDLE;
 				else if (fingers == 2)
 					fClickButton = TOUCHPAD_BUTTON_RIGHT;
-				else if (fingers == 1 && presser != NULL
-					&& presser->y < fMaxY / 5 && presser->x > fMaxX / 2) {
-					fClickButton = TOUCHPAD_BUTTON_RIGHT;
-				} else
+				else
 					fClickButton = TOUCHPAD_BUTTON_LEFT;
 			}
 			movement->buttons
