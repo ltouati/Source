@@ -26,7 +26,9 @@ extern "C" {
 #include <kernel/smp.h>
 #include <kernel/thread.h>
 
+#include <fcntl.h>
 #include <sys/ioccom.h>
+#include <syscalls.h>
 
 #include <vm/VMCache.h>
 #include <vm/VMAddressSpace.h>
@@ -1022,6 +1024,22 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 static const char *sDevices[] = { "misc/nvmm", NULL };
 
 
+extern "C" int
+os_nvmm_hold_driver(void)
+{
+	// _kern_open uses the kernel IO context. Hold the legacy device open so
+	// the driver and its IOMMU tables cannot unload on last user close.
+	return _kern_open(-1, "/dev/misc/nvmm", O_RDONLY | O_CLOEXEC, 0);
+}
+
+
+extern "C" void
+os_nvmm_release_driver(int fd)
+{
+	(void)_kern_close(fd);
+}
+
+
 static status_t
 nvmm_open_hook(const char *name, uint32 flags, void **cookie)
 {
@@ -1062,8 +1080,11 @@ nvmm_free_hook(void* cookie)
 	if (cookie == NULL)
 		return B_NO_INIT;
 
-	if (cookie != &nvmm_root_owner)
+	if (cookie != &nvmm_root_owner) {
+		// A final in-flight ioctl may have published a VM after close().
+		nvmm_kill_machines((struct nvmm_owner *)cookie);
 		os_mem_free(cookie, sizeof(struct nvmm_owner));
+	}
 
 	return B_OK;
 }

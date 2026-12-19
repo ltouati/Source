@@ -36,7 +36,7 @@ void nvmm_vtd_domain_destroy(struct nvmm_vtd_domain *domain);
 int nvmm_vtd_domain_map_page(struct nvmm_vtd_domain *domain,
 	gpaddr_t gpa, paddr_t hpa, bool read_ok, bool write_ok);
 int nvmm_vtd_domain_unmap_page(struct nvmm_vtd_domain *domain, gpaddr_t gpa);
-void nvmm_vtd_domain_flush(struct nvmm_vtd_domain *domain);
+int nvmm_vtd_domain_flush(struct nvmm_vtd_domain *domain);
 
 #define NVMM_VTD_ATTACH_IGD_RMRR_OK	(1U << 0)
 
@@ -49,7 +49,7 @@ int nvmm_vtd_check_device(uint16_t segment, uint8_t bus, uint8_t dev,
 	uint8_t func, uint32_t flags);
 int nvmm_vtd_attach_device(struct nvmm_vtd_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func, uint32_t flags,
-	nvmm_iommu_quiesce_func quiesce, void *cookie);
+	nvmm_iommu_quiesce_func quiesce, void *cookie, bool *uncertain);
 int nvmm_vtd_detach_device(struct nvmm_vtd_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
 
@@ -66,13 +66,13 @@ void nvmm_amdvi_domain_destroy(struct nvmm_amdvi_domain *domain);
 int nvmm_amdvi_domain_map_page(struct nvmm_amdvi_domain *domain,
 	gpaddr_t gpa, paddr_t hpa, bool read_ok, bool write_ok);
 int nvmm_amdvi_domain_unmap_page(struct nvmm_amdvi_domain *domain, gpaddr_t gpa);
-void nvmm_amdvi_domain_flush(struct nvmm_amdvi_domain *domain);
+int nvmm_amdvi_domain_flush(struct nvmm_amdvi_domain *domain);
 
 int nvmm_amdvi_check_device(uint16_t segment, uint8_t bus, uint8_t dev,
 	uint8_t func);
 int nvmm_amdvi_attach_device(struct nvmm_amdvi_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func,
-	nvmm_iommu_quiesce_func quiesce, void *cookie);
+	nvmm_iommu_quiesce_func quiesce, void *cookie, bool *uncertain);
 int nvmm_amdvi_detach_device(struct nvmm_amdvi_domain *domain,
 	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
 
@@ -86,8 +86,12 @@ void os_vmspace_unpin_pages(void **pages, size_t page_count);
 
 /* VFIO-lite PCIe passthrough hooks (nvmm_vfio.cpp) */
 void nvmm_pt_machine_init(struct nvmm_machine *mach);
-void nvmm_pt_machine_destroy(struct nvmm_machine *mach);
+int nvmm_pt_machine_destroy(struct nvmm_machine *mach);
 void nvmm_pt_machine_quiesce(struct nvmm_machine *mach);
+bool nvmm_pt_machine_is_quarantined(struct nvmm_machine *mach);
+bool nvmm_pt_dma_uncertain(void);
+int os_nvmm_hold_driver(void);
+void os_nvmm_release_driver(int fd);
 bool nvmm_pt_hva_is_pinned(struct nvmm_machine *mach, uintptr_t hva, size_t size);
 bool nvmm_pt_gpa_is_pinned(struct nvmm_machine *mach, gpaddr_t gpa, size_t size);
 

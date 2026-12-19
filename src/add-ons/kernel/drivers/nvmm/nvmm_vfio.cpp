@@ -21,6 +21,7 @@
 
 extern "C" {
 #include "nvmm_pt.h"
+#include "nvmm_dma_recovery.h"
 #include "nvmm_igd_display.h"
 #include "nvmm_irqchip.h"
 #include "nvmm_vtd_logic.h"
@@ -92,12 +93,62 @@ struct nvmm_pt_pinned_range {
 
 struct nvmm_pt_state {
 	mutex lock;
+	bool quarantined;
+	int driver_fd;
 	struct nvmm_vtd_domain *vtd_domain;
 	uint32_t next_handle;
 	struct nvmm_pt_device devices[NVMM_PT_MAX_DEVICES];
 	struct nvmm_pt_mmio_map mmio_maps[NVMM_PT_MAX_MMIO_MAPS];
 	struct nvmm_pt_pinned_range pinned[NVMM_PT_MAX_PINNED_RANGES];
 };
+
+// A fault can affect more than one requester on a shared unit. Do not admit
+// new PCI or DMA-map work after an unconfirmed transition on this boot.
+static bool sDmaUncertain;
+// Once activated, unit-global tables (including host passthrough contexts)
+// stay live even after the last VM is destroyed. Hold the driver until reset.
+static int sUnitDriverFd = -1;
+
+
+extern "C" bool
+nvmm_pt_dma_uncertain(void)
+{
+	return __atomic_load_n(&sDmaUncertain, __ATOMIC_ACQUIRE);
+}
+
+
+extern "C" bool
+nvmm_pt_machine_is_quarantined(struct nvmm_machine *mach)
+{
+	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
+	return pt != NULL && __atomic_load_n(&pt->quarantined, __ATOMIC_ACQUIRE);
+}
+
+
+static int
+nvmm_pt_hold_driver_locked(struct nvmm_pt_state *pt)
+{
+	if (pt->driver_fd >= 0 || __atomic_load_n(&sUnitDriverFd, __ATOMIC_ACQUIRE) >= 0)
+		return 0;
+	int fd = os_nvmm_hold_driver();
+	if (fd < 0)
+		return fd;
+	pt->driver_fd = fd;
+	return 0;
+}
+
+
+static void
+nvmm_pt_hold_units_until_reset(struct nvmm_pt_state *pt)
+{
+	if (pt->driver_fd < 0)
+		return;
+	int empty = -1;
+	if (__atomic_compare_exchange_n(&sUnitDriverFd, &empty, pt->driver_fd,
+			false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		pt->driver_fd = -1;
+	}
+}
 
 
 /* -------------------------------------------------------------------------- */
@@ -270,27 +321,59 @@ nvmm_pt_quiesce_igd_display(pci_module_info *pci, uint8_t bus, uint8_t dev,
 }
 
 
-static void
-nvmm_pt_unmap_msi_locked(pci_module_info *pci, struct nvmm_pt_device *ptd)
+static int
+nvmm_pt_disable_msi(pci_module_info *pci, const struct nvmm_pt_device *device)
 {
-	/* Disable hardware MSI/MSI-X FIRST so the device stops firing IRQs */
-	if (pci != NULL && (ptd->msi_configured || ptd->msix_configured))
-		(void)pci->disable_msi(ptd->bus, ptd->dev, ptd->func);
+	if (pci == NULL)
+		return ENODEV;
+	int error = pci->disable_msi(device->bus, device->dev, device->func);
+	if (error != B_OK)
+		return error;
+
+	uint8_t capability = device->msix_configured ? PCI_cap_id_msix : PCI_cap_id_msi;
+	uint8_t offset;
+	if (pci->find_pci_capability(device->bus, device->dev, device->func,
+			capability, &offset) != B_OK) {
+		return EIO;
+	}
+	uint16_t control_offset = device->msix_configured ? PCI_msix_control : PCI_msi_control;
+	uint16_t enable = device->msix_configured ? PCI_msix_control_enable : PCI_msi_control_enable;
+	uint16_t control = (uint16_t)pci->read_pci_config(device->bus, device->dev,
+		device->func, (uint16_t)(offset + control_offset), 2);
+	return (control & enable) == 0 ? 0 : EIO;
+}
+
+
+static int
+nvmm_pt_unmap_msi_locked(pci_module_info *pci, struct nvmm_pt_device *ptd,
+	bool release_vectors = true)
+{
+	bool configured = ptd->msi_configured || ptd->msix_configured;
+	int error = 0;
+	if (configured)
+		error = nvmm_pt_disable_msi(pci, ptd);
 
 	for (uint32_t i = 0; i < NVMM_PT_MAX_MSI_VECTORS; i++) {
 		if (!ptd->msi_entries[i].active)
 			continue;
 		__atomic_store_n(&ptd->msi_entries[i].active, false, __ATOMIC_RELEASE);
-		remove_io_interrupt_handler((long)ptd->msi_entries[i].host_vector,
-			nvmm_pt_msi_isr, &ptd->msi_entries[i]);
+		status_t status = remove_io_interrupt_handler(
+			(long)ptd->msi_entries[i].host_vector, nvmm_pt_msi_isr, &ptd->msi_entries[i]);
+		if (error == 0 && status != B_OK)
+			error = status;
 	}
 
-	if (pci != NULL && (ptd->msi_configured || ptd->msix_configured))
-		(void)pci->unconfigure_msi(ptd->bus, ptd->dev, ptd->func);
-	ptd->msi_configured = false;
-	ptd->msix_configured = false;
-	ptd->msi_start_vector = 0;
-	ptd->msi_vector_count = 0;
+	// Do not recycle vectors while the function may still target them.
+	if (release_vectors && error == 0 && configured) {
+		error = pci->unconfigure_msi(ptd->bus, ptd->dev, ptd->func);
+		if (error == 0) {
+			ptd->msi_configured = false;
+			ptd->msix_configured = false;
+			ptd->msi_start_vector = 0;
+			ptd->msi_vector_count = 0;
+		}
+	}
+	return error;
 }
 
 
@@ -360,13 +443,122 @@ nvmm_pt_read_bars(pci_module_info *pci, const pci_info *pinfo,
 static struct nvmm_pt_device *
 nvmm_pt_find_device_locked(struct nvmm_pt_state *pt, uint32_t handle)
 {
-	if (handle == 0)
+	if (handle == 0 || pt->quarantined)
 		return NULL;
 	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
 		if (pt->devices[i].present && pt->devices[i].handle == handle)
 			return &pt->devices[i];
 	}
 	return NULL;
+}
+
+
+static void
+nvmm_pt_drop_mmio_locked(struct nvmm_machine *mach, struct nvmm_pt_state *pt,
+	uint32_t handle)
+{
+	for (uint32_t i = 0; i < NVMM_PT_MAX_MMIO_MAPS; i++) {
+		struct nvmm_pt_mmio_map *map = &pt->mmio_maps[i];
+		if (!map->present || (handle != 0 && map->pt_handle != handle))
+			continue;
+		os_vmspace_unmap_mmio(mach->vm, map->gpa, map->size);
+		map->present = false;
+	}
+}
+
+
+static int
+nvmm_pt_mask_dma(pci_module_info *pci, const struct nvmm_pt_device *device)
+{
+	if (pci == NULL)
+		return ENODEV;
+	uint16_t command = (uint16_t)pci->read_pci_config(device->bus, device->dev,
+		device->func, PCI_command, 2);
+	if (command == UINT16_MAX)
+		return EIO;
+	pci->write_pci_config(device->bus, device->dev, device->func, PCI_command, 2,
+		(command & ~PCI_command_master) | PCI_command_int_disable);
+	command = (uint16_t)pci->read_pci_config(device->bus, device->dev,
+		device->func, PCI_command, 2);
+	return (command & PCI_command_master) == 0 ? 0 : EIO;
+}
+
+
+static void
+nvmm_pt_quarantine_locked(struct nvmm_machine *mach, struct nvmm_pt_state *pt,
+	pci_module_info *pci, int error)
+{
+	if (pt->quarantined)
+		return;
+
+	__atomic_store_n(&pt->quarantined, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&sDmaUncertain, true, __ATOMIC_RELEASE);
+	dprintf("nvmm: VM %u DMA state uncertain (%d); retaining PCI and VM resources until reboot\n",
+		mach->machid, error);
+
+	bool acquired_pci = false;
+	if (pci == NULL) {
+		acquired_pci = get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK;
+		if (!acquired_pci)
+			pci = NULL;
+	}
+	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
+		struct nvmm_pt_device *device = &pt->devices[i];
+		if (!device->present)
+			continue;
+		(void)nvmm_pt_mask_dma(pci, device);
+		(void)nvmm_pt_unmap_msi_locked(pci, device, false);
+	}
+	if (acquired_pci)
+		put_module(B_PCI_MODULE_NAME);
+	nvmm_pt_drop_mmio_locked(mach, pt, 0);
+	os_ipi_kick(mach->vm);
+}
+
+
+static int nvmm_pt_wait_for_dma(const struct nvmm_pt_device *device,
+	pci_module_info *pci);
+
+
+static int
+nvmm_pt_detach_locked(struct nvmm_machine *mach, struct nvmm_pt_state *pt,
+	pci_module_info *pci, struct nvmm_pt_device *device)
+{
+	nvmm_pt_drop_mmio_locked(mach, pt, device->handle);
+	int error = nvmm_pt_unmap_msi_locked(pci, device, false);
+	if (error == 0 && pci == NULL)
+		error = ENODEV;
+	if (error == 0 && device->is_intel_igd) {
+		error = nvmm_pt_quiesce_igd_display(pci, device->bus, device->dev,
+			device->func, device->bars);
+	}
+	if (error == 0)
+		error = nvmm_pt_mask_dma(pci, device);
+	if (error == 0)
+		error = nvmm_pt_wait_for_dma(device, pci);
+	if (error == 0) {
+		nvmm_pt_do_flr(pci, device->bus, device->dev, device->func,
+			device->has_flr, device->pcie_cap_off, device->has_af_flr,
+			device->af_cap_off);
+		error = nvmm_pt_mask_dma(pci, device);
+	}
+	if (error == 0 && device->vtd_attached) {
+		error = nvmm_vtd_detach_device(pt->vtd_domain, device->segment,
+			device->bus, device->dev, device->func);
+	}
+	if (error == 0)
+		error = nvmm_pt_unmap_msi_locked(pci, device);
+	if (error == 0 && device->reserved_pci) {
+		error = pci->unreserve_device(device->bus, device->dev, device->func,
+			"nvmm_vfio", mach);
+	}
+	if (error != 0) {
+		nvmm_pt_quarantine_locked(mach, pt, pci, error);
+		return error;
+	}
+
+	memset(device, 0, sizeof(*device));
+	return 0;
 }
 
 
@@ -378,86 +570,77 @@ extern "C" void
 nvmm_pt_machine_init(struct nvmm_machine *mach)
 {
 	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)calloc(1, sizeof(*pt));
-	if (pt != NULL)
+	if (pt != NULL) {
 		mutex_init(&pt->lock, "nvmm_pt");
+		pt->driver_fd = -1;
+	}
 	mach->pt = pt;
 }
 
 
-extern "C" void
+struct nvmm_pt_retire_context {
+	struct nvmm_machine *mach;
+	struct nvmm_pt_state *pt;
+	pci_module_info *pci;
+};
+
+
+static int
+nvmm_pt_revoke_devices(void *cookie)
+{
+	struct nvmm_pt_retire_context *context = (struct nvmm_pt_retire_context *)cookie;
+	struct nvmm_pt_state *pt = context->pt;
+	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
+		if (!pt->devices[i].present)
+			continue;
+		int error = nvmm_pt_detach_locked(context->mach, pt, context->pci,
+			&pt->devices[i]);
+		if (error != 0)
+			return error;
+	}
+	return 0;
+}
+
+
+static void
+nvmm_pt_release_backing(void *cookie)
+{
+	struct nvmm_pt_retire_context *context = (struct nvmm_pt_retire_context *)cookie;
+	struct nvmm_pt_state *pt = context->pt;
+	nvmm_pt_drop_mmio_locked(context->mach, pt, 0);
+	if (pt->vtd_domain != NULL)
+		nvmm_vtd_domain_destroy(pt->vtd_domain);
+	for (uint32_t i = 0; i < NVMM_PT_MAX_PINNED_RANGES; i++) {
+		if (pt->pinned[i].present)
+			os_vmspace_unpin_pages(pt->pinned[i].pages, pt->pinned[i].page_count);
+	}
+}
+
+
+extern "C" int
 nvmm_pt_machine_destroy(struct nvmm_machine *mach)
 {
 	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
 	if (pt == NULL)
-		return;
+		return 0;
 
 	pci_module_info *pci = NULL;
-	bool have_pci = (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK);
+	bool have_pci = get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK;
+	if (!have_pci)
+		pci = NULL;
 
 	mutex_lock(&pt->lock);
-
-	/* 1. Quiesce & detach all passthrough PCI devices FIRST (stop DMA + IRQs) */
-	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
-		struct nvmm_pt_device *ptd = &pt->devices[i];
-		if (!ptd->present)
-			continue;
-
-		/* Unmap any EPT/RVI BAR mappings belonging to this device first */
-		for (uint32_t j = 0; j < NVMM_PT_MAX_MMIO_MAPS; j++) {
-			if (!pt->mmio_maps[j].present ||
-			    pt->mmio_maps[j].pt_handle != ptd->handle)
-				continue;
-			os_vmspace_unmap_mmio(mach->vm, pt->mmio_maps[j].gpa,
-				pt->mmio_maps[j].size);
-			pt->mmio_maps[j].present = false;
-		}
-
-		nvmm_pt_unmap_msi_locked(have_pci ? pci : NULL, ptd);
-		if (have_pci) {
-			if (ptd->is_intel_igd) {
-				nvmm_pt_quiesce_igd_display(pci, ptd->bus, ptd->dev,
-					ptd->func, ptd->bars);
-			}
-			nvmm_pt_do_flr(pci, ptd->bus, ptd->dev, ptd->func,
-				ptd->has_flr, ptd->pcie_cap_off,
-				ptd->has_af_flr, ptd->af_cap_off);
-		}
-		if (ptd->vtd_attached && pt->vtd_domain != NULL) {
-			(void)nvmm_vtd_detach_device(pt->vtd_domain, ptd->segment,
-				ptd->bus, ptd->dev, ptd->func);
-			ptd->vtd_attached = false;
-		}
-		if (have_pci && ptd->reserved_pci) {
-			(void)pci->unreserve_device(ptd->bus, ptd->dev, ptd->func,
-				"nvmm_vfio", mach);
-			ptd->reserved_pci = false;
-		}
-		ptd->present = false;
+	struct nvmm_pt_retire_context context = {mach, pt, pci};
+	int error = nvmm_dma_retire(pt->quarantined, &context, nvmm_pt_revoke_devices,
+		nvmm_pt_release_backing);
+	if (error != 0) {
+		mutex_unlock(&pt->lock);
+		if (have_pci)
+			put_module(B_PCI_MODULE_NAME);
+		return error;
 	}
 
-	/* 2. Unmap all direct physical BAR MMIO mappings from EPT/RVI */
-	for (uint32_t i = 0; i < NVMM_PT_MAX_MMIO_MAPS; i++) {
-		if (!pt->mmio_maps[i].present)
-			continue;
-		os_vmspace_unmap_mmio(mach->vm, pt->mmio_maps[i].gpa,
-			pt->mmio_maps[i].size);
-		pt->mmio_maps[i].present = false;
-	}
-
-	/* 3. Destroy VT-d domain & unpin all pinned guest RAM pages */
-	if (pt->vtd_domain != NULL) {
-		nvmm_vtd_domain_destroy(pt->vtd_domain);
-		pt->vtd_domain = NULL;
-	}
-	for (uint32_t i = 0; i < NVMM_PT_MAX_PINNED_RANGES; i++) {
-		if (!pt->pinned[i].present)
-			continue;
-		os_vmspace_unpin_pages(pt->pinned[i].pages, pt->pinned[i].page_count);
-		pt->pinned[i].pages = NULL;
-		pt->pinned[i].page_count = 0;
-		pt->pinned[i].present = false;
-	}
-
+	int driver_fd = pt->driver_fd;
 	mutex_unlock(&pt->lock);
 	if (have_pci)
 		put_module(B_PCI_MODULE_NAME);
@@ -465,45 +648,34 @@ nvmm_pt_machine_destroy(struct nvmm_machine *mach)
 	__atomic_store_n(&mach->pt, NULL, __ATOMIC_RELEASE);
 	mutex_destroy(&pt->lock);
 	free(pt);
+	if (driver_fd >= 0)
+		os_nvmm_release_driver(driver_fd);
+	return 0;
 }
 
 
 extern "C" void
 nvmm_pt_machine_quiesce(struct nvmm_machine *mach)
 {
-	/*
-	 * Best-effort DMA & IRQ quiesce invoked during kernel shutdown right
-	 * before hardware reset/power-off. Avoid blocking on locks or freeing
-	 * memory in case a killed VMM thread was mid-operation.
-	 */
-	struct nvmm_pt_state *pt =
-		(struct nvmm_pt_state *)__atomic_load_n(&mach->pt, __ATOMIC_ACQUIRE);
-	if (pt == NULL)
+	// The caller holds the machine read lock, which protects pt's lifetime.
+	// If a passthrough operation is pending, leave its translation armed.
+	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
+	if (pt == NULL || mutex_trylock(&pt->lock) != B_OK)
 		return;
 
 	pci_module_info *pci = NULL;
-	bool have_pci = (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK);
-	if (!have_pci)
-		return;
-
-	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
-		struct nvmm_pt_device *ptd = &pt->devices[i];
-		if (!ptd->present)
-			continue;
-		if (ptd->msi_configured || ptd->msix_configured)
-			(void)pci->disable_msi(ptd->bus, ptd->dev, ptd->func);
-		uint16_t cmd = (uint16_t)pci->read_pci_config(ptd->bus, ptd->dev,
-			ptd->func, PCI_command, 2);
-		cmd &= (uint16_t)~PCI_command_master;
-		cmd |= (uint16_t)PCI_command_int_disable;
-		pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
-			PCI_command, 2, cmd);
-		/* Flush posted PCIe config write before IOMMU translation disable */
-		(void)pci->read_pci_config(ptd->bus, ptd->dev, ptd->func,
-			PCI_command, 2);
+	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK) {
+		for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
+			struct nvmm_pt_device *device = &pt->devices[i];
+			if (!device->present)
+				continue;
+			(void)nvmm_pt_mask_dma(pci, device);
+			if (device->msi_configured || device->msix_configured)
+				(void)nvmm_pt_disable_msi(pci, device);
+		}
+		put_module(B_PCI_MODULE_NAME);
 	}
-
-	put_module(B_PCI_MODULE_NAME);
+	mutex_unlock(&pt->lock);
 }
 
 
@@ -590,6 +762,8 @@ nvmm_pt_read_endpoint(pci_module_info *pci, uint16_t segment, uint8_t bus,
 extern "C" int
 nvmm_pt_pci_check(const struct nvmm_ioc_pci_check *args)
 {
+	if (nvmm_pt_dma_uncertain())
+		return EIO;
 	if (args->reserved[0] != 0 || args->reserved[1] != 0 || args->reserved[2] != 0)
 		return EINVAL;
 	pci_module_info *pci;
@@ -700,6 +874,17 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 	}
 
 	mutex_lock(&pt->lock);
+	if (pt->quarantined || nvmm_pt_dma_uncertain()) {
+		mutex_unlock(&pt->lock);
+		put_module(B_PCI_MODULE_NAME);
+		return EIO;
+	}
+	error = nvmm_pt_hold_driver_locked(pt);
+	if (error != 0) {
+		mutex_unlock(&pt->lock);
+		put_module(B_PCI_MODULE_NAME);
+		return error;
+	}
 
 	/* Ensure VT-d domain exists (require IOMMU isolation for DMA safety) */
 	if (pt->vtd_domain == NULL) {
@@ -786,13 +971,23 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 	// Validate the requester and prepare the IOMMU before the quiesce callback.
 	// FLR is irreversible, so leave it until after the isolated bind succeeds.
 	struct nvmm_pt_quiesce_context context = {pci, slot};
+	bool uncertain;
 	int vtd_err = nvmm_vtd_attach_device(pt->vtd_domain, args->segment,
 		args->bus, args->dev, args->func, attach_flags,
-		nvmm_pt_quiesce_for_attach, &context);
+		nvmm_pt_quiesce_for_attach, &context, &uncertain);
+	if (vtd_err == 0 || uncertain)
+		nvmm_pt_hold_units_until_reset(pt);
 	if (vtd_err != 0) {
-		(void)pci->unreserve_device(args->bus, args->dev, args->func,
-			"nvmm_vfio", mach);
-		slot->reserved_pci = false;
+		if (!uncertain) {
+			uncertain = pci->unreserve_device(args->bus, args->dev, args->func,
+				"nvmm_vfio", mach) != B_OK;
+		}
+		if (uncertain) {
+			// No guest-visible handle, but retain the reservation and slot.
+			slot->present = true;
+			nvmm_pt_quarantine_locked(mach, pt, pci, vtd_err);
+		} else
+			slot->reserved_pci = false;
 		mutex_unlock(&pt->lock);
 		put_module(B_PCI_MODULE_NAME);
 		return vtd_err;
@@ -841,53 +1036,19 @@ nvmm_pt_pci_detach(struct nvmm_machine *mach, struct nvmm_ioc_pci_detach *args)
 		return EINVAL;
 
 	pci_module_info *pci = NULL;
-	bool have_pci = (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK);
+	bool have_pci = get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK;
+	if (!have_pci)
+		pci = NULL;
 
 	mutex_lock(&pt->lock);
-	struct nvmm_pt_device *ptd = nvmm_pt_find_device_locked(pt, args->pt_handle);
-	if (ptd == NULL) {
-		mutex_unlock(&pt->lock);
-		if (have_pci)
-			put_module(B_PCI_MODULE_NAME);
-		return ENOENT;
-	}
-
-	/* Unmap any EPT/RVI BAR mappings belonging to this device first */
-	for (uint32_t i = 0; i < NVMM_PT_MAX_MMIO_MAPS; i++) {
-		if (!pt->mmio_maps[i].present ||
-		    pt->mmio_maps[i].pt_handle != ptd->handle)
-			continue;
-		os_vmspace_unmap_mmio(mach->vm, pt->mmio_maps[i].gpa,
-			pt->mmio_maps[i].size);
-		pt->mmio_maps[i].present = false;
-	}
-
-	nvmm_pt_unmap_msi_locked(have_pci ? pci : NULL, ptd);
-	if (have_pci) {
-		if (ptd->is_intel_igd) {
-			nvmm_pt_quiesce_igd_display(pci, ptd->bus, ptd->dev,
-				ptd->func, ptd->bars);
-		}
-		nvmm_pt_do_flr(pci, ptd->bus, ptd->dev, ptd->func,
-			ptd->has_flr, ptd->pcie_cap_off,
-			ptd->has_af_flr, ptd->af_cap_off);
-	}
-	if (ptd->vtd_attached && pt->vtd_domain != NULL) {
-		(void)nvmm_vtd_detach_device(pt->vtd_domain, ptd->segment,
-			ptd->bus, ptd->dev, ptd->func);
-		ptd->vtd_attached = false;
-	}
-	if (have_pci && ptd->reserved_pci) {
-		(void)pci->unreserve_device(ptd->bus, ptd->dev, ptd->func,
-			"nvmm_vfio", mach);
-		ptd->reserved_pci = false;
-	}
-	ptd->present = false;
-
+	struct nvmm_pt_device *device = nvmm_pt_find_device_locked(pt, args->pt_handle);
+	int error = pt->quarantined ? EIO : ENOENT;
+	if (device != NULL)
+		error = nvmm_pt_detach_locked(mach, pt, pci, device);
 	mutex_unlock(&pt->lock);
 	if (have_pci)
 		put_module(B_PCI_MODULE_NAME);
-	return 0;
+	return error;
 }
 
 
@@ -1089,11 +1250,13 @@ nvmm_pt_pci_msi_unmap(struct nvmm_machine *mach,
 		return ENOENT;
 	}
 
-	nvmm_pt_unmap_msi_locked(have_pci ? pci : NULL, ptd);
+	int error = nvmm_pt_unmap_msi_locked(have_pci ? pci : NULL, ptd);
+	if (error != 0)
+		nvmm_pt_quarantine_locked(mach, pt, have_pci ? pci : NULL, error);
 	mutex_unlock(&pt->lock);
 	if (have_pci)
 		put_module(B_PCI_MODULE_NAME);
-	return 0;
+	return error;
 }
 
 
@@ -1243,6 +1406,15 @@ nvmm_pt_iommu_map(struct nvmm_machine *mach, struct nvmm_ioc_iommu_map *args)
 		return EPERM;
 
 	mutex_lock(&pt->lock);
+	if (pt->quarantined || nvmm_pt_dma_uncertain()) {
+		mutex_unlock(&pt->lock);
+		return EIO;
+	}
+	int hold_error = nvmm_pt_hold_driver_locked(pt);
+	if (hold_error != 0) {
+		mutex_unlock(&pt->lock);
+		return hold_error;
+	}
 	if (pt->vtd_domain == NULL) {
 		pt->vtd_domain = nvmm_vtd_domain_create(
 			(uint16_t)(VTD_DOMAIN_ID_FIRST_VM + mach->machid));
@@ -1284,6 +1456,14 @@ nvmm_pt_iommu_map(struct nvmm_machine *mach, struct nvmm_ioc_iommu_map *args)
 		return err;
 	}
 
+	// Publish the ownership record before any leaf becomes DMA-visible.
+	slot->present = true;
+	slot->hva = args->hva;
+	slot->gpa = args->gpa;
+	slot->size = args->size;
+	slot->pages = pages;
+	slot->page_count = page_count;
+
 	size_t mapped_pages = 0;
 	while (mapped_pages < page_count) {
 		err = nvmm_vtd_domain_map_page(pt->vtd_domain,
@@ -1296,24 +1476,27 @@ nvmm_pt_iommu_map(struct nvmm_machine *mach, struct nvmm_ioc_iommu_map *args)
 	free(hpas);
 
 	if (err != 0) {
-		for (size_t i = 0; i < mapped_pages; i++)
-			(void)nvmm_vtd_domain_unmap_page(pt->vtd_domain,
+		int revoke = 0;
+		for (size_t i = 0; i < mapped_pages && revoke == 0; i++) {
+			revoke = nvmm_vtd_domain_unmap_page(pt->vtd_domain,
 				args->gpa + i * B_PAGE_SIZE);
-		os_vmspace_unpin_pages(pages, page_count);
-		mutex_unlock(&pt->lock);
-		return err;
+		}
+		if (revoke == 0 && mapped_pages != 0)
+			revoke = nvmm_vtd_domain_flush(pt->vtd_domain);
+		if (revoke != 0) {
+			nvmm_pt_quarantine_locked(mach, pt, NULL, revoke);
+			err = revoke;
+		} else {
+			os_vmspace_unpin_pages(pages, page_count);
+			memset(slot, 0, sizeof(*slot));
+		}
+	} else {
+		err = nvmm_vtd_domain_flush(pt->vtd_domain);
+		if (err != 0)
+			nvmm_pt_quarantine_locked(mach, pt, NULL, err);
 	}
-
-	nvmm_vtd_domain_flush(pt->vtd_domain);
-
-	slot->present = true;
-	slot->hva = args->hva;
-	slot->gpa = args->gpa;
-	slot->size = args->size;
-	slot->pages = pages;
-	slot->page_count = page_count;
 	mutex_unlock(&pt->lock);
-	return 0;
+	return err;
 }
 
 
@@ -1325,17 +1508,28 @@ nvmm_pt_iommu_unmap(struct nvmm_machine *mach, struct nvmm_ioc_iommu_unmap *args
 		return EINVAL;
 
 	mutex_lock(&pt->lock);
+	if (pt->quarantined) {
+		mutex_unlock(&pt->lock);
+		return EIO;
+	}
 	for (uint32_t i = 0; i < NVMM_PT_MAX_PINNED_RANGES; i++) {
 		if (!pt->pinned[i].present ||
 		    pt->pinned[i].gpa != args->gpa ||
 		    pt->pinned[i].size != args->size)
 			continue;
 
-		if (pt->vtd_domain != NULL) {
-			for (size_t off = 0; off < pt->pinned[i].size; off += B_PAGE_SIZE)
-				(void)nvmm_vtd_domain_unmap_page(pt->vtd_domain,
-					pt->pinned[i].gpa + off);
-			nvmm_vtd_domain_flush(pt->vtd_domain);
+		int error = 0;
+		for (size_t off = 0; off < pt->pinned[i].size && error == 0;
+				off += B_PAGE_SIZE) {
+			error = nvmm_vtd_domain_unmap_page(pt->vtd_domain,
+				pt->pinned[i].gpa + off);
+		}
+		if (error == 0)
+			error = nvmm_vtd_domain_flush(pt->vtd_domain);
+		if (error != 0) {
+			nvmm_pt_quarantine_locked(mach, pt, NULL, error);
+			mutex_unlock(&pt->lock);
+			return error;
 		}
 		os_vmspace_unpin_pages(pt->pinned[i].pages, pt->pinned[i].page_count);
 		pt->pinned[i].pages = NULL;
