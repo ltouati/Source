@@ -1,0 +1,17 @@
+SubDir HAIKU_TOP src add-ons media media-add-ons venus_audio ;
+
+if $(TARGET_ARCH) = x86_64 {
+	UsePrivateHeaders graphics ;
+
+	local architectureObject ;
+	for architectureObject in [ MultiArchSubDirSetup ] {
+		on $(architectureObject) {
+			Addon [ MultiArchDefaultGristFiles venus_audio.media_addon ] :
+				VenusAudioAddOn.cpp
+				VenusAudioNode.cpp
+				: be media [ MultiArchDefaultGristFiles libvenus_transport.so ]
+					[ TargetLibstdc++ ]
+			;
+		}
+	}
+}

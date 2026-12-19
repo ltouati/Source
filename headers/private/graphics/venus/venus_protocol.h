@@ -32,6 +32,7 @@ extern "C" {
 #define VENUS_ERR_NOMEM			(-12)
 #define VENUS_ERR_ACCES			(-13)
 #define VENUS_ERR_FAULT			(-14)
+#define VENUS_ERR_BUSY			(-16)
 #define VENUS_ERR_INVALID		(-22)
 #define VENUS_ERR_NOSPC			(-28)
 #define VENUS_ERR_PIPE			(-32)
@@ -59,6 +60,7 @@ venus_strerror(int status)
 		case VENUS_ERR_NOMEM: return "out of memory";
 		case VENUS_ERR_ACCES: return "permission denied";
 		case VENUS_ERR_FAULT: return "bad address";
+		case VENUS_ERR_BUSY: return "device or resource busy";
 		case VENUS_ERR_INVALID: return "invalid argument";
 		case VENUS_ERR_NOSPC: return "no space left";
 		case VENUS_ERR_PIPE: return "broken pipe";
@@ -137,6 +139,7 @@ venus_strerror(int status)
 #define VENUS_FEAT_VIDEO_DECODE		(1U << 13) /* VK_KHR_video_decode_queue */
 #define VENUS_FEAT_KMS_HOTPLUG		(1U << 14) /* Multi-output KMS & live hotplug */
 #define VENUS_FEAT_KMS_COLOR_MGMT	(1U << 15) /* Hardware GAMMA_LUT / CTM / HDR / 10-bit */
+#define VENUS_FEAT_HDMI_AUDIO		(1U << 16) /* HDMI / DisplayPort digital audio bridge */
 
 /* Multi-Client Channel & BAR4 Aperture Constants */
 #define VENUS_MAX_CHANNELS		16U	/* ch 0 = KMS_REALTIME, 1..15 = clients */
@@ -202,6 +205,10 @@ enum venus_opcode {
 	VENUS_CMD_VIDEO_SESSION_DESTROY	= 0x0019,
 	VENUS_CMD_KMS_HOTPLUG_TEST	= 0x001A, /* Loopback-only TDD hotplug trigger */
 	VENUS_CMD_KMS_SET_COLOR		= 0x001B, /* Hardware GAMMA_LUT / CTM / HDR / 10-bit */
+	VENUS_CMD_AUDIO_QUERY		= 0x001C, /* Query HDMI/DP ALSA audio outputs */
+	VENUS_CMD_AUDIO_OPEN		= 0x001D, /* Open PCM playback stream */
+	VENUS_CMD_AUDIO_WRITE		= 0x001E, /* Write interleaved PCM frames */
+	VENUS_CMD_AUDIO_CLOSE		= 0x001F, /* Close PCM playback stream */
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -219,6 +226,9 @@ enum venus_opcode {
 	VENUS_RSP_VIDEO_QUERY_CAPS	= 0x8016,
 	VENUS_RSP_VIDEO_SESSION_CREATE	= 0x8017,
 	VENUS_RSP_VIDEO_DECODE		= 0x8018,
+	VENUS_RSP_AUDIO_QUERY		= 0x801C,
+	VENUS_RSP_AUDIO_OPEN		= 0x801D,
+	VENUS_RSP_AUDIO_WRITE		= 0x801E,
 
 	VENUS_EVT_FENCE_SIGNAL		= 0x9001,
 	VENUS_EVT_GUEST_SHUTDOWN	= 0x9002,

@@ -172,6 +172,24 @@ int venus_client_video_decode(struct venus_client *client,
 int venus_client_video_session_destroy(struct venus_client *client,
 	uint32_t session_id);
 
+/*
+ * HDMI / DisplayPort Digital Audio Bridge API (Guest ALSA -> Host media_server).
+ */
+int venus_client_audio_query(struct venus_client *client,
+	struct venus_rsp_audio_query *out_rsp);
+
+int venus_client_audio_open(struct venus_client *client,
+	const struct venus_cmd_audio_open *cmd,
+	struct venus_rsp_audio_open *out_rsp);
+
+int venus_client_audio_write(struct venus_client *client,
+	const struct venus_cmd_audio_write *cmd,
+	const void *pcm_data,
+	struct venus_rsp_audio_write *out_rsp);
+
+int venus_client_audio_close(struct venus_client *client,
+	uint32_t stream_id);
+
 #ifdef __cplusplus
 }
 #endif

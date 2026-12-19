@@ -2362,6 +2362,207 @@ test_phase3d_color_management_and_hdr(const char *guestd_path)
 }
 
 
+/*
+ * Test 20: Phase 3E — HDMI / DisplayPort Digital Audio Bridge & Security
+ *
+ * Verifies:
+ *   1. Guest advertises VENUS_FEAT_HDMI_AUDIO in HELLO server_features.
+ *   2. AUDIO_QUERY returns >= 1 device (virtual loopback device in loopback mode)
+ *      with valid sample rate mask and channel count.
+ *   3. AUDIO_OPEN opens a 48 kHz stereo F32_LE stream with valid period/buffer/latency.
+ *   4. AUDIO_WRITE streams 4800 frames (in 1024-frame chunks) + DRAIN cleanly.
+ *   5. Channel ownership & isolation:
+ *        - Second client AUDIO_OPEN returns VENUS_ERR_BUSY while stream is open.
+ *        - Second client AUDIO_WRITE / AUDIO_CLOSE on client 1's stream_id returns
+ *          VENUS_ERR_PERM.
+ *   6. Input validation & bounds:
+ *        - Bad device_id, bad sample_rate, bad channels, bad format, bad period_frames
+ *          rejected with VENUS_ERR_INVALID.
+ *        - Mismatched byte_length, unknown flags, oversize > VENUS_AUDIO_MAX_WRITE_BYTES
+ *          rejected with VENUS_ERR_INVALID.
+ *   7. Abrupt disconnect cleanup:
+ *        - Disconnecting client 1 without AUDIO_CLOSE automatically releases the stream
+ *          in venus_guestd so client 2 can immediately AUDIO_OPEN, stream, and close.
+ */
+static int
+test_phase3e_hdmi_audio_bridge_and_security(const char *guestd_path)
+{
+	printf("[Test 20] Phase 3E HDMI/DP digital audio bridge & security isolation...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t20_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd(guestd_path, sock, "32", NULL);
+	CHECK(pid > 0, "spawn venus_guestd");
+	if (pid <= 0)
+		return -1;
+
+	struct venus_client *c1 = NULL;
+	struct venus_client *c2 = NULL;
+	CHECK(venus_client_connect(sock, "audio_c1", &c1) == 0, "connect audio client 1");
+	CHECK(venus_client_connect(sock, "audio_c2", &c2) == 0, "connect audio client 2");
+	if (c1 == NULL || c2 == NULL) {
+		if (c1 != NULL) venus_client_disconnect(c1);
+		if (c2 != NULL) venus_client_disconnect(c2);
+		stop_guestd(pid, sock);
+		return -1;
+	}
+
+	const struct venus_rsp_hello *info = venus_client_info(c1);
+	CHECK(info != NULL && (info->server_features & VENUS_FEAT_HDMI_AUDIO) != 0,
+		"HELLO advertises VENUS_FEAT_HDMI_AUDIO");
+
+	struct venus_rsp_audio_query q;
+	memset(&q, 0, sizeof(q));
+	CHECK(venus_client_audio_query(c1, &q) == 0, "audio_query succeeds");
+	CHECK(q.device_count >= 1U && q.device_count <= VENUS_AUDIO_MAX_DEVICES,
+		"audio_query returns valid device_count");
+	CHECK(q.active_stream_id == 0U, "no active stream initially");
+	CHECK((q.devices[0].rates_mask & VENUS_AUDIO_RATE_48000) != 0,
+		"device 0 supports 48 kHz");
+
+	/* Input validation on AUDIO_OPEN */
+	struct venus_cmd_audio_open ocmd;
+	struct venus_rsp_audio_open orsp;
+	memset(&ocmd, 0, sizeof(ocmd));
+	ocmd.device_id = 99U;
+	ocmd.sample_rate = 48000U;
+	ocmd.channels = 2U;
+	ocmd.format = VENUS_AUDIO_FMT_F32_LE;
+	CHECK(venus_client_audio_open(c1, &ocmd, &orsp) == VENUS_ERR_INVALID,
+		"invalid device_id rejected");
+
+	ocmd.device_id = 0U;
+	ocmd.sample_rate = 12345U;
+	CHECK(venus_client_audio_open(c1, &ocmd, &orsp) == VENUS_ERR_INVALID,
+		"invalid sample_rate rejected");
+
+	ocmd.sample_rate = 48000U;
+	ocmd.channels = 5U;
+	CHECK(venus_client_audio_open(c1, &ocmd, &orsp) == VENUS_ERR_INVALID,
+		"invalid channel count rejected");
+
+	ocmd.channels = 2U;
+	ocmd.format = 99U;
+	CHECK(venus_client_audio_open(c1, &ocmd, &orsp) == VENUS_ERR_INVALID,
+		"invalid format rejected");
+
+	ocmd.format = VENUS_AUDIO_FMT_F32_LE;
+	ocmd.period_frames = 32U;
+	CHECK(venus_client_audio_open(c1, &ocmd, &orsp) == VENUS_ERR_INVALID,
+		"too-small period_frames rejected");
+
+	/* Valid AUDIO_OPEN on client 1 */
+	ocmd.period_frames = 512U;
+	memset(&orsp, 0, sizeof(orsp));
+	CHECK(venus_client_audio_open(c1, &ocmd, &orsp) == 0,
+		"valid 48kHz stereo F32_LE audio_open succeeds");
+	CHECK(orsp.stream_id != 0U, "assigned non-zero stream_id");
+	CHECK(orsp.period_frames >= 256U && orsp.buffer_frames >= orsp.period_frames,
+		"negotiated period & buffer sizes valid");
+	CHECK(orsp.latency_us > 0U, "reported latency_us > 0");
+	uint32_t sid1 = orsp.stream_id;
+
+	/* Second client cannot hijack stream or open concurrently */
+	CHECK(venus_client_audio_open(c2, &ocmd, &orsp) == VENUS_ERR_BUSY,
+		"second client audio_open returns VENUS_ERR_BUSY");
+
+	float pcm_chunk[1024 * 2];
+	for (size_t i = 0; i < 1024 * 2; i++)
+		pcm_chunk[i] = 0.25f;
+
+	struct venus_cmd_audio_write wcmd;
+	struct venus_rsp_audio_write wrsp;
+	memset(&wcmd, 0, sizeof(wcmd));
+	wcmd.stream_id = sid1;
+	wcmd.frames = 1024U;
+	wcmd.byte_length = sizeof(pcm_chunk);
+	CHECK(venus_client_audio_write(c2, &wcmd, pcm_chunk, &wrsp) == VENUS_ERR_PERM,
+		"second client audio_write on c1 stream returns VENUS_ERR_PERM");
+	CHECK(venus_client_audio_close(c2, sid1) == VENUS_ERR_PERM,
+		"second client audio_close on c1 stream returns VENUS_ERR_PERM");
+
+	/* Bounds & validation on AUDIO_WRITE */
+	wcmd.byte_length = sizeof(pcm_chunk) - 4U; /* mismatch frames*ch*bps */
+	CHECK(venus_client_audio_write(c1, &wcmd, pcm_chunk, &wrsp) == VENUS_ERR_INVALID,
+		"mismatched byte_length rejected");
+	wcmd.byte_length = sizeof(pcm_chunk);
+	wcmd.flags = 0x80U;
+	CHECK(venus_client_audio_write(c1, &wcmd, pcm_chunk, &wrsp) == VENUS_ERR_INVALID,
+		"unknown write flags rejected");
+	wcmd.flags = 0U;
+	wcmd.frames = 8192U;
+	wcmd.byte_length = VENUS_AUDIO_MAX_WRITE_BYTES + 16U;
+	CHECK(venus_client_audio_write(c1, &wcmd, pcm_chunk, &wrsp) == VENUS_ERR_INVALID,
+		"oversize audio_write rejected");
+
+	/* Valid streaming of 4800 frames (4 x 1024 + 704 + DRAIN) */
+	uint32_t total_written = 0;
+	for (int i = 0; i < 4; i++) {
+		memset(&wcmd, 0, sizeof(wcmd));
+		memset(&wrsp, 0, sizeof(wrsp));
+		wcmd.stream_id = sid1;
+		wcmd.frames = 1024U;
+		wcmd.byte_length = 1024U * 2U * sizeof(float);
+		CHECK(venus_client_audio_write(c1, &wcmd, pcm_chunk, &wrsp) == 0,
+			"audio_write 1024-frame chunk succeeds");
+		total_written += wrsp.frames_written;
+	}
+	memset(&wcmd, 0, sizeof(wcmd));
+	memset(&wrsp, 0, sizeof(wrsp));
+	wcmd.stream_id = sid1;
+	wcmd.frames = 704U;
+	wcmd.byte_length = 704U * 2U * sizeof(float);
+	wcmd.flags = VENUS_AUDIO_WRITE_FLAG_DRAIN;
+	CHECK(venus_client_audio_write(c1, &wcmd, pcm_chunk, &wrsp) == 0,
+		"final 704-frame DRAIN chunk succeeds");
+	total_written += wrsp.frames_written;
+	CHECK(total_written == 4800U, "4800 total frames written");
+
+	/* Abrupt disconnect of c1 WITHOUT calling audio_close must auto-release stream */
+	venus_client_disconnect(c1);
+	c1 = NULL;
+
+	/* Poll briefly (up to 500ms) for guestd to observe c1 disconnect & release stream */
+	int c2_rc = VENUS_ERR_BUSY;
+	for (int attempt = 0; attempt < 25; attempt++) {
+		memset(&orsp, 0, sizeof(orsp));
+		ocmd.device_id = 0U;
+		ocmd.sample_rate = 44100U;
+		ocmd.channels = 2U;
+		ocmd.format = VENUS_AUDIO_FMT_S16_LE;
+		ocmd.period_frames = 512U;
+		c2_rc = venus_client_audio_open(c2, &ocmd, &orsp);
+		if (c2_rc == 0)
+			break;
+		usleep(20000);
+	}
+	CHECK(c2_rc == 0 && orsp.stream_id != 0U && orsp.stream_id != sid1,
+		"abrupt c1 disconnect released stream for c2");
+	if (c2_rc == 0) {
+		int16_t s16_buf[512 * 2];
+		memset(s16_buf, 0, sizeof(s16_buf));
+		memset(&wcmd, 0, sizeof(wcmd));
+		memset(&wrsp, 0, sizeof(wrsp));
+		wcmd.stream_id = orsp.stream_id;
+		wcmd.frames = 512U;
+		wcmd.byte_length = sizeof(s16_buf);
+		CHECK(venus_client_audio_write(c2, &wcmd, s16_buf, &wrsp) == 0
+			&& wrsp.frames_written == 512U,
+			"c2 streams S16_LE cleanly");
+		CHECK(venus_client_audio_close(c2, orsp.stream_id) == 0,
+			"c2 audio_close succeeds");
+		CHECK(venus_client_audio_close(c2, orsp.stream_id) == VENUS_ERR_NOENT,
+			"double audio_close returns VENUS_ERR_NOENT");
+	}
+
+	venus_client_disconnect(c2);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Phase 3E HDMI/DP audio bridge, isolation & disconnect cleanup verified\n");
+	return 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -2398,6 +2599,7 @@ main(int argc, char **argv)
 		(void)test_kms_heartbeat_and_sigkill_crash_recovery(guestd_path);
 		(void)test_phase3c_suspend_resume_and_clamshell_dpms(guestd_path);
 		(void)test_phase3d_color_management_and_hdr(guestd_path);
+		(void)test_phase3e_hdmi_audio_bridge_and_security(guestd_path);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}

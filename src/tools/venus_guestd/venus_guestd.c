@@ -1057,11 +1057,13 @@ struct rvk_exec_state;
 struct rvk_img_entry;
 struct kms_state;
 struct guest_video_state;
+struct guest_audio_state;
 static bool guestd_video_token_in_use(struct guestd_state *g, uint32_t tok);
 static bool guestd_video_find_scanout(struct guestd_state *g, uint32_t scanout_token,
 	VkBuffer *out_buf, VkImage *out_img, uint32_t *out_w, uint32_t *out_h,
 	uint32_t *out_stride);
 static void guestd_video_cleanup_channel(struct guestd_state *g, uint32_t ch);
+static void guestd_audio_cleanup_channel(struct guestd_state *g, uint32_t ch);
 static bool guestd_shm_range_valid(const struct guestd_state *g, uint64_t offset, uint64_t len);
 static bool guestd_shm_range_valid_ch(const struct guestd_state *g, uint32_t ch, uint64_t offset, uint64_t len);
 static void guestd_push_g2h(struct guestd_state *g, const struct venus_msg_header *hdr,
@@ -1189,6 +1191,7 @@ struct guestd_state {
 	struct rvk_exec_state *rvk;
 	struct kms_state *kms;
 	struct guest_video_state *video;
+	struct guest_audio_state *audio;
 	struct guestd_kms_worker kms_worker;
 	int kms_wake_pipe[2];
 	pthread_mutex_t bar0_lock;
@@ -2775,6 +2778,7 @@ guestd_alloc_scanout_token(struct guestd_state *g)
 }
 
 #include "venus_guestd_video.h"
+#include "venus_guestd_audio.h"
 
 
 static struct guest_blob_entry *
@@ -3100,6 +3104,7 @@ guestd_cleanup_channel_resources(struct guestd_state *g, uint32_t ch)
 		return;
 
 	guestd_video_cleanup_channel(g, ch);
+	guestd_audio_cleanup_channel(g, ch);
 
 	for (size_t i = 0; i < GUESTD_MAX_BLOBS; i++) {
 		if (g->blobs[i].in_use && g->blobs[i].owner_ch == ch)
@@ -3176,7 +3181,7 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				| VENUS_FEAT_TIMELINE_FENCE | VENUS_FEAT_PRESENT_BLIT
 				| VENUS_FEAT_KMS_DISPLAY | VENUS_FEAT_SUSPEND_RESUME
 				| VENUS_FEAT_MULTI_CLIENT | VENUS_FEAT_KMS_HOTPLUG
-				| VENUS_FEAT_KMS_COLOR_MGMT;
+				| VENUS_FEAT_KMS_COLOR_MGMT | VENUS_FEAT_HDMI_AUDIO;
 
 			if (g->virgl.active)
 				rsp.server_features |= VENUS_FEAT_VIRGL_VENUS;
@@ -4033,6 +4038,22 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 
 		case VENUS_CMD_VIDEO_SESSION_DESTROY:
 			guestd_handle_video_session_destroy(g, req, payload);
+			break;
+
+		case VENUS_CMD_AUDIO_QUERY:
+			guestd_handle_audio_query(g, req);
+			break;
+
+		case VENUS_CMD_AUDIO_OPEN:
+			guestd_handle_audio_open(g, req, payload);
+			break;
+
+		case VENUS_CMD_AUDIO_WRITE:
+			guestd_handle_audio_write(g, req, payload);
+			break;
+
+		case VENUS_CMD_AUDIO_CLOSE:
+			guestd_handle_audio_close(g, req, payload);
 			break;
 
 		case VENUS_CMD_POWER_STATE:
@@ -5294,6 +5315,7 @@ main(int argc, char **argv)
 	guestd_kms_init(&g);
 	(void)guestd_init_vulkan(&g);
 	(void)guestd_video_init(&g);
+	guestd_audio_probe(&g);
 	(void)guestd_init_virgl(&g);
 
 	int rc;
@@ -5312,6 +5334,7 @@ main(int argc, char **argv)
 	run_event_loop(&g);
 
 	guestd_kms_worker_stop(&g);
+	guestd_audio_shutdown(&g);
 	guestd_video_shutdown(&g);
 	guestd_kms_destroy(&g);
 	for (uint32_t ch = 0; ch < VENUS_MAX_CHANNELS; ch++) {

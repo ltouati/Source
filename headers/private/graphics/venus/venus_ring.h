@@ -213,6 +213,8 @@ venus_from_errno(int err)
 		return VENUS_ERR_PERM;
 	if (err == ENOENT)
 		return VENUS_ERR_NOENT;
+	if (err == EBUSY)
+		return VENUS_ERR_BUSY;
 	if (err == EPIPE)
 		return VENUS_ERR_PIPE;
 	if (err == ENOSPC)

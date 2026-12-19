@@ -274,6 +274,94 @@ VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_kms_set_color)
 	== 24 + 72 + 32 + (256 * 8),
 	"venus_cmd_kms_set_color size mismatch");
 
+/* HDMI / DisplayPort Digital Audio Bridge (Guest ALSA <-> Host media_server) */
+#define VENUS_AUDIO_MAX_DEVICES		4U
+#define VENUS_AUDIO_MAX_WRITE_BYTES	32768U
+
+#define VENUS_AUDIO_FMT_S16_LE		1U
+#define VENUS_AUDIO_FMT_S32_LE		2U
+#define VENUS_AUDIO_FMT_F32_LE		3U
+
+#define VENUS_AUDIO_RATE_44100		(1U << 0)
+#define VENUS_AUDIO_RATE_48000		(1U << 1)
+#define VENUS_AUDIO_RATE_96000		(1U << 2)
+#define VENUS_AUDIO_RATE_192000		(1U << 3)
+
+#define VENUS_AUDIO_WRITE_FLAG_DRAIN	(1U << 0)
+#define VENUS_AUDIO_WRITE_FLAG_DROP	(1U << 1)
+#define VENUS_AUDIO_WRITE_VALID_FLAGS	0x03U
+
+struct venus_audio_device_info {
+	uint32_t device_id;		/* 0..VENUS_AUDIO_MAX_DEVICES-1 */
+	uint32_t alsa_card;		/* Linux ALSA card index */
+	uint32_t alsa_device;		/* Linux ALSA PCM device index */
+	uint32_t connected;		/* 1 if HDMI/DP monitor ELD present (or virtual) */
+	uint32_t max_channels;		/* 2..8 */
+	uint32_t rates_mask;		/* VENUS_AUDIO_RATE_* bitmask */
+	char name[48];			/* e.g. "HDMI/DP 0 (card0,dev3)" */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_audio_device_info) == 72,
+	"venus_audio_device_info size mismatch");
+
+struct venus_rsp_audio_query {
+	uint32_t device_count;
+	uint32_t active_stream_id;
+	uint32_t hw_audio_active;	/* 1 if real Linux ALSA PCM devices found */
+	uint32_t reserved;
+	struct venus_audio_device_info devices[VENUS_AUDIO_MAX_DEVICES];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_audio_query) == 16 + (4 * 72),
+	"venus_rsp_audio_query size mismatch");
+
+struct venus_cmd_audio_open {
+	uint32_t device_id;
+	uint32_t sample_rate;		/* 44100, 48000, 96000, 192000 */
+	uint32_t channels;		/* 2, 6, 8 */
+	uint32_t format;		/* VENUS_AUDIO_FMT_* */
+	uint32_t period_frames;		/* Desired period size (256..4096, 0 = default 512) */
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_audio_open) == 24,
+	"venus_cmd_audio_open size mismatch");
+
+struct venus_rsp_audio_open {
+	uint32_t stream_id;
+	uint32_t sample_rate;
+	uint32_t channels;
+	uint32_t format;
+	uint32_t period_frames;
+	uint32_t buffer_frames;
+	uint32_t latency_us;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_audio_open) == 32,
+	"venus_rsp_audio_open size mismatch");
+
+struct venus_cmd_audio_write {
+	uint32_t stream_id;
+	uint32_t frames;		/* Number of interleaved audio frames */
+	uint32_t byte_length;		/* Inline PCM bytes following this header */
+	uint32_t flags;			/* VENUS_AUDIO_WRITE_FLAG_* */
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_audio_write) == 16,
+	"venus_cmd_audio_write size mismatch");
+
+struct venus_rsp_audio_write {
+	uint32_t frames_written;
+	uint32_t delay_frames;
+	uint32_t xrun_count;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_audio_write) == 16,
+	"venus_rsp_audio_write size mismatch");
+
+struct venus_cmd_audio_close {
+	uint32_t stream_id;
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_audio_close) == 8,
+	"venus_cmd_audio_close size mismatch");
+
 #ifdef __cplusplus
 }
 #endif

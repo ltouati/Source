@@ -68,6 +68,7 @@ while [ "$SHUTDOWN_REQUESTED" -eq 0 ]; do
 		--mem "${MEM_MB:-768}" --shm "${SHM_MB:-256}" \
 		--watchdog-sec "$WATCHDOG_SEC"
 	[ -n "${PASSTHROUGH_BDF:-}" ] && set -- "$@" --passthrough "$PASSTHROUGH_BDF"
+	[ -n "${AUDIO_PASSTHROUGH_BDF:-}" ] && set -- "$@" --passthrough "$AUDIO_PASSTHROUGH_BDF"
 	[ -n "${IGD_HOST_ID:-}" ] && set -- "$@" --igd-host-id "$IGD_HOST_ID"
 	[ -n "${IGD_LPC_ID:-}" ] && set -- "$@" --igd-lpc-id "$IGD_LPC_ID"
 	[ -n "${CMDLINE:-}" ] && set -- "$@" --cmdline "$CMDLINE"
