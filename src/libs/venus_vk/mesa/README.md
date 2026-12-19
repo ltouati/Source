@@ -30,7 +30,7 @@ OpenGL 4.6 / BGLView apps (GLTeapot, SDL2, Blender, WebKit)
 
 ## Upstream Provenance
 
-- `Vulkan-Headers` / `Vulkan-Loader` 1.4.367: Apache-2.0 (with HaikuPorts Haiku `find_paths_etc` patches)
-- `libglvnd` 1.7.0: MIT (with HaikuPorts `HGL` `BGLView` guards)
-- `Mesa` 26.3.1 (`vulkan-drivers=virtio`, `gallium-drivers=zink,softpipe`, `platforms=haiku`, `llvm=disabled`): MIT
+- `Vulkan-Headers` / `Vulkan-Loader` 1.4.367: Apache-2.0 (packaged externally via HaikuPorts/ports)
+- `libglvnd` 1.7.0: MIT (packaged externally via HaikuPorts/ports)
+- `Mesa` 26.3.1 (`vulkan-drivers=virtio`, `gallium-drivers=zink,softpipe`, `platforms=haiku`, `llvm=disabled`): MIT (packaged externally via HaikuPorts/ports)
 - `vn_renderer_renku.c`: MIT (RenkuOS Contributors)
