@@ -1,0 +1,257 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors.
+ * All rights reserved.
+ *
+ * Hybrid Multi-GPU (PRIME Offload) & Battery-Aware dGPU Policy helper shared
+ * across gpu_microvm, venus_guestd, venus-gpu CLI, and Deskbar PowerStatus.
+ */
+#ifndef _RENKU_VENUS_HYBRID_POLICY_H_
+#define _RENKU_VENUS_HYBRID_POLICY_H_
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define VENUS_DGPU_CONF_DIR	"/boot/system/settings/venus"
+#define VENUS_DGPU_CONF_PATH	"/boot/system/settings/venus/dgpu.conf"
+#define VENUS_ACPI_AC_PATH	"/dev/power/acpi_ac/0"
+
+enum venus_dgpu_policy {
+	VENUS_DGPU_POLICY_AUTO		= 0,	/* AC only (default) */
+	VENUS_DGPU_POLICY_ALWAYS_ON	= 1,	/* Always activate dGPU */
+	VENUS_DGPU_POLICY_IGPU_ONLY	= 2,	/* Keep dGPU suspended (D3cold) */
+};
+
+enum venus_gpu_policy_action {
+	VENUS_GPU_POLICY_ACTION_QUERY	= 0,
+	VENUS_GPU_POLICY_ACTION_SET	= 1,
+};
+
+static inline bool
+venus_dgpu_policy_valid(uint32_t policy)
+{
+	return policy <= VENUS_DGPU_POLICY_IGPU_ONLY;
+}
+
+
+static inline const char *
+venus_dgpu_policy_name(enum venus_dgpu_policy policy)
+{
+	switch (policy) {
+		case VENUS_DGPU_POLICY_AUTO:
+			return "auto";
+		case VENUS_DGPU_POLICY_ALWAYS_ON:
+			return "on";
+		case VENUS_DGPU_POLICY_IGPU_ONLY:
+			return "off";
+		default:
+			return "auto";
+	}
+}
+
+
+static inline bool
+venus_dgpu_policy_parse(const char *str, enum venus_dgpu_policy *out)
+{
+	if (str == NULL || out == NULL)
+		return false;
+	if (strcmp(str, "auto") == 0 || strcmp(str, "ac") == 0
+		|| strcmp(str, "ac_only") == 0) {
+		*out = VENUS_DGPU_POLICY_AUTO;
+		return true;
+	}
+	if (strcmp(str, "on") == 0 || strcmp(str, "always") == 0
+		|| strcmp(str, "always_on") == 0 || strcmp(str, "dgpu") == 0) {
+		*out = VENUS_DGPU_POLICY_ALWAYS_ON;
+		return true;
+	}
+	if (strcmp(str, "off") == 0 || strcmp(str, "igpu") == 0
+		|| strcmp(str, "igpu_only") == 0) {
+		*out = VENUS_DGPU_POLICY_IGPU_ONLY;
+		return true;
+	}
+	return false;
+}
+
+
+/*
+ * Core battery-aware policy decision:
+ *   - No dGPU present -> false
+ *   - iGPU Only       -> false
+ *   - Always On       -> true
+ *   - Auto (AC only)  -> on_ac
+ */
+static inline bool
+venus_dgpu_should_enable(enum venus_dgpu_policy policy, bool on_ac,
+	bool has_dgpu)
+{
+	if (!has_dgpu)
+		return false;
+	switch (policy) {
+		case VENUS_DGPU_POLICY_ALWAYS_ON:
+			return true;
+		case VENUS_DGPU_POLICY_IGPU_ONLY:
+			return false;
+		case VENUS_DGPU_POLICY_AUTO:
+		default:
+			return on_ac;
+	}
+}
+
+
+/*
+ * Read persisted dGPU policy from path (symlink-safe, bounded).
+ * Absent or malformed settings fail safe to VENUS_DGPU_POLICY_AUTO (AC only).
+ */
+static inline enum venus_dgpu_policy
+venus_dgpu_read_policy_file(const char *path)
+{
+	if (path == NULL || path[0] == '\0')
+		path = VENUS_DGPU_CONF_PATH;
+
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return VENUS_DGPU_POLICY_AUTO;
+
+	struct stat st;
+	char buf[256];
+	ssize_t n = -1;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0
+		&& st.st_size < (off_t)sizeof(buf)) {
+		n = read(fd, buf, sizeof(buf) - 1);
+	}
+	close(fd);
+	if (n <= 0)
+		return VENUS_DGPU_POLICY_AUTO;
+	buf[n] = '\0';
+
+	enum venus_dgpu_policy result = VENUS_DGPU_POLICY_AUTO;
+	char *cursor = buf;
+	while (*cursor != '\0') {
+		char *line = cursor;
+		char *nl = strchr(cursor, '\n');
+		if (nl != NULL) {
+			*nl = '\0';
+			cursor = nl + 1;
+		} else {
+			cursor += strlen(cursor);
+		}
+		size_t len = strlen(line);
+		while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' '
+			|| line[len - 1] == '\t')) {
+			line[--len] = '\0';
+		}
+		if (strncmp(line, "MODE=", 5) == 0) {
+			enum venus_dgpu_policy parsed;
+			if (venus_dgpu_policy_parse(line + 5, &parsed))
+				result = parsed;
+		}
+	}
+	return result;
+}
+
+
+/*
+ * Atomically persist dGPU policy to path (creates parent directory if needed).
+ */
+static inline int
+venus_dgpu_write_policy_file(const char *path, enum venus_dgpu_policy policy)
+{
+	if (!venus_dgpu_policy_valid((uint32_t)policy))
+		return -EINVAL;
+	if (path == NULL || path[0] == '\0')
+		path = VENUS_DGPU_CONF_PATH;
+
+	const char *slash = strrchr(path, '/');
+	if (slash != NULL && slash > path) {
+		char dir[512];
+		size_t dlen = (size_t)(slash - path);
+		if (dlen >= sizeof(dir))
+			return -ENAMETOOLONG;
+		memcpy(dir, path, dlen);
+		dir[dlen] = '\0';
+		(void)mkdir(dir, 0755);
+	}
+
+	char tmp[544];
+	int tlen = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+	if (tlen <= 0 || (size_t)tlen >= sizeof(tmp))
+		return -ENAMETOOLONG;
+
+	(void)unlink(tmp);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+		0644);
+	if (fd < 0)
+		return -errno;
+
+	char content[128];
+	int clen = snprintf(content, sizeof(content),
+		"# RenkuOS Reverse Venus hybrid dGPU policy (auto|on|off)\n"
+		"MODE=%s\n", venus_dgpu_policy_name(policy));
+	if (clen <= 0 || (size_t)clen >= sizeof(content)) {
+		close(fd);
+		(void)unlink(tmp);
+		return -EINVAL;
+	}
+	ssize_t wn = write(fd, content, (size_t)clen);
+	int werr = (wn == (ssize_t)clen) ? 0 : (errno != 0 ? -errno : -EIO);
+	if (close(fd) != 0 && werr == 0)
+		werr = -errno;
+	if (werr != 0) {
+		(void)unlink(tmp);
+		return werr;
+	}
+	if (rename(tmp, path) != 0) {
+		int rerr = -errno;
+		(void)unlink(tmp);
+		return rerr;
+	}
+	return 0;
+}
+
+
+/*
+ * Query host ACPI AC-adapter status from dev_path (default /dev/power/acpi_ac/0).
+ * Returns true if on AC power or if no ACPI AC device exists (desktop/workstation).
+ */
+static inline bool
+venus_host_query_ac_online_at(const char *dev_path)
+{
+	if (dev_path == NULL || dev_path[0] == '\0')
+		dev_path = VENUS_ACPI_AC_PATH;
+
+	int fd = open(dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		/* No ACPI AC adapter (desktop / VM without battery): assume AC. */
+		return true;
+	}
+	uint8_t status = 1;
+	ssize_t n = read(fd, &status, sizeof(status));
+	close(fd);
+	if (n != (ssize_t)sizeof(status))
+		return true;
+	return status != 0;
+}
+
+
+static inline bool
+venus_host_query_ac_online(void)
+{
+	return venus_host_query_ac_online_at(VENUS_ACPI_AC_PATH);
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* _RENKU_VENUS_HYBRID_POLICY_H_ */

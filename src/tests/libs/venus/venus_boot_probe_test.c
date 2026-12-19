@@ -5,6 +5,8 @@
 
 #include "boot_probe.h"
 
+#include <graphics/venus/venus_hybrid_policy.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -228,12 +230,172 @@ test_guest_profile_layouts(void)
 }
 
 
+static void
+test_hybrid_topologies(void)
+{
+	struct microvm_pci_function intel = pci(0, 0, 2, 0, 0x8086, 0x0d26, 3, 0);
+	struct microvm_pci_function host = pci(0, 0, 0, 0, 0x8086, 0x0d04, 6, 0);
+	struct microvm_pci_function lpc = pci(0, 0, 0x1f, 0, 0x8086, 0x8c4b, 6, 1);
+	struct microvm_pci_function intel_hda = pci(0, 0, 3, 0, 0x8086, 0x0d0c, 4, 3);
+	struct microvm_pci_function nv_dgpu = pci(0, 1, 0, 0, 0x10de, 0x25a2, 3, 2);
+	struct microvm_pci_function nv_hda = pci(0, 1, 0, 1, 0x10de, 0x228e, 4, 3);
+	struct microvm_pci_function amd_dgpu = pci(0, 1, 0, 0, 0x1002, 0x73ff, 3, 0);
+	struct microvm_pci_function amd_apu = pci(0, 0, 1, 0, 0x1002, 0x164e, 3, 0);
+	struct microvm_pci_function amd_apu2 = pci(0, 2, 0, 0, 0x1002, 0x73df, 3, 0);
+
+	// 1. Intel iGPU + NVIDIA dGPU + both companion HDAs
+	struct microvm_probe_state state = {0};
+	struct microvm_hybrid_selection sel = {0};
+	microvm_probe_observe(&state, &host);
+	microvm_probe_observe(&state, &lpc);
+	microvm_probe_observe(&state, &intel);
+	microvm_probe_observe(&state, &intel_hda);
+	microvm_probe_observe(&state, &nv_dgpu);
+	microvm_probe_observe(&state, &nv_hda);
+	CHECK(microvm_probe_select(&state) == MICROVM_GPU_NONE);
+	CHECK(microvm_probe_select_hybrid(&state, &sel));
+	CHECK(sel.primary_profile == MICROVM_GPU_INTEL);
+	CHECK(sel.has_dgpu && sel.dgpu_profile == MICROVM_GPU_NVIDIA);
+	CHECK(sel.primary.device_id == 0x0d26 && sel.dgpu.device_id == 0x25a2);
+
+	struct microvm_pci_function audio = {0};
+	CHECK(microvm_probe_find_companion_audio_for(&state, &sel.primary,
+		sel.primary_profile, &audio));
+	CHECK(audio.device_id == 0x0d0c);
+	CHECK(microvm_probe_find_companion_audio_for(&state, &sel.dgpu,
+		sel.dgpu_profile, &audio));
+	CHECK(audio.device_id == 0x228e);
+
+	// 2. Intel iGPU + AMD dGPU
+	state = (struct microvm_probe_state){0};
+	microvm_probe_observe(&state, &host);
+	microvm_probe_observe(&state, &lpc);
+	microvm_probe_observe(&state, &amd_dgpu);
+	microvm_probe_observe(&state, &intel);
+	CHECK(microvm_probe_select_hybrid(&state, &sel));
+	CHECK(sel.primary_profile == MICROVM_GPU_INTEL);
+	CHECK(sel.has_dgpu && sel.dgpu_profile == MICROVM_GPU_AMD);
+
+	// 3. AMD APU iGPU (bus 0) + NVIDIA dGPU (bus 1)
+	state = (struct microvm_probe_state){0};
+	microvm_probe_observe(&state, &nv_dgpu);
+	microvm_probe_observe(&state, &amd_apu);
+	CHECK(microvm_probe_select_hybrid(&state, &sel));
+	CHECK(sel.primary_profile == MICROVM_GPU_AMD);
+	CHECK(sel.has_dgpu && sel.dgpu_profile == MICROVM_GPU_NVIDIA);
+
+	// 4. Intel hybrid missing host/LPC bridge -> rejected
+	state = (struct microvm_probe_state){0};
+	microvm_probe_observe(&state, &intel);
+	microvm_probe_observe(&state, &nv_dgpu);
+	CHECK(!microvm_probe_select_hybrid(&state, &sel));
+
+	// 5. 3 GPUs -> rejected
+	state = (struct microvm_probe_state){0};
+	microvm_probe_observe(&state, &host);
+	microvm_probe_observe(&state, &lpc);
+	microvm_probe_observe(&state, &intel);
+	microvm_probe_observe(&state, &nv_dgpu);
+	microvm_probe_observe(&state, &amd_apu2);
+	CHECK(!microvm_probe_select_hybrid(&state, &sel));
+
+	// 6. Ryzen APU on internal PCIe bus (VGA) + NVIDIA 3D controller -> hybrid
+	state = (struct microvm_probe_state){0};
+	microvm_probe_observe(&state, &nv_dgpu);
+	microvm_probe_observe(&state, &amd_apu2);
+	CHECK(microvm_probe_select_hybrid(&state, &sel));
+	CHECK(sel.primary_profile == MICROVM_GPU_AMD
+		&& sel.has_dgpu && sel.dgpu_profile == MICROVM_GPU_NVIDIA);
+
+	// 7. Two discrete desktop VGA cards on non-zero buses -> rejected
+	struct microvm_pci_function nv_vga = pci(0, 1, 0, 0, 0x10de, 0x2684, 3, 0);
+	state = (struct microvm_probe_state){0};
+	microvm_probe_observe(&state, &nv_vga);
+	microvm_probe_observe(&state, &amd_apu2);
+	CHECK(!microvm_probe_select_hybrid(&state, &sel));
+}
+
+
+static void
+test_hybrid_policy_and_ac(void)
+{
+	// Decision matrix: Auto (AC only), Always On, iGPU Only, no dGPU
+	CHECK(venus_dgpu_should_enable(VENUS_DGPU_POLICY_AUTO, true, true));
+	CHECK(!venus_dgpu_should_enable(VENUS_DGPU_POLICY_AUTO, false, true));
+	CHECK(!venus_dgpu_should_enable(VENUS_DGPU_POLICY_AUTO, true, false));
+	CHECK(venus_dgpu_should_enable(VENUS_DGPU_POLICY_ALWAYS_ON, false, true));
+	CHECK(!venus_dgpu_should_enable(VENUS_DGPU_POLICY_ALWAYS_ON, true, false));
+	CHECK(!venus_dgpu_should_enable(VENUS_DGPU_POLICY_IGPU_ONLY, true, true));
+	CHECK(!venus_dgpu_should_enable(VENUS_DGPU_POLICY_IGPU_ONLY, false, true));
+
+	enum venus_dgpu_policy parsed = VENUS_DGPU_POLICY_IGPU_ONLY;
+	CHECK(venus_dgpu_policy_parse("auto", &parsed) && parsed == VENUS_DGPU_POLICY_AUTO);
+	CHECK(venus_dgpu_policy_parse("on", &parsed) && parsed == VENUS_DGPU_POLICY_ALWAYS_ON);
+	CHECK(venus_dgpu_policy_parse("off", &parsed) && parsed == VENUS_DGPU_POLICY_IGPU_ONLY);
+	CHECK(!venus_dgpu_policy_parse("invalid", &parsed));
+	CHECK(strcmp(venus_dgpu_policy_name(VENUS_DGPU_POLICY_AUTO), "auto") == 0);
+	CHECK(strcmp(venus_dgpu_policy_name(VENUS_DGPU_POLICY_ALWAYS_ON), "on") == 0);
+	CHECK(strcmp(venus_dgpu_policy_name(VENUS_DGPU_POLICY_IGPU_ONLY), "off") == 0);
+
+	char root[] = "/tmp/venus_dgpu_test_XXXXXX";
+	CHECK(mkdtemp(root) != NULL);
+
+	char conf[256], linkp[256], ac_bat[256], ac_line[256], ac_missing[256];
+	snprintf(conf, sizeof(conf), "%s/dgpu.conf", root);
+	snprintf(linkp, sizeof(linkp), "%s/dgpu_link.conf", root);
+	snprintf(ac_bat, sizeof(ac_bat), "%s/ac_bat", root);
+	snprintf(ac_line, sizeof(ac_line), "%s/ac_line", root);
+	snprintf(ac_missing, sizeof(ac_missing), "%s/ac_missing", root);
+
+	// Absent file fails safe to AUTO (AC only)
+	CHECK(venus_dgpu_read_policy_file(conf) == VENUS_DGPU_POLICY_AUTO);
+
+	// Atomic write + read round-trips
+	CHECK(venus_dgpu_write_policy_file(conf, VENUS_DGPU_POLICY_ALWAYS_ON) == 0);
+	CHECK(venus_dgpu_read_policy_file(conf) == VENUS_DGPU_POLICY_ALWAYS_ON);
+	CHECK(venus_dgpu_write_policy_file(conf, VENUS_DGPU_POLICY_IGPU_ONLY) == 0);
+	CHECK(venus_dgpu_read_policy_file(conf) == VENUS_DGPU_POLICY_IGPU_ONLY);
+	CHECK(venus_dgpu_write_policy_file(conf, VENUS_DGPU_POLICY_AUTO) == 0);
+	CHECK(venus_dgpu_read_policy_file(conf) == VENUS_DGPU_POLICY_AUTO);
+	CHECK(venus_dgpu_write_policy_file(conf, (enum venus_dgpu_policy)99) == -EINVAL);
+
+	// Symlink config file must be rejected (O_NOFOLLOW -> fails safe to AUTO)
+	CHECK(venus_dgpu_write_policy_file(conf, VENUS_DGPU_POLICY_ALWAYS_ON) == 0);
+	CHECK(symlink(conf, linkp) == 0);
+	CHECK(venus_dgpu_read_policy_file(linkp) == VENUS_DGPU_POLICY_AUTO);
+
+	// Synthetic ACPI AC device probe: 0=battery, 1=online, absent=online
+	int fd = open(ac_bat, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	CHECK(fd >= 0);
+	uint8_t zero = 0;
+	CHECK(write(fd, &zero, 1) == 1);
+	close(fd);
+	fd = open(ac_line, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	CHECK(fd >= 0);
+	uint8_t one = 1;
+	CHECK(write(fd, &one, 1) == 1);
+	close(fd);
+
+	CHECK(!venus_host_query_ac_online_at(ac_bat));
+	CHECK(venus_host_query_ac_online_at(ac_line));
+	CHECK(venus_host_query_ac_online_at(ac_missing));
+
+	CHECK(unlink(linkp) == 0);
+	CHECK(unlink(conf) == 0);
+	CHECK(unlink(ac_bat) == 0);
+	CHECK(unlink(ac_line) == 0);
+	CHECK(rmdir(root) == 0);
+}
+
+
 int
 main(void)
 {
 	test_intel_bridge_pair();
 	test_discrete_and_unsupported();
 	test_guest_profile_layouts();
-	puts("PASS: single-GPU boot selection, companion HDA, modular/legacy profiles, and unsupported topologies");
+	test_hybrid_topologies();
+	test_hybrid_policy_and_ac();
+	puts("PASS: single-GPU & hybrid boot selection, companion HDA, modular/legacy profiles, and battery-aware dGPU policy");
 	return 0;
 }

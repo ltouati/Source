@@ -1,0 +1,119 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 RenkuOS Contributors
+# All rights reserved.
+#
+# Hybrid Multi-GPU (PRIME Offload) & Battery-Aware dGPU toggle CLI for
+# RenkuOS Reverse Venus. Persists /boot/system/settings/venus/dgpu.conf
+# atomically; gpu_microvm polls dgpu.conf and /dev/power/acpi_ac/0 live and
+# routes VENUS_CMD_GPU_POLICY updates to venus_guestd without restarting.
+
+set -e
+
+CONF_DIR="/boot/system/settings/venus"
+CONF="${VENUS_DGPU_CONF:-$CONF_DIR/dgpu.conf}"
+AC_DEV="${VENUS_ACPI_AC_DEV:-/dev/power/acpi_ac/0}"
+
+usage() {
+	cat <<'EOF'
+Usage: venus-gpu <command>
+Commands:
+  status        Show current dGPU policy, AC adapter status, and effective mode
+  auto          Enable dGPU only on AC power; suspend to D3cold on battery (default)
+  on            Always enable dGPU (even on battery)
+  off           iGPU only; keep dGPU suspended in D3cold
+  reset         Remove dgpu.conf and revert to default (auto)
+EOF
+}
+
+MODE="auto"
+
+load_conf() {
+	if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then
+		while IFS='=' read -r k v; do
+			case "$k" in
+				MODE)
+					case "$v" in
+						auto|on|off) MODE="$v" ;;
+					esac
+					;;
+			esac
+		done < "$CONF"
+	fi
+}
+
+save_conf() {
+	mkdir -p "$(dirname "$CONF")"
+	TMP="${CONF}.tmp.$$"
+	rm -f "$TMP"
+	(
+		umask 022
+		set -C
+		{
+			echo "# RenkuOS Reverse Venus hybrid dGPU policy (auto|on|off)"
+			echo "MODE=$MODE"
+		} > "$TMP"
+	)
+	mv -f "$TMP" "$CONF"
+}
+
+query_ac() {
+	if [ ! -e "$AC_DEV" ]; then
+		echo "online"
+		return
+	fi
+	val="$(od -An -tu1 -N1 "$AC_DEV" 2>/dev/null | tr -d ' \t\n\r')"
+	if [ "$val" = "0" ]; then
+		echo "battery"
+	else
+		echo "online"
+	fi
+}
+
+CMD="${1:-status}"
+load_conf
+
+case "$CMD" in
+	status)
+		AC="$(query_ac)"
+		EFF="inactive"
+		case "$MODE" in
+			on) EFF="active" ;;
+			off) EFF="inactive" ;;
+			auto)
+				if [ "$AC" = "online" ]; then
+					EFF="active"
+				else
+					EFF="inactive"
+				fi
+				;;
+		esac
+		echo "MODE=${MODE} AC=${AC} DGPU_TARGET=${EFF}"
+		;;
+	auto|ac|ac_only)
+		MODE="auto"
+		save_conf
+		echo "venus-gpu: set MODE=auto (dGPU active on AC only)"
+		;;
+	on|always|always_on|dgpu)
+		MODE="on"
+		save_conf
+		echo "venus-gpu: set MODE=on (dGPU always active)"
+		;;
+	off|igpu|igpu_only)
+		MODE="off"
+		save_conf
+		echo "venus-gpu: set MODE=off (iGPU only; dGPU suspended)"
+		;;
+	reset)
+		rm -f "$CONF"
+		echo "venus-gpu: reset to default MODE=auto (AC only)"
+		;;
+	-h|--help|help)
+		usage
+		;;
+	*)
+		usage >&2
+		exit 1
+		;;
+esac

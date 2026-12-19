@@ -190,6 +190,13 @@ int venus_client_audio_write(struct venus_client *client,
 int venus_client_audio_close(struct venus_client *client,
 	uint32_t stream_id);
 
+/*
+ * Hybrid Multi-GPU PRIME Offload & Battery-Aware dGPU Policy API.
+ */
+int venus_client_gpu_policy(struct venus_client *client,
+	const struct venus_cmd_gpu_policy *cmd,
+	struct venus_rsp_gpu_policy *out_rsp);
+
 #ifdef __cplusplus
 }
 #endif

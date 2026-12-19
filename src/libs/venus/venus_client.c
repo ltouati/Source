@@ -1564,6 +1564,45 @@ venus_client_power_state(struct venus_client *c, uint32_t command,
 }
 
 
+int
+venus_client_gpu_policy(struct venus_client *c,
+	const struct venus_cmd_gpu_policy *cmd,
+	struct venus_rsp_gpu_policy *out_rsp)
+{
+	struct venus_msg_header hdr;
+	struct venus_rsp_gpu_policy rsp;
+	uint32_t rsp_len = 0;
+	int rc;
+
+	if (c == NULL || cmd == NULL)
+		return VENUS_ERR_INVALID;
+
+	venus_client_lock(c);
+	memset(&hdr, 0, sizeof(hdr));
+	memset(&rsp, 0, sizeof(rsp));
+	hdr.opcode = VENUS_CMD_GPU_POLICY;
+	hdr.flags = VENUS_MSG_FLAG_SYNC;
+	hdr.request_id = venus_alloc_request_id(c);
+
+	rc = venus_push_h2g_blocking(c, &hdr, cmd, sizeof(*cmd), NULL, 0,
+		VENUS_DEFAULT_TIMEOUT_MS);
+	if (rc == 0) {
+		rc = venus_wait_reply_locked(c, hdr.request_id,
+			VENUS_RSP_GPU_POLICY, &rsp, sizeof(rsp), &rsp_len,
+			VENUS_DEFAULT_TIMEOUT_MS);
+		if (rc == 0 && rsp_len < sizeof(rsp))
+			rc = VENUS_ERR_PROTO;
+	}
+	if (rc == 0 && out_rsp != NULL) {
+		rsp.igpu_name[sizeof(rsp.igpu_name) - 1] = '\0';
+		rsp.dgpu_name[sizeof(rsp.dgpu_name) - 1] = '\0';
+		*out_rsp = rsp;
+	}
+	venus_client_unlock(c);
+	return rc;
+}
+
+
 uint64_t
 venus_client_kms_hotplug_seq(const struct venus_client *c)
 {

@@ -7,6 +7,7 @@
 #include "boot_probe.h"
 #include "vmm_nvmm.h"
 
+#include <graphics/venus/venus_hybrid_policy.h>
 #include <graphics/venus/venus_protocol.h>
 #include <graphics/venus/venus_safemode.h>
 
@@ -42,16 +43,30 @@ resolve_auto_config(struct microvm_config* cfg, bool ram_explicit,
 		return false;
 	}
 
-	enum microvm_gpu_profile profile = microvm_probe_select(&probe);
-	const char* vendor = microvm_profile_name(profile);
-	if (vendor == NULL) {
+	struct microvm_hybrid_selection sel;
+	if (!microvm_probe_select_hybrid(&probe, &sel)) {
 		if (log_reason)
-			fprintf(stderr, "gpu_microvm: auto-probe: no supported single-GPU candidate\n");
+			fprintf(stderr, "gpu_microvm: auto-probe: no supported GPU topology\n");
 		return false;
 	}
 
+	const char* vendor = microvm_profile_name(sel.primary_profile);
+	if (vendor == NULL)
+		return false;
+
 	bool is_modular = false;
-	if (!microvm_guest_profile_resolve_in(MICROVM_GUEST_DIR, vendor,
+	bool attach_dgpu = false;
+	const char* resolved_profile = vendor;
+
+	// If both an iGPU and dGPU are present, pass both into the unified hybrid
+	// microVM when a hybrid guest image is installed and the dGPU passes NVMM
+	// IOMMU preflight. Otherwise fall back cleanly to iGPU-only mode.
+	if (sel.has_dgpu && microvm_guest_profile_resolve_in(MICROVM_GUEST_DIR,
+			"hybrid", kernel_path, kernel_cap, initrd_path, initrd_cap,
+			&is_modular) && microvm_probe_pci_eligible(&sel.dgpu.address)) {
+		attach_dgpu = true;
+		resolved_profile = "hybrid";
+	} else if (!microvm_guest_profile_resolve_in(MICROVM_GUEST_DIR, vendor,
 			kernel_path, kernel_cap, initrd_path, initrd_cap, &is_modular)) {
 		if (log_reason) {
 			fprintf(stderr, "gpu_microvm: auto-probe: guest image for '%s' not installed\n",
@@ -60,12 +75,12 @@ resolve_auto_config(struct microvm_config* cfg, bool ram_explicit,
 		return false;
 	}
 
-	if (!microvm_probe_pci_eligible(&probe.display.address)) {
+	if (!microvm_probe_pci_eligible(&sel.primary.address)) {
 		if (log_reason) {
 			fprintf(stderr,
 				"gpu_microvm: auto-probe: GPU %02x:%02x.%u failed NVMM IOMMU preflight\n",
-				probe.display.address.bus, probe.display.address.dev,
-				probe.display.address.func);
+				sel.primary.address.bus, sel.primary.address.dev,
+				sel.primary.address.func);
 		}
 		return false;
 	}
@@ -80,19 +95,30 @@ resolve_auto_config(struct microvm_config* cfg, bool ram_explicit,
 	if (!shm_explicit)
 		cfg->shm_size = MICROVM_AUTO_DEFAULT_SHM_MB * 1024ULL * 1024ULL;
 	if (cfg->cmdline == NULL)
-		cfg->cmdline = microvm_profile_default_cmdline(profile);
+		cfg->cmdline = microvm_profile_default_cmdline(sel.primary_profile);
 
-	cfg->pt_devs[0] = probe.display.address;
+	cfg->pt_devs[0] = sel.primary.address;
 	cfg->pt_count = 1;
 
-	struct microvm_pci_function hda;
-	if (microvm_probe_find_companion_audio(&probe, profile, &hda)
-		&& microvm_probe_pci_eligible(&hda.address)) {
-		cfg->pt_devs[1] = hda.address;
-		cfg->pt_count = 2;
+	if (attach_dgpu && cfg->pt_count < MICROVM_MAX_PT_DEVICES) {
+		cfg->pt_devs[cfg->pt_count++] = sel.dgpu.address;
 	}
 
-	if (profile == MICROVM_GPU_INTEL) {
+	struct microvm_pci_function hda;
+	if (cfg->pt_count < MICROVM_MAX_PT_DEVICES
+		&& microvm_probe_find_companion_audio_for(&probe, &sel.primary,
+			sel.primary_profile, &hda)
+		&& microvm_probe_pci_eligible(&hda.address)) {
+		cfg->pt_devs[cfg->pt_count++] = hda.address;
+	}
+	if (attach_dgpu && cfg->pt_count < MICROVM_MAX_PT_DEVICES
+		&& microvm_probe_find_companion_audio_for(&probe, &sel.dgpu,
+			sel.dgpu_profile, &hda)
+		&& microvm_probe_pci_eligible(&hda.address)) {
+		cfg->pt_devs[cfg->pt_count++] = hda.address;
+	}
+
+	if (sel.primary_profile == MICROVM_GPU_INTEL) {
 		cfg->has_igd_host_id = true;
 		cfg->igd_host_vid = 0x8086;
 		cfg->igd_host_did = probe.intel_host_id;
@@ -102,15 +128,27 @@ resolve_auto_config(struct microvm_config* cfg, bool ram_explicit,
 	}
 
 	if (log_reason) {
+		enum venus_dgpu_policy dgpu_pol = venus_dgpu_read_policy_file(
+			VENUS_DGPU_CONF_PATH);
+		bool on_ac = venus_host_query_ac_online();
 		fprintf(stderr,
 			"gpu_microvm: auto-probe selected %s (%s) GPU %02x:%02x.%u",
-			vendor, is_modular ? "modular" : "legacy",
-			probe.display.address.bus, probe.display.address.dev,
-			probe.display.address.func);
-		if (cfg->pt_count == 2) {
+			resolved_profile, is_modular ? "modular" : "legacy",
+			sel.primary.address.bus, sel.primary.address.dev,
+			sel.primary.address.func);
+		if (attach_dgpu) {
+			fprintf(stderr, " + dGPU %02x:%02x.%u (policy=%s, AC=%s, active=%s)",
+				sel.dgpu.address.bus, sel.dgpu.address.dev,
+				sel.dgpu.address.func,
+				venus_dgpu_policy_name(dgpu_pol),
+				on_ac ? "online" : "battery",
+				venus_dgpu_should_enable(dgpu_pol, on_ac, true)
+					? "yes" : "D3cold");
+		}
+		for (uint32_t i = attach_dgpu ? 2U : 1U; i < cfg->pt_count; i++) {
 			fprintf(stderr, " + HDA %02x:%02x.%u",
-				cfg->pt_devs[1].bus, cfg->pt_devs[1].dev,
-				cfg->pt_devs[1].func);
+				cfg->pt_devs[i].bus, cfg->pt_devs[i].dev,
+				cfg->pt_devs[i].func);
 		}
 		fprintf(stderr, "\n");
 	}
@@ -136,16 +174,21 @@ print_boot_probe(void)
 	printf("PCI display controllers: %u; NVMM IOMMU: %s\n",
 		probe.display_count, iommu_text);
 
-	if (probe.display_count == 1) {
-		const struct microvm_pci_function* gpu = &probe.display;
+	for (unsigned int i = 0; i < probe.display_count
+		&& i < MICROVM_PROBE_MAX_DISPLAYS; i++) {
+		const struct microvm_pci_function* gpu = &probe.displays[i];
 		printf("Display %04x:%02x:%02x.%u (%04x:%04x)\n",
 			gpu->address.segment, gpu->address.bus, gpu->address.dev,
 			gpu->address.func, gpu->vendor_id, gpu->device_id);
 	}
 
 	// Report a candidate independently of IOMMU availability.
-	enum microvm_gpu_profile profile = microvm_probe_select(&probe);
-	const char* vendor = microvm_profile_name(profile);
+	struct microvm_hybrid_selection sel;
+	if (!microvm_probe_select_hybrid(&probe, &sel)) {
+		puts("No supported single-GPU candidate");
+		return false;
+	}
+	const char* vendor = microvm_profile_name(sel.primary_profile);
 	if (vendor == NULL) {
 		puts("No supported single-GPU candidate");
 		return false;
@@ -154,21 +197,42 @@ print_boot_probe(void)
 	char kernel_path[512];
 	char initrd_path[512];
 	bool is_modular = false;
-	bool matched = microvm_guest_profile_resolve_in(MICROVM_GUEST_DIR, vendor,
-		kernel_path, sizeof(kernel_path), initrd_path, sizeof(initrd_path),
-		&is_modular);
+	bool matched = false;
+	if (sel.has_dgpu) {
+		matched = microvm_guest_profile_resolve_in(MICROVM_GUEST_DIR, "hybrid",
+			kernel_path, sizeof(kernel_path), initrd_path, sizeof(initrd_path),
+			&is_modular);
+	}
+	if (!matched) {
+		matched = microvm_guest_profile_resolve_in(MICROVM_GUEST_DIR, vendor,
+			kernel_path, sizeof(kernel_path), initrd_path, sizeof(initrd_path),
+			&is_modular);
+	}
 	printf("GPU profile: %s; guest vendor marker: %s\n", vendor,
 		matched ? "matched" : "not matched");
 	if (matched) {
 		printf("Guest image layout: %s (%s)\n",
 			is_modular ? "modular" : "legacy", kernel_path);
 	}
-	if (profile == MICROVM_GPU_INTEL) {
+	if (sel.has_dgpu) {
+		enum venus_dgpu_policy pol = venus_dgpu_read_policy_file(
+			VENUS_DGPU_CONF_PATH);
+		bool on_ac = venus_host_query_ac_online();
+		printf("Hybrid dGPU: %04x:%02x:%02x.%u (%04x:%04x, %s); policy: %s; power: %s\n",
+			sel.dgpu.address.segment, sel.dgpu.address.bus,
+			sel.dgpu.address.dev, sel.dgpu.address.func,
+			sel.dgpu.vendor_id, sel.dgpu.device_id,
+			microvm_profile_name(sel.dgpu_profile),
+			venus_dgpu_policy_name(pol),
+			on_ac ? "AC" : "battery");
+	}
+	if (sel.primary_profile == MICROVM_GPU_INTEL) {
 		printf("Intel bridges: host 8086:%04x, LPC 8086:%04x\n",
 			probe.intel_host_id, probe.intel_lpc_id);
 	}
 	struct microvm_pci_function hda;
-	if (microvm_probe_find_companion_audio(&probe, profile, &hda)) {
+	if (microvm_probe_find_companion_audio_for(&probe, &sel.primary,
+			sel.primary_profile, &hda)) {
 		printf("Companion HDMI/DP HDA: %04x:%02x:%02x.%u (%04x:%04x)\n",
 			hda.address.segment, hda.address.bus, hda.address.dev,
 			hda.address.func, hda.vendor_id, hda.device_id);

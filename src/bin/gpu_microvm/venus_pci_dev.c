@@ -661,13 +661,16 @@ venus_handle_attach_req(struct venus_pci_dev *dev, int idx, int cfd,
 			(void)venus_send_attach_rsp(cfd, &rsp, -1);
 			return;
 		}
-		if (dev->kms_owner_idx < 0) {
-			want_ch0 = true;
-			granted_flags = VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED;
-		} else if (peer_pid == (uint32_t)getpid()) {
-			/* Internal gpu_microvm power thread gets an isolated privileged slot */
+		if (peer_pid == (uint32_t)getpid()) {
+			/*
+			 * Internal gpu_microvm power/policy thread always uses an isolated
+			 * privileged BAR4 slot so it never races with app_server for ch0.
+			 */
 			want_ch0 = false;
 			granted_flags = VENUS_CHAN_FLAG_PRIVILEGED;
+		} else if (dev->kms_owner_idx < 0) {
+			want_ch0 = true;
+			granted_flags = VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED;
 		} else {
 			pthread_mutex_unlock(&dev->lock);
 			rsp.status = VENUS_ERR_PERM;

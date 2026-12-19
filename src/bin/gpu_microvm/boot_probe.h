@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #define MICROVM_GUEST_DIR "/boot/system/data/venus"
+#define MICROVM_PROBE_MAX_DISPLAYS 4U
 #define MICROVM_PROBE_MAX_HDA 8U
 
 struct microvm_pci_function {
@@ -28,6 +29,7 @@ struct microvm_pci_function {
 struct microvm_probe_state {
 	unsigned int display_count;
 	struct microvm_pci_function display;
+	struct microvm_pci_function displays[MICROVM_PROBE_MAX_DISPLAYS];
 	unsigned int hda_count;
 	struct microvm_pci_function hda[MICROVM_PROBE_MAX_HDA];
 	uint16_t intel_host_id;
@@ -39,6 +41,14 @@ enum microvm_gpu_profile {
 	MICROVM_GPU_INTEL,
 	MICROVM_GPU_AMD,
 	MICROVM_GPU_NVIDIA,
+};
+
+struct microvm_hybrid_selection {
+	enum microvm_gpu_profile primary_profile;
+	enum microvm_gpu_profile dgpu_profile;
+	struct microvm_pci_function primary;
+	struct microvm_pci_function dgpu;
+	bool has_dgpu;
 };
 
 static inline bool
@@ -53,8 +63,11 @@ microvm_probe_observe(struct microvm_probe_state* state,
 	const struct microvm_pci_function* function)
 {
 	if (function->base_class == 0x03) {
-		if (state->display_count++ == 0)
+		if (state->display_count == 0)
 			state->display = *function;
+		if (state->display_count < MICROVM_PROBE_MAX_DISPLAYS)
+			state->displays[state->display_count] = *function;
+		state->display_count++;
 		return;
 	}
 
@@ -85,13 +98,13 @@ microvm_probe_observe(struct microvm_probe_state* state,
 
 
 static inline enum microvm_gpu_profile
-microvm_probe_select(const struct microvm_probe_state* state)
+microvm_classify_gpu_function(const struct microvm_probe_state* state,
+	const struct microvm_pci_function* gpu)
 {
-	const struct microvm_pci_function* gpu = &state->display;
-	if (state->display_count != 1 || gpu->address.segment != 0
-		|| gpu->address.dev >= 32 || gpu->address.func >= 8
-		|| !microvm_id_valid(gpu->device_id)
-		|| (gpu->sub_class != 0 && gpu->sub_class != 2 && gpu->sub_class != 0x80)) {
+	if (gpu->address.segment != 0 || gpu->address.dev >= 32
+		|| gpu->address.func >= 8 || !microvm_id_valid(gpu->device_id)
+		|| (gpu->sub_class != 0 && gpu->sub_class != 2
+			&& gpu->sub_class != 0x80)) {
 		return MICROVM_GPU_NONE;
 	}
 
@@ -112,14 +125,105 @@ microvm_probe_select(const struct microvm_probe_state* state)
 }
 
 
-static inline bool
-microvm_probe_find_companion_audio(const struct microvm_probe_state* state,
-	enum microvm_gpu_profile profile, struct microvm_pci_function* out)
+static inline enum microvm_gpu_profile
+microvm_probe_select(const struct microvm_probe_state* state)
 {
-	if (profile == MICROVM_GPU_NONE)
+	if (state->display_count != 1)
+		return MICROVM_GPU_NONE;
+	return microvm_classify_gpu_function(state, &state->display);
+}
+
+
+/*
+ * Select either a single GPU or a hybrid iGPU + dGPU pair (Intel/AMD iGPU
+ * paired with a discrete AMD or NVIDIA GPU for Linux PRIME offload).
+ */
+static inline bool
+microvm_probe_select_hybrid(const struct microvm_probe_state* state,
+	struct microvm_hybrid_selection* out)
+{
+	if (state == NULL || out == NULL)
+		return false;
+	memset(out, 0, sizeof(*out));
+
+	if (state->display_count == 1) {
+		enum microvm_gpu_profile p = microvm_probe_select(state);
+		if (p == MICROVM_GPU_NONE)
+			return false;
+		out->primary_profile = p;
+		out->primary = state->display;
+		out->has_dgpu = false;
+		return true;
+	}
+
+	if (state->display_count != 2)
 		return false;
 
-	const struct microvm_pci_function* gpu = &state->display;
+	const struct microvm_pci_function* g0 = &state->displays[0];
+	const struct microvm_pci_function* g1 = &state->displays[1];
+	enum microvm_gpu_profile p0 = microvm_classify_gpu_function(state, g0);
+	enum microvm_gpu_profile p1 = microvm_classify_gpu_function(state, g1);
+	if (p0 == MICROVM_GPU_NONE || p1 == MICROVM_GPU_NONE)
+		return false;
+
+	// Case 1: Intel IGD (00:02.0) + discrete AMD/NVIDIA dGPU.
+	if (p0 == MICROVM_GPU_INTEL && (p1 == MICROVM_GPU_AMD || p1 == MICROVM_GPU_NVIDIA)) {
+		out->primary_profile = p0;
+		out->primary = *g0;
+		out->dgpu_profile = p1;
+		out->dgpu = *g1;
+		out->has_dgpu = true;
+		return true;
+	}
+	if (p1 == MICROVM_GPU_INTEL && (p0 == MICROVM_GPU_AMD || p0 == MICROVM_GPU_NVIDIA)) {
+		out->primary_profile = p1;
+		out->primary = *g1;
+		out->dgpu_profile = p0;
+		out->dgpu = *g0;
+		out->has_dgpu = true;
+		return true;
+	}
+
+	// Case 2: AMD APU iGPU + discrete AMD/NVIDIA dGPU.
+	// An AMD GPU is treated as an APU iGPU either when it sits on bus 0
+	// (root-complex APU) or when the paired discrete GPU is a render-only
+	// PCI 3D controller (sub_class == 2, standard on Ryzen+NVIDIA/AMD laptops).
+	// Two discrete VGA cards on non-zero buses are rejected as ambiguous.
+	bool g0_igpu = (p0 == MICROVM_GPU_AMD && g0->sub_class != 2
+		&& (g0->address.bus == 0 || g1->sub_class == 2));
+	bool g1_igpu = (p1 == MICROVM_GPU_AMD && g1->sub_class != 2
+		&& (g1->address.bus == 0 || g0->sub_class == 2));
+	if (g0_igpu && (p1 == MICROVM_GPU_NVIDIA
+			|| (p1 == MICROVM_GPU_AMD && g1->address.bus != g0->address.bus))) {
+		out->primary_profile = p0;
+		out->primary = *g0;
+		out->dgpu_profile = p1;
+		out->dgpu = *g1;
+		out->has_dgpu = true;
+		return true;
+	}
+	if (g1_igpu && (p0 == MICROVM_GPU_NVIDIA
+			|| (p0 == MICROVM_GPU_AMD && g0->address.bus != g1->address.bus))) {
+		out->primary_profile = p1;
+		out->primary = *g1;
+		out->dgpu_profile = p0;
+		out->dgpu = *g0;
+		out->has_dgpu = true;
+		return true;
+	}
+
+	return false;
+}
+
+
+static inline bool
+microvm_probe_find_companion_audio_for(const struct microvm_probe_state* state,
+	const struct microvm_pci_function* gpu, enum microvm_gpu_profile profile,
+	struct microvm_pci_function* out)
+{
+	if (gpu == NULL || profile == MICROVM_GPU_NONE)
+		return false;
+
 	for (unsigned int i = 0; i < state->hda_count; i++) {
 		const struct microvm_pci_function* hda = &state->hda[i];
 		if (hda->address.segment != gpu->address.segment
@@ -142,6 +246,15 @@ microvm_probe_find_companion_audio(const struct microvm_probe_state* state,
 		}
 	}
 	return false;
+}
+
+
+static inline bool
+microvm_probe_find_companion_audio(const struct microvm_probe_state* state,
+	enum microvm_gpu_profile profile, struct microvm_pci_function* out)
+{
+	return microvm_probe_find_companion_audio_for(state, &state->display,
+		profile, out);
 }
 
 

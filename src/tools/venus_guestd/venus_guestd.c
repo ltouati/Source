@@ -31,6 +31,7 @@
 #include <graphics/venus/venus_protocol.h>
 #include <graphics/venus/venus_ring.h>
 #include <graphics/venus/venus_kms_wire.h>
+#include <graphics/venus/venus_hybrid_policy.h>
 
 /* -------------------------------------------------------------------------- */
 /* Minimal ABI-exact Vulkan 1.0/1.3 definitions for dlopen("libvulkan.so.1")  */
@@ -1201,7 +1202,24 @@ struct guestd_state {
 	struct guest_ctx_entry contexts[GUESTD_MAX_CONTEXTS];
 	struct guest_blob_entry blobs[GUESTD_MAX_BLOBS];
 	uint64_t highest_completed_fence;
+
+	/* Hybrid Multi-GPU PRIME Offload & Battery-Aware dGPU Policy */
+	bool hybrid_has_igpu;
+	bool hybrid_has_dgpu;
+	bool hybrid_dgpu_active;
+	bool hybrid_dgpu_runtime_pm;
+	bool hybrid_host_on_ac;
+	bool test_hybrid_dgpu;
+	uint32_t hybrid_dgpu_policy;
+	VkPhysicalDevice vk_phys_igpu;
+	VkPhysicalDevice vk_phys_dgpu;
+	char hybrid_igpu_name[64];
+	char hybrid_dgpu_name[64];
+	char hybrid_dgpu_pci_bdf[32];
 };
+
+static bool read_hex_file(const char *path, uint32_t *out_val);
+static bool is_valid_pci_bdf(const char *s);
 
 static volatile sig_atomic_t g_quit = 0;
 
@@ -1513,6 +1531,19 @@ guestd_init_vulkan(struct guestd_state *g)
 		struct VkPhysicalDeviceProperties props;
 		memset(&props, 0, sizeof(props));
 		vk->GetPhysicalDeviceProperties(devs[i], &props);
+		if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+		    && !g->hybrid_has_igpu) {
+			g->hybrid_has_igpu = true;
+			g->vk_phys_igpu = devs[i];
+			snprintf(g->hybrid_igpu_name, sizeof(g->hybrid_igpu_name), "%.*s",
+				(int)(sizeof(g->hybrid_igpu_name) - 1), props.deviceName);
+		} else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+		    && !g->hybrid_has_dgpu) {
+			g->hybrid_has_dgpu = true;
+			g->vk_phys_dgpu = devs[i];
+			snprintf(g->hybrid_dgpu_name, sizeof(g->hybrid_dgpu_name), "%.*s",
+				(int)(sizeof(g->hybrid_dgpu_name) - 1), props.deviceName);
+		}
 		bool is_cpu = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
 			|| (strstr(props.deviceName, "llvmpipe") != NULL)
 			|| (strstr(props.deviceName, "lavapipe") != NULL);
@@ -1557,6 +1588,16 @@ guestd_init_vulkan(struct guestd_state *g)
 	}
 
 	g->vk_phys = devs[chosen];
+	/*
+	 * On hybrid iGPU+dGPU topologies (when not explicitly pinned to discrete),
+	 * keep the always-on KMS compositor VkDevice on the iGPU so the dGPU holds
+	 * zero persistent FDs and can enter PCI D3cold when inactive on battery.
+	 */
+	if (g->hybrid_has_igpu && g->hybrid_has_dgpu && g->vk_phys_igpu != NULL
+	    && !g->prefer_lavapipe
+	    && (g->gpu_selector == NULL || strcmp(g->gpu_selector, "auto") == 0)) {
+		g->vk_phys = g->vk_phys_igpu;
+	}
 	memset(&g->vk_props, 0, sizeof(g->vk_props));
 	vk->GetPhysicalDeviceProperties(g->vk_phys, &g->vk_props);
 	vk->GetPhysicalDeviceMemoryProperties(g->vk_phys, &g->vk_mem_props);
@@ -3163,6 +3204,198 @@ guestd_teardown_channel(struct guestd_state *g, uint32_t ch)
 
 
 static void
+guestd_sysfs_write_str(const char *path, const char *val)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return;
+	size_t len = strlen(val);
+	ssize_t n = write(fd, val, len);
+	(void)n;
+	close(fd);
+}
+
+
+static void
+guestd_probe_hybrid_pci_dgpu(struct guestd_state *g)
+{
+	if (g->loopback)
+		return;
+
+	DIR *dir = opendir("/sys/bus/pci/devices");
+	if (dir == NULL)
+		return;
+
+	char first_vga_bdf[32] = "";
+	char discrete_bdf[32] = "";
+	uint32_t display_count = 0;
+	struct dirent *de;
+
+	while ((de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.' || !is_valid_pci_bdf(de->d_name))
+			continue;
+		char path[512];
+		uint32_t cls = 0, vid = 0;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/class", de->d_name);
+		if (!read_hex_file(path, &cls))
+			continue;
+		/* PCI Display Controller class 0x03xxxx */
+		if (((cls >> 16) & 0xffU) != 0x03U)
+			continue;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", de->d_name);
+		if (!read_hex_file(path, &vid) || vid == RENKU_VENUS_PCI_VENDOR_ID)
+			continue;
+
+		display_count++;
+		uint32_t subclass = (cls >> 8) & 0xffU;
+		uint32_t boot_vga = 0;
+		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/boot_vga", de->d_name);
+		(void)read_hex_file(path, &boot_vga);
+
+		if (subclass == 0x02U) {
+			/* PCI 3D controller is always a discrete render-only dGPU */
+			snprintf(discrete_bdf, sizeof(discrete_bdf), "%.*s",
+				(int)(sizeof(discrete_bdf) - 1), de->d_name);
+		} else if (boot_vga == 0 && discrete_bdf[0] == '\0'
+		    && (vid == 0x10deU || vid == 0x1002U)) {
+			snprintf(discrete_bdf, sizeof(discrete_bdf), "%.*s",
+				(int)(sizeof(discrete_bdf) - 1), de->d_name);
+		} else if (first_vga_bdf[0] == '\0') {
+			snprintf(first_vga_bdf, sizeof(first_vga_bdf), "%.*s",
+				(int)(sizeof(first_vga_bdf) - 1), de->d_name);
+		}
+	}
+	closedir(dir);
+
+	if (display_count >= 2 && discrete_bdf[0] != '\0') {
+		snprintf(g->hybrid_dgpu_pci_bdf, sizeof(g->hybrid_dgpu_pci_bdf), "%s",
+			discrete_bdf);
+	}
+}
+
+
+static void
+guestd_apply_hybrid_policy(struct guestd_state *g, uint32_t policy, bool on_ac)
+{
+	if (!venus_dgpu_policy_valid(policy))
+		policy = VENUS_DGPU_POLICY_AUTO;
+
+	bool want_dgpu = venus_dgpu_should_enable((enum venus_dgpu_policy)policy,
+		on_ac, g->hybrid_has_dgpu);
+
+	g->hybrid_dgpu_policy = policy;
+	g->hybrid_host_on_ac = on_ac;
+	g->hybrid_dgpu_active = want_dgpu;
+
+	if (g->hybrid_has_dgpu) {
+		g->hybrid_dgpu_runtime_pm = !want_dgpu;
+		(void)setenv("DRI_PRIME", want_dgpu ? "1" : "0", 1);
+
+		if (g->hybrid_dgpu_pci_bdf[0] != '\0'
+		    && is_valid_pci_bdf(g->hybrid_dgpu_pci_bdf)) {
+			char pm_path[256];
+			if (want_dgpu) {
+				snprintf(pm_path, sizeof(pm_path),
+					"/sys/bus/pci/devices/%s/power/control",
+					g->hybrid_dgpu_pci_bdf);
+				guestd_sysfs_write_str(pm_path, "on\n");
+			} else {
+				snprintf(pm_path, sizeof(pm_path),
+					"/sys/bus/pci/devices/%s/power/autosuspend_delay_ms",
+					g->hybrid_dgpu_pci_bdf);
+				guestd_sysfs_write_str(pm_path, "1000\n");
+				snprintf(pm_path, sizeof(pm_path),
+					"/sys/bus/pci/devices/%s/power/control",
+					g->hybrid_dgpu_pci_bdf);
+				guestd_sysfs_write_str(pm_path, "auto\n");
+			}
+		}
+	} else {
+		g->hybrid_dgpu_runtime_pm = false;
+	}
+
+	if (g->verbose || g->hybrid_has_dgpu) {
+		fprintf(stderr,
+			"venus_guestd: hybrid GPU policy=%s on_ac=%u has_dgpu=%u -> "
+			"dgpu_active=%u runtime_pm=%u%s%s\n",
+			venus_dgpu_policy_name((enum venus_dgpu_policy)policy),
+			on_ac ? 1U : 0U, g->hybrid_has_dgpu ? 1U : 0U,
+			g->hybrid_dgpu_active ? 1U : 0U,
+			g->hybrid_dgpu_runtime_pm ? 1U : 0U,
+			g->hybrid_dgpu_pci_bdf[0] != '\0' ? " bdf=" : "",
+			g->hybrid_dgpu_pci_bdf);
+	}
+}
+
+
+static void
+guestd_init_hybrid_state(struct guestd_state *g)
+{
+	guestd_probe_hybrid_pci_dgpu(g);
+	if (g->loopback && g->test_hybrid_dgpu) {
+		if (!g->hybrid_has_igpu) {
+			g->hybrid_has_igpu = true;
+			snprintf(g->hybrid_igpu_name, sizeof(g->hybrid_igpu_name),
+				"Synthetic-iGPU");
+		}
+		if (!g->hybrid_has_dgpu) {
+			g->hybrid_has_dgpu = true;
+			snprintf(g->hybrid_dgpu_name, sizeof(g->hybrid_dgpu_name),
+				"Synthetic-dGPU");
+		}
+	}
+	guestd_apply_hybrid_policy(g, VENUS_DGPU_POLICY_AUTO, true);
+}
+
+
+static void
+guestd_handle_gpu_policy(struct guestd_state *g,
+	const struct venus_msg_header *req, const uint8_t *payload)
+{
+	struct venus_cmd_gpu_policy cmd;
+	if (req->payload_size < sizeof(cmd)) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+	memcpy(&cmd, payload, sizeof(cmd));
+
+	if (cmd.action == VENUS_GPU_POLICY_ACTION_SET) {
+		if ((g->channels[g->active_ch].flags
+		    & (VENUS_CHAN_FLAG_KMS | VENUS_CHAN_FLAG_PRIVILEGED)) == 0) {
+			send_generic_reply(g, req, VENUS_ERR_PERM);
+			return;
+		}
+		if (!venus_dgpu_policy_valid(cmd.policy)) {
+			send_generic_reply(g, req, VENUS_ERR_INVALID);
+			return;
+		}
+		guestd_apply_hybrid_policy(g, cmd.policy, cmd.on_ac != 0);
+	} else if (cmd.action != VENUS_GPU_POLICY_ACTION_QUERY) {
+		send_generic_reply(g, req, VENUS_ERR_INVALID);
+		return;
+	}
+
+	struct venus_msg_header rsp_hdr;
+	struct venus_rsp_gpu_policy rsp;
+	memset(&rsp_hdr, 0, sizeof(rsp_hdr));
+	memset(&rsp, 0, sizeof(rsp));
+	rsp_hdr.opcode = VENUS_RSP_GPU_POLICY;
+	rsp_hdr.request_id = req->request_id;
+	rsp.has_igpu = g->hybrid_has_igpu ? 1U : 0U;
+	rsp.has_dgpu = g->hybrid_has_dgpu ? 1U : 0U;
+	rsp.dgpu_active = g->hybrid_dgpu_active ? 1U : 0U;
+	rsp.policy = g->hybrid_dgpu_policy;
+	rsp.on_ac = g->hybrid_host_on_ac ? 1U : 0U;
+	rsp.dgpu_runtime_pm = g->hybrid_dgpu_runtime_pm ? 1U : 0U;
+	snprintf(rsp.igpu_name, sizeof(rsp.igpu_name), "%.*s",
+		(int)(sizeof(rsp.igpu_name) - 1), g->hybrid_igpu_name);
+	snprintf(rsp.dgpu_name, sizeof(rsp.dgpu_name), "%.*s",
+		(int)(sizeof(rsp.dgpu_name) - 1), g->hybrid_dgpu_name);
+	guestd_push_g2h(g, &rsp_hdr, &rsp, sizeof(rsp));
+}
+
+
+static void
 handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 	const uint8_t *payload)
 {
@@ -3181,7 +3414,8 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				| VENUS_FEAT_TIMELINE_FENCE | VENUS_FEAT_PRESENT_BLIT
 				| VENUS_FEAT_KMS_DISPLAY | VENUS_FEAT_SUSPEND_RESUME
 				| VENUS_FEAT_MULTI_CLIENT | VENUS_FEAT_KMS_HOTPLUG
-				| VENUS_FEAT_KMS_COLOR_MGMT | VENUS_FEAT_HDMI_AUDIO;
+				| VENUS_FEAT_KMS_COLOR_MGMT | VENUS_FEAT_HDMI_AUDIO
+				| VENUS_FEAT_HYBRID_PRIME;
 
 			if (g->virgl.active)
 				rsp.server_features |= VENUS_FEAT_VIRGL_VENUS;
@@ -4063,6 +4297,10 @@ handle_command(struct guestd_state *g, const struct venus_msg_header *req,
 				break;
 			}
 			guestd_handle_power_state(g, req, payload);
+			break;
+
+		case VENUS_CMD_GPU_POLICY:
+			guestd_handle_gpu_policy(g, req, payload);
 			break;
 
 		default:
@@ -5257,13 +5495,14 @@ main(int argc, char **argv)
 		{ "hardware-vk", no_argument, NULL, 'H' },
 		{ "gpu", required_argument, NULL, 'g' },
 		{ "test-kms-delay-ms", required_argument, NULL, 'D' },
+		{ "test-hybrid-dgpu", no_argument, NULL, 'Y' },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "p:l:s:Hg:D:vh", long_opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "p:l:s:Hg:D:Yvh", long_opts, NULL)) != -1) {
 		switch (opt) {
 			case 'p':
 				pci_bdf = optarg;
@@ -5295,6 +5534,9 @@ main(int argc, char **argv)
 				g.test_kms_delay_ms = (uint32_t)ms;
 				break;
 			}
+			case 'Y':
+				g.test_hybrid_dgpu = true;
+				break;
 			case 'v':
 				g.verbose = true;
 				break;
@@ -5314,6 +5556,7 @@ main(int argc, char **argv)
 	/* Probe KMS before Vulkan so DRM is ready before GPU allocations */
 	guestd_kms_init(&g);
 	(void)guestd_init_vulkan(&g);
+	guestd_init_hybrid_state(&g);
 	(void)guestd_video_init(&g);
 	guestd_audio_probe(&g);
 	(void)guestd_init_virgl(&g);

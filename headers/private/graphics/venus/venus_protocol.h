@@ -140,6 +140,7 @@ venus_strerror(int status)
 #define VENUS_FEAT_KMS_HOTPLUG		(1U << 14) /* Multi-output KMS & live hotplug */
 #define VENUS_FEAT_KMS_COLOR_MGMT	(1U << 15) /* Hardware GAMMA_LUT / CTM / HDR / 10-bit */
 #define VENUS_FEAT_HDMI_AUDIO		(1U << 16) /* HDMI / DisplayPort digital audio bridge */
+#define VENUS_FEAT_HYBRID_PRIME		(1U << 17) /* Unified hybrid iGPU+dGPU PRIME offload */
 
 /* Multi-Client Channel & BAR4 Aperture Constants */
 #define VENUS_MAX_CHANNELS		16U	/* ch 0 = KMS_REALTIME, 1..15 = clients */
@@ -209,6 +210,7 @@ enum venus_opcode {
 	VENUS_CMD_AUDIO_OPEN		= 0x001D, /* Open PCM playback stream */
 	VENUS_CMD_AUDIO_WRITE		= 0x001E, /* Write interleaved PCM frames */
 	VENUS_CMD_AUDIO_CLOSE		= 0x001F, /* Close PCM playback stream */
+	VENUS_CMD_GPU_POLICY		= 0x0020, /* Query / set hybrid dGPU PRIME policy */
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -229,6 +231,7 @@ enum venus_opcode {
 	VENUS_RSP_AUDIO_QUERY		= 0x801C,
 	VENUS_RSP_AUDIO_OPEN		= 0x801D,
 	VENUS_RSP_AUDIO_WRITE		= 0x801E,
+	VENUS_RSP_GPU_POLICY		= 0x8020,
 
 	VENUS_EVT_FENCE_SIGNAL		= 0x9001,
 	VENUS_EVT_GUEST_SHUTDOWN	= 0x9002,
@@ -573,6 +576,32 @@ struct venus_cmd_video_session_destroy {
 };
 VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_session_destroy) == 8,
 	"venus_cmd_video_session_destroy size mismatch");
+
+/* -------------------------------------------------------------------------- */
+/* Hybrid Multi-GPU PRIME Offload & Battery-Aware dGPU Policy                 */
+/* -------------------------------------------------------------------------- */
+
+struct venus_cmd_gpu_policy {
+	uint32_t action;	/* enum venus_gpu_policy_action (0=QUERY, 1=SET) */
+	uint32_t policy;	/* enum venus_dgpu_policy (0=AUTO, 1=ON, 2=OFF) */
+	uint32_t on_ac;		/* 1 = AC online, 0 = battery */
+	uint32_t reserved;
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_gpu_policy) == 16,
+	"venus_cmd_gpu_policy size mismatch");
+
+struct venus_rsp_gpu_policy {
+	uint32_t has_igpu;		/* 1 if iGPU present inside microVM */
+	uint32_t has_dgpu;		/* 1 if dGPU present inside microVM */
+	uint32_t dgpu_active;		/* 1 if PRIME offload to dGPU is active */
+	uint32_t policy;		/* Current active venus_dgpu_policy */
+	uint32_t on_ac;			/* Last reported AC power state */
+	uint32_t dgpu_runtime_pm;	/* 1 if dGPU PCI runtime PM is auto/D3cold */
+	char igpu_name[64];
+	char dgpu_name[64];
+};
+VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_gpu_policy) == 152,
+	"venus_rsp_gpu_policy size mismatch");
 
 /* -------------------------------------------------------------------------- */
 /* Host Control Socket Handshake (RenkuOS client <-> gpu_microvm / guestd)    */

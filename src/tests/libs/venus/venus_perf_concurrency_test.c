@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include <graphics/venus/venus_client.h>
+#include <graphics/venus/venus_hybrid_policy.h>
 #include <graphics/venus/venus_kms_wire.h>
 #include <graphics/venus/venus_mesa_winsys.h>
 #include <graphics/venus/venus_protocol.h>
@@ -2563,6 +2564,132 @@ test_phase3e_hdmi_audio_bridge_and_security(const char *guestd_path)
 }
 
 
+static pid_t
+spawn_guestd_hybrid(const char *guestd_path, const char *socket_path,
+	const char *shm_mb)
+{
+	unlink(socket_path);
+	pid_t pid = fork();
+	if (pid == 0) {
+		execl(guestd_path, guestd_path,
+			"--loopback", socket_path,
+			"--shm-mb", shm_mb,
+			"--test-hybrid-dgpu",
+			(char *)NULL);
+		perror("execl venus_guestd");
+		_exit(127);
+	}
+	if (pid < 0)
+		return -1;
+	for (int i = 0; i < 250; i++) {
+		struct stat st;
+		if (stat(socket_path, &st) == 0)
+			return pid;
+		usleep(20000);
+	}
+	kill(pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+	return -1;
+}
+
+
+static int
+test_phase4b_hybrid_gpu_policy_and_security(const char *guestd_path)
+{
+	printf("[TEST 19] Phase 4B hybrid PRIME offload & battery-aware dGPU policy RPC...\n");
+
+	char sock[128];
+	snprintf(sock, sizeof(sock), "/tmp/venus_perf_t19_%d.sock", (int)getpid());
+	pid_t pid = spawn_guestd_hybrid(guestd_path, sock, "16");
+	CHECK(pid > 0, "spawn guestd hybrid");
+
+	struct venus_client *kms_vc = NULL;
+	struct venus_client *c3d = NULL;
+	CHECK(venus_client_connect_ex(sock, "t19_kms", VENUS_CHAN_CLASS_KMS_REALTIME,
+		&kms_vc) == 0, "connect kms");
+	CHECK(venus_client_connect(sock, "t19_3d", &c3d) == 0, "connect 3d");
+
+	const struct venus_rsp_hello *hi = venus_client_info(kms_vc);
+	CHECK(hi != NULL && (hi->server_features & VENUS_FEAT_HYBRID_PRIME) != 0,
+		"VENUS_FEAT_HYBRID_PRIME advertised");
+
+	/* Unprivileged client can QUERY but must get VENUS_ERR_PERM on SET */
+	struct venus_cmd_gpu_policy cmd;
+	struct venus_rsp_gpu_policy rsp;
+	memset(&cmd, 0, sizeof(cmd));
+	memset(&rsp, 0, sizeof(rsp));
+	cmd.action = VENUS_GPU_POLICY_ACTION_QUERY;
+	CHECK(venus_client_gpu_policy(c3d, &cmd, &rsp) == 0, "unprivileged QUERY succeeds");
+	CHECK(rsp.has_igpu == 1U && rsp.has_dgpu == 1U, "hybrid iGPU+dGPU reported");
+	CHECK(rsp.dgpu_active == 1U && rsp.dgpu_runtime_pm == 0U,
+		"initial AUTO+AC activates dGPU");
+
+	cmd.action = VENUS_GPU_POLICY_ACTION_SET;
+	cmd.policy = VENUS_DGPU_POLICY_IGPU_ONLY;
+	cmd.on_ac = 1U;
+	CHECK(venus_client_gpu_policy(c3d, &cmd, &rsp) == VENUS_ERR_PERM,
+		"unprivileged SET rejected with VENUS_ERR_PERM");
+
+	/* Invalid policy & invalid action rejected */
+	cmd.action = VENUS_GPU_POLICY_ACTION_SET;
+	cmd.policy = 99U;
+	cmd.on_ac = 1U;
+	CHECK(venus_client_gpu_policy(kms_vc, &cmd, &rsp) == VENUS_ERR_INVALID,
+		"invalid policy rejected");
+	cmd.action = 42U;
+	cmd.policy = VENUS_DGPU_POLICY_AUTO;
+	CHECK(venus_client_gpu_policy(kms_vc, &cmd, &rsp) == VENUS_ERR_INVALID,
+		"invalid action rejected");
+
+	/* AUTO on battery -> dGPU suspended (D3cold) */
+	memset(&rsp, 0, sizeof(rsp));
+	cmd.action = VENUS_GPU_POLICY_ACTION_SET;
+	cmd.policy = VENUS_DGPU_POLICY_AUTO;
+	cmd.on_ac = 0U;
+	CHECK(venus_client_gpu_policy(kms_vc, &cmd, &rsp) == 0, "SET AUTO+battery succeeds");
+	CHECK(rsp.dgpu_active == 0U && rsp.dgpu_runtime_pm == 1U && rsp.on_ac == 0U,
+		"AUTO on battery suspends dGPU");
+
+	/* AUTO on AC -> dGPU PRIME offload active */
+	memset(&rsp, 0, sizeof(rsp));
+	cmd.policy = VENUS_DGPU_POLICY_AUTO;
+	cmd.on_ac = 1U;
+	CHECK(venus_client_gpu_policy(kms_vc, &cmd, &rsp) == 0, "SET AUTO+AC succeeds");
+	CHECK(rsp.dgpu_active == 1U && rsp.dgpu_runtime_pm == 0U && rsp.on_ac == 1U,
+		"AUTO on AC enables dGPU");
+
+	/* ALWAYS_ON on battery -> dGPU remains active */
+	memset(&rsp, 0, sizeof(rsp));
+	cmd.policy = VENUS_DGPU_POLICY_ALWAYS_ON;
+	cmd.on_ac = 0U;
+	CHECK(venus_client_gpu_policy(kms_vc, &cmd, &rsp) == 0, "SET ALWAYS_ON+battery succeeds");
+	CHECK(rsp.dgpu_active == 1U && rsp.dgpu_runtime_pm == 0U,
+		"ALWAYS_ON overrides battery");
+
+	/* IGPU_ONLY on AC -> dGPU suspended */
+	memset(&rsp, 0, sizeof(rsp));
+	cmd.policy = VENUS_DGPU_POLICY_IGPU_ONLY;
+	cmd.on_ac = 1U;
+	CHECK(venus_client_gpu_policy(kms_vc, &cmd, &rsp) == 0, "SET IGPU_ONLY+AC succeeds");
+	CHECK(rsp.dgpu_active == 0U && rsp.dgpu_runtime_pm == 1U,
+		"IGPU_ONLY suspends dGPU even on AC");
+
+	/* Unprivileged QUERY reflects latest state */
+	memset(&rsp, 0, sizeof(rsp));
+	cmd.action = VENUS_GPU_POLICY_ACTION_QUERY;
+	CHECK(venus_client_gpu_policy(c3d, &cmd, &rsp) == 0, "QUERY reflects updated state");
+	CHECK(rsp.policy == VENUS_DGPU_POLICY_IGPU_ONLY && rsp.dgpu_active == 0U
+		&& rsp.dgpu_runtime_pm == 1U, "QUERY matches IGPU_ONLY");
+
+	venus_client_disconnect(c3d);
+	venus_client_disconnect(kms_vc);
+	stop_guestd(pid, sock);
+
+	printf("  [PASS] Phase 4B hybrid PRIME offload & battery-aware dGPU policy verified\n");
+	return 0;
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -2600,6 +2727,7 @@ main(int argc, char **argv)
 		(void)test_phase3c_suspend_resume_and_clamshell_dpms(guestd_path);
 		(void)test_phase3d_color_management_and_hdr(guestd_path);
 		(void)test_phase3e_hdmi_audio_bridge_and_security(guestd_path);
+		(void)test_phase4b_hybrid_gpu_policy_and_security(guestd_path);
 	} else {
 		printf("  [SKIP] guestd E2E tests (pass --guestd /path/to/venus_guestd)\n");
 	}

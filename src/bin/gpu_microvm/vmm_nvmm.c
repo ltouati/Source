@@ -16,6 +16,7 @@
 
 #include <graphics/venus/venus_ring.h>
 #include <graphics/venus/venus_client.h>
+#include <graphics/venus/venus_hybrid_policy.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -150,19 +151,19 @@ vm_power_thread(void *opaque)
 	uint64_t last_hb_sec = boot_sec;
 	uint32_t boot_timeout_sec = (vm->watchdog_sec * 3U > 45U)
 		? (vm->watchdog_sec * 3U) : 45U;
+	bool dgpu_policy_synced = false;
+	bool dgpu_guest_supported = true;
+	enum venus_dgpu_policy last_dgpu_policy = VENUS_DGPU_POLICY_AUTO;
+	bool last_ac_online = true;
 
 	for (;;) {
 		pthread_mutex_lock(&vm->power_lock);
 		if (vm->power_pending == 0 && !vm->power_stop) {
-			if (vm->watchdog_sec > 0) {
-				struct timespec ts;
-				clock_gettime(CLOCK_REALTIME, &ts);
-				ts.tv_sec += 1;
-				(void)pthread_cond_timedwait(&vm->power_cond,
-					&vm->power_lock, &ts);
-			} else {
-				pthread_cond_wait(&vm->power_cond, &vm->power_lock);
-			}
+			struct timespec ts;
+			clock_gettime(CLOCK_REALTIME, &ts);
+			ts.tv_sec += 1;
+			(void)pthread_cond_timedwait(&vm->power_cond,
+				&vm->power_lock, &ts);
 		}
 		int req = vm->power_pending;
 		vm->power_pending = 0;
@@ -218,6 +219,60 @@ vm_power_thread(void *opaque)
 					(target == VENUS_POWER_CMD_SUSPEND) ? "SUSPEND" : "RESUME",
 					venus_strerror(err));
 				fflush(stderr);
+			}
+		}
+
+		/* Live AC-adapter & dGPU policy sync to venus_guestd (PRIME offload / D3cold) */
+		if (dgpu_guest_supported && !vm->suspended && !vm->watchdog_tripped
+		    && vm->shm_hva != NULL && !g_stop_requested) {
+			const struct venus_shm_header *hdr =
+				(const struct venus_shm_header *)vm->shm_hva;
+			uint32_t gstat = venus_atomic_load_acq(&hdr->guest_status);
+			if ((gstat & VENUS_STATUS_GUEST_READY) != 0) {
+				enum venus_dgpu_policy cur_policy =
+					venus_dgpu_read_policy_file(VENUS_DGPU_CONF_PATH);
+				bool cur_ac = venus_host_query_ac_online();
+				if (!dgpu_policy_synced || cur_policy != last_dgpu_policy
+				    || cur_ac != last_ac_online) {
+					struct venus_client *vc = NULL;
+					int perr = venus_client_connect_ex(
+						vm->venus_dev.socket_path, "gpu_microvm_power",
+						VENUS_CHAN_CLASS_KMS_REALTIME, &vc);
+					if (perr == 0 && vc != NULL) {
+						const struct venus_rsp_hello *hi =
+							venus_client_info(vc);
+						if (hi == NULL || (hi->server_features
+						    & VENUS_FEAT_HYBRID_PRIME) == 0) {
+							dgpu_guest_supported = false;
+						} else {
+							struct venus_cmd_gpu_policy pcmd;
+							struct venus_rsp_gpu_policy prsp;
+							memset(&pcmd, 0, sizeof(pcmd));
+							memset(&prsp, 0, sizeof(prsp));
+							pcmd.action = VENUS_GPU_POLICY_ACTION_SET;
+							pcmd.policy = (uint32_t)cur_policy;
+							pcmd.on_ac = cur_ac ? 1U : 0U;
+							int prc = venus_client_gpu_policy(vc,
+								&pcmd, &prsp);
+							if (prc == 0) {
+								dgpu_policy_synced = true;
+								last_dgpu_policy = cur_policy;
+								last_ac_online = cur_ac;
+								fprintf(stderr,
+									"gpu_microvm: dGPU policy=%s AC=%s -> "
+									"has_dgpu=%u dgpu_active=%u pm_d3=%u\n",
+									venus_dgpu_policy_name(cur_policy),
+									cur_ac ? "online" : "battery",
+									prsp.has_dgpu, prsp.dgpu_active,
+									prsp.dgpu_runtime_pm);
+								fflush(stderr);
+							} else if (prc == VENUS_ERR_NOSYS) {
+								dgpu_guest_supported = false;
+							}
+						}
+						venus_client_disconnect(vc);
+					}
+				}
 			}
 		}
 
