@@ -10,10 +10,12 @@
 #include <OS.h>
 #include <PCI.h>
 
+#include <debug.h>
 #include <frame_buffer_console.h>
 #include <graphics/venus/venus_kdl_scanout.h>
 #include <kernel.h>
 #include <lock.h>
+#include <team.h>
 #include <thread.h>
 #include <vm/vm.h>
 
@@ -74,6 +76,7 @@ struct nvmm_pt_device {
 	bool reserved_pci;
 	bool vtd_attached;
 	bool is_intel_igd;
+	bool is_display;
 	bool has_flr;
 	uint8_t pcie_cap_off;
 	bool has_af_flr;
@@ -87,6 +90,8 @@ struct nvmm_pt_device {
 	uint32_t kdl_last_width;
 	uint32_t kdl_last_height;
 	uint32_t kdl_last_depth;
+	bigtime_t kdl_miss_window_start;
+	uint32_t kdl_miss_count;
 	struct nvmm_pt_kdl_fb_slot kdl_slots[NVMM_PT_KDL_FB_SLOTS];
 	struct nvmm_pt_bar_desc bars[6];
 	struct nvmm_pt_msi_entry msi_entries[NVMM_PT_MAX_MSI_VECTORS];
@@ -126,6 +131,12 @@ static bool sDmaUncertain;
 // Once activated, unit-global tables (including host passthrough contexts)
 // stay live even after the last VM is destroyed. Hold the driver until reset.
 static int sUnitDriverFd = -1;
+// Global ownership lock for frame_buffer_console so multi-VM / multi-device
+// teardown can never clobber another VM's active KDL console.
+static mutex sKdlFbLock = MUTEX_INITIALIZER("nvmm_kdl_fb");
+static struct nvmm_pt_device *sKdlFbOwner = NULL;
+
+static void nvmm_pt_kdl_fb_release_locked(struct nvmm_pt_device *device);
 
 
 extern "C" bool
@@ -524,6 +535,7 @@ nvmm_pt_quarantine_locked(struct nvmm_machine *mach, struct nvmm_pt_state *pt,
 		struct nvmm_pt_device *device = &pt->devices[i];
 		if (!device->present)
 			continue;
+		nvmm_pt_kdl_fb_release_locked(device);
 		(void)nvmm_pt_mask_dma(pci, device);
 		(void)nvmm_pt_unmap_msi_locked(pci, device, false);
 	}
@@ -546,11 +558,16 @@ nvmm_pt_kdl_fb_release_locked(struct nvmm_pt_device *device)
 	/*
 	 * Restore/clear frame_buffer_console BEFORE deleting our WC kernel areas
 	 * so sConsole.frame_buffer can never dangle if KDL triggers concurrently.
+	 * Only clear if this device is the current global owner.
 	 */
-	if (device->kdl_fb_active) {
+	mutex_lock(&sKdlFbLock);
+	if (sKdlFbOwner == device) {
 		(void)frame_buffer_update(0, 0, 0, 0, 0);
-		device->kdl_fb_active = false;
+		sKdlFbOwner = NULL;
 	}
+	mutex_unlock(&sKdlFbLock);
+
+	device->kdl_fb_active = false;
 	device->kdl_last_width = 0;
 	device->kdl_last_height = 0;
 	device->kdl_last_depth = 0;
@@ -713,6 +730,7 @@ nvmm_pt_machine_quiesce(struct nvmm_machine *mach)
 			struct nvmm_pt_device *device = &pt->devices[i];
 			if (!device->present)
 				continue;
+			nvmm_pt_kdl_fb_release_locked(device);
 			(void)nvmm_pt_mask_dma(pci, device);
 			if (device->msi_configured || device->msix_configured)
 				(void)nvmm_pt_disable_msi(pci, device);
@@ -978,6 +996,7 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 	slot->reserved_pci = true;
 
 	slot->is_intel_igd = nvmm_pt_is_intel_igd(pinfo);
+	slot->is_display = (pinfo.class_base == PCI_display);
 	uint32_t attach_flags = slot->is_intel_igd ? NVMM_VTD_ATTACH_IGD_RMRR_OK : 0;
 
 	/* Detect PCIe FLR or PCI Advanced Features (AF) FLR capability.
@@ -1132,6 +1151,10 @@ nvmm_pt_pci_config(struct nvmm_machine *mach, struct nvmm_ioc_pci_config *args)
 			ptd->dev, ptd->func, PCI_command, 2);
 		uint16_t safe_cmd = nvmm_pt_sanitize_pci_command(cur_cmd,
 			(uint16_t)args->val);
+		if (ptd->kdl_fb_active && (safe_cmd & (PCI_command_memory
+			| PCI_command_master)) != (PCI_command_memory | PCI_command_master)) {
+			nvmm_pt_kdl_fb_release_locked(ptd);
+		}
 		pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
 			PCI_command, 2, safe_cmd);
 	} else {
@@ -1164,6 +1187,7 @@ nvmm_pt_pci_reset(struct nvmm_machine *mach, struct nvmm_ioc_pci_reset *args)
 		return ENOENT;
 	}
 
+	nvmm_pt_kdl_fb_release_locked(ptd);
 	nvmm_pt_do_flr(pci, ptd->bus, ptd->dev, ptd->func,
 		ptd->has_flr, ptd->pcie_cap_off,
 		ptd->has_af_flr, ptd->af_cap_off);
@@ -1592,14 +1616,12 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 	const struct nvmm_ioc_pci_kdl_fb *args)
 {
 	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
-	if (pt == NULL || args == NULL)
+	if (pt == NULL || args == NULL || args->pt_handle == 0)
 		return EINVAL;
+	if (team_current_is_jailed())
+		return EPERM;
 
 	mutex_lock(&pt->lock);
-	if (pt->quarantined) {
-		mutex_unlock(&pt->lock);
-		return EIO;
-	}
 
 	struct nvmm_pt_device *device = NULL;
 	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
@@ -1613,25 +1635,60 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 		return ENOENT;
 	}
 
+	/* Allow explicit disable even if the VM is quarantined. */
 	if (args->enable == 0U) {
 		nvmm_pt_kdl_fb_release_locked(device);
 		mutex_unlock(&pt->lock);
 		return 0;
+	}
+	if (pt->quarantined) {
+		mutex_unlock(&pt->lock);
+		return EIO;
+	}
+	if (!device->is_display) {
+		mutex_unlock(&pt->lock);
+		return EPERM;
 	}
 	if (args->enable != 1U || args->bar_index >= 6U) {
 		mutex_unlock(&pt->lock);
 		return EINVAL;
 	}
 
+	/* Verify Memory Space & Bus Master are actively enabled in hardware. */
+	pci_module_info *pci = NULL;
+	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) != B_OK) {
+		mutex_unlock(&pt->lock);
+		return ENODEV;
+	}
+	uint16_t cmd = (uint16_t)pci->read_pci_config(device->bus, device->dev,
+		device->func, PCI_command, 2);
+	put_module(B_PCI_MODULE_NAME);
+	if (cmd == UINT16_MAX || (cmd & (PCI_command_memory | PCI_command_master))
+		!= (PCI_command_memory | PCI_command_master)) {
+		nvmm_pt_kdl_fb_release_locked(device);
+		mutex_unlock(&pt->lock);
+		return EIO;
+	}
+
 	const struct nvmm_pt_bar_desc *bar = &device->bars[args->bar_index];
 	uint64_t map_size = 0;
 	if (!venus_kdl_validate_bar_fb(args->bar_index, bar->hpa, bar->size,
-			(bar->flags & NVMM_PT_BAR_IO) != 0, args->bar_offset,
-			args->width, args->height, args->stride, args->depth,
-			B_PAGE_SIZE, &map_size)) {
+			(bar->flags & NVMM_PT_BAR_IO) != 0,
+			(bar->flags & NVMM_PT_BAR_PREFETCH) != 0,
+			args->bar_offset, args->width, args->height, args->stride,
+			args->depth, B_PAGE_SIZE, &map_size)) {
 		mutex_unlock(&pt->lock);
 		return EINVAL;
 	}
+
+	/* Check global KDL console ownership before allocating or switching. */
+	mutex_lock(&sKdlFbLock);
+	if (sKdlFbOwner != NULL && sKdlFbOwner != device) {
+		mutex_unlock(&sKdlFbLock);
+		mutex_unlock(&pt->lock);
+		return EBUSY;
+	}
+	mutex_unlock(&sKdlFbLock);
 
 	/* Check 2-slot double-buffered WC mapping cache first (zero-alloc flips). */
 	void *kva = NULL;
@@ -1641,6 +1698,7 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 			&& slot->bar_offset == args->bar_offset
 			&& slot->map_size == map_size) {
 			kva = slot->kva;
+			device->kdl_fb_lru = (i + 1U) % NVMM_PT_KDL_FB_SLOTS;
 			break;
 		}
 	}
@@ -1648,6 +1706,22 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 	area_id old_area = -1;
 	bool old_valid = false;
 	if (kva == NULL) {
+		/*
+		 * Rate-limit cache-miss WC mappings (max 8/sec per device) so a
+		 * hostile guest cycling offsets cannot force SMP TLB shootdown churn.
+		 */
+		bigtime_t now = system_time();
+		if (device->kdl_miss_window_start == 0
+			|| now - device->kdl_miss_window_start >= 1000000LL) {
+			device->kdl_miss_window_start = now;
+			device->kdl_miss_count = 0;
+		}
+		if (device->kdl_miss_count >= 8U) {
+			mutex_unlock(&pt->lock);
+			return EAGAIN;
+		}
+		device->kdl_miss_count++;
+
 		uint32_t idx = device->kdl_fb_lru % NVMM_PT_KDL_FB_SLOTS;
 		for (uint32_t i = 0; i < NVMM_PT_KDL_FB_SLOTS; i++) {
 			if (!device->kdl_slots[i].valid) {
@@ -1669,6 +1743,16 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 			return ENOMEM;
 		}
 
+		/* Drain any on-screen debug dprintf() before switching console FB. */
+		debug_stop_screen_debug_output();
+
+		mutex_lock(&sKdlFbLock);
+		if (sKdlFbOwner != NULL && sKdlFbOwner != device) {
+			mutex_unlock(&sKdlFbLock);
+			delete_area(new_area);
+			mutex_unlock(&pt->lock);
+			return EBUSY;
+		}
 		/*
 		 * Point frame_buffer_console to new_kva BEFORE unmapping any evicted
 		 * slot so sConsole.frame_buffer is always backed by a live mapping.
@@ -1677,10 +1761,13 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 			(int32)args->width, (int32)args->height, (int32)args->depth,
 			(int32)args->stride);
 		if (fb_status != B_OK) {
+			mutex_unlock(&sKdlFbLock);
 			delete_area(new_area);
 			mutex_unlock(&pt->lock);
 			return EIO;
 		}
+		sKdlFbOwner = device;
+		mutex_unlock(&sKdlFbLock);
 
 		struct nvmm_pt_kdl_fb_slot *slot = &device->kdl_slots[idx];
 		if (slot->valid) {
@@ -1695,13 +1782,22 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 		slot->map_size = map_size;
 		kva = new_kva;
 	} else {
+		mutex_lock(&sKdlFbLock);
+		if (sKdlFbOwner != NULL && sKdlFbOwner != device) {
+			mutex_unlock(&sKdlFbLock);
+			mutex_unlock(&pt->lock);
+			return EBUSY;
+		}
 		status_t fb_status = frame_buffer_update((addr_t)kva,
 			(int32)args->width, (int32)args->height, (int32)args->depth,
 			(int32)args->stride);
 		if (fb_status != B_OK) {
+			mutex_unlock(&sKdlFbLock);
 			mutex_unlock(&pt->lock);
 			return EIO;
 		}
+		sKdlFbOwner = device;
+		mutex_unlock(&sKdlFbLock);
 	}
 
 	if (!device->kdl_fb_active || device->kdl_last_width != args->width

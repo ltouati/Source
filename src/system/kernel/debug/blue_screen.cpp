@@ -638,8 +638,10 @@ blue_screen_enter(bool debugOutput)
 	sScreen.x = sScreen.y = 0;
 	sScreen.state = CONSOLE_STATE_NORMAL;
 
-	if (sModule == NULL)
-		return B_NO_INIT;
+	if (sModule == NULL) {
+		if (blue_screen_init_early() != B_OK || sModule == NULL)
+			return B_NO_INIT;
+	}
 
 	sModule->get_size(&sScreen.columns, &sScreen.rows);
 #if !NO_CLEAR
