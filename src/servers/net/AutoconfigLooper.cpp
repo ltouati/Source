@@ -50,6 +50,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 
 AutoconfigLooper::~AutoconfigLooper()
 {
+	stop_watching_network(this);
 	_RemoveClient();
 	_RemoveSLAAC();
 	_RemoveDHCPv6();

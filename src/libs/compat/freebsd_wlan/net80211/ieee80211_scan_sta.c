@@ -416,8 +416,16 @@ found:
 	 */
 	if (PICK1ST(ss)) {
 #ifdef __HAIKU__
+		/*
+		 * IEEE80211_IOC_HAIKU_SCAN_HINT narrows a running scan under
+		 * the com lock, which is not held here: it stores the SSID,
+		 * then ss_nssid, then the flags, with a write barrier after
+		 * each.  Read them in the opposite order.
+		 */
+		rmb();
 		if ((ss->ss_flags & IEEE80211_SCAN_NOJOIN) != 0 &&
 		    ss->ss_nssid > 0) {
+			rmb();
 			/*
 			 * For NOJOIN early-stop scans (e.g. boot fast-path),
 			 * wpa_supplicant performs security matching later so
@@ -1424,7 +1432,8 @@ sta_has_fresh_match(struct ieee80211_scan_state *ss)
 
 	IEEE80211_SCAN_TABLE_LOCK(st);
 	TAILQ_FOREACH(se, &st->st_entry, se_list) {
-		if (se->se_notseen >= STA_PURGE_SCANS)
+		/* only what the last scan itself saw */
+		if (se->se_notseen != 0)
 			continue;
 		if (ss->ss_nssid == 0 ||
 		    match_ssid(se->base.se_ssid, ss->ss_nssid, ss->ss_ssid)) {
@@ -1455,6 +1464,16 @@ sta_pick_bss(struct ieee80211_scan_state *ss, struct ieee80211vap *vap)
 		sta_update_notseen(st);
 		st->st_newscan = 0;
 	}
+#ifdef __HAIKU__
+	if (ss->ss_flags & IEEE80211_SCAN_CHKCACHE) {
+		/*
+		 * A scan-only request asks whether the cache can stand in
+		 * for a scan: only with a result of the last scan, which
+		 * the NOPICK case below does not ask for.
+		 */
+		return sta_has_fresh_match(ss);
+	}
+#endif
 	if (ss->ss_flags & IEEE80211_SCAN_NOPICK) {
 		/*
 		 * Manual/background scan, don't select+join the
