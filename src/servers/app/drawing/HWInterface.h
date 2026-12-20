@@ -241,9 +241,9 @@ public:
 	// _FrontBufferChanged() and nothing else writes it. Thread safe.
 	virtual	void				SetDamageReporting(bool complete) {}
 
-	// RenkuOS: direct GPU VRAM 3D overlay planes (used by Compositor on
-	// Mode-B backends such as VenusHWInterface so unobstructed 3D swapchains
-	// composite in GPU VRAM with zero host readback).
+	// RenkuOS: direct hardware composition overlay planes (used by Compositor
+	// when the active accelerant exposes composition layer hooks so
+	// unobstructed 3D/video buffers composite without host readback).
 			struct HardwareOverlay3D {
 				uint32			imageId;
 				int32			dstX;

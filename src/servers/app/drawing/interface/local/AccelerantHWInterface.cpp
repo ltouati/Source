@@ -172,6 +172,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccGetLayerCapabilities(NULL),
 	fAccValidateLayerBuffer(NULL),
 	fAccCommitLayers(NULL),
+	fCommittedLayerCount(0),
 
 	fModeCount(0),
 	fModeList(NULL),
@@ -1795,15 +1796,26 @@ AccelerantHWInterface::CommitLayers(const accelerant_layer* layers,
 	const team_id* ownerTeams, uint32 count, uint64* _sequence)
 {
 	AutoWriteLocker _(this);
+	return _CommitLayersLocked(layers, ownerTeams, count, _sequence);
+}
 
+
+status_t
+AccelerantHWInterface::_CommitLayersLocked(const accelerant_layer* layers,
+	const team_id* ownerTeams, uint32 count, uint64* _sequence)
+{
 	if (fAccCommitLayers == NULL || fAccValidateLayerBuffer == NULL
 		|| fLayerCaps.max_layers == 0) {
 		return B_NOT_SUPPORTED;
 	}
 	if (count > fLayerCaps.max_layers)
 		return B_BAD_VALUE;
-	if (count == 0)
-		return fAccCommitLayers(NULL, 0, _sequence);
+	if (count == 0) {
+		status_t rc = fAccCommitLayers(NULL, 0, _sequence);
+		if (rc == B_OK)
+			atomic_set(&fCommittedLayerCount, 0);
+		return rc;
+	}
 	if (layers == NULL || ownerTeams == NULL)
 		return B_BAD_VALUE;
 
@@ -1858,7 +1870,80 @@ AccelerantHWInterface::CommitLayers(const accelerant_layer* layers,
 			return vrc;
 	}
 
-	return fAccCommitLayers(layers, count, _sequence);
+	status_t rc = fAccCommitLayers(layers, count, _sequence);
+	if (rc == B_OK)
+		atomic_set(&fCommittedLayerCount, (int32)count);
+	return rc;
+}
+
+
+bool
+AccelerantHWInterface::SupportsHardware3DOverlays() const
+{
+	return fAccCommitLayers != NULL && fAccValidateLayerBuffer != NULL
+		&& fLayerCaps.max_layers > 0;
+}
+
+
+void
+AccelerantHWInterface::SyncHardware3DOverlays(
+	const HardwareOverlay3D* overlays, uint32 count)
+{
+	if (!SupportsHardware3DOverlays())
+		return;
+
+	if (count == 0) {
+		if (atomic_get(&fCommittedLayerCount) > 0)
+			(void)_CommitLayersLocked(NULL, NULL, 0, NULL);
+		return;
+	}
+
+	if (overlays == NULL)
+		return;
+
+	static const uint32 kMaxBridgeLayers = 16;
+	uint32 maxLayers = std::min(fLayerCaps.max_layers, kMaxBridgeLayers);
+	accelerant_layer layers[kMaxBridgeLayers];
+	team_id teams[kMaxBridgeLayers];
+	uint32 outCount = 0;
+
+	for (uint32 i = 0; i < count && outCount < maxLayers; i++) {
+		const HardwareOverlay3D& ov = overlays[i];
+		if (ov.imageId == 0 || ov.srcW == 0 || ov.srcH == 0
+			|| ov.dstW == 0 || ov.dstH == 0
+			|| ov.dstX < 0 || ov.dstY < 0
+			|| ov.srcW > UINT16_MAX + 1U || ov.srcH > UINT16_MAX + 1U
+			|| (uint64)ov.dstX + ov.dstW - 1ULL > UINT16_MAX
+			|| (uint64)ov.dstY + ov.dstH - 1ULL > UINT16_MAX) {
+			continue;
+		}
+
+		accelerant_layer& layer = layers[outCount];
+		memset(&layer, 0, sizeof(layer));
+		layer.size = sizeof(accelerant_layer);
+		layer.buffer = ov.imageId;
+		layer.source.left = 0;
+		layer.source.top = 0;
+		layer.source.right = (uint16)(ov.srcW - 1U);
+		layer.source.bottom = (uint16)(ov.srcH - 1U);
+		layer.destination.left = (uint16)ov.dstX;
+		layer.destination.top = (uint16)ov.dstY;
+		layer.destination.right = (uint16)((uint32)ov.dstX + ov.dstW - 1U);
+		layer.destination.bottom = (uint16)((uint32)ov.dstY + ov.dstH - 1U);
+		layer.z_order = ov.zOrder;
+		layer.alpha = 255;
+		layer.flags = ov.flags;
+		teams[outCount] = ov.ownerTeam;
+		outCount++;
+	}
+
+	if (outCount == 0) {
+		if (atomic_get(&fCommittedLayerCount) > 0)
+			(void)_CommitLayersLocked(NULL, NULL, 0, NULL);
+		return;
+	}
+
+	(void)_CommitLayersLocked(layers, teams, outCount, NULL);
 }
 
 

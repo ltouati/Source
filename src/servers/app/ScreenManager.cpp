@@ -20,7 +20,6 @@
 #include <Entry.h>
 #include <NodeMonitor.h>
 
-#include <dlfcn.h>
 #include <new>
 
 using std::nothrow;
@@ -224,30 +223,6 @@ ScreenManager::_ScanDrivers()
 	//	power and data here, and should do the scanning on our own
 
 #ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
-	// Optional external display backend (e.g., renku-venus package):
-	// dynamically load libvenus_hwinterface.so if installed; otherwise fall
-	// back cleanly to AccelerantHWInterface (UEFI GOP / VESA / native).
-	{
-		typedef HWInterface* (*create_hw_interface_fn)(uint32 index);
-		static const char* kExternalBackends[] = {
-			"/boot/system/lib/app_server/libvenus_hwinterface.so",
-			"/boot/system/non-packaged/lib/app_server/libvenus_hwinterface.so",
-		};
-		for (size_t i = 0; i < sizeof(kExternalBackends) / sizeof(kExternalBackends[0]); i++) {
-			void* lib = dlopen(kExternalBackends[i], RTLD_LAZY | RTLD_LOCAL);
-			if (lib == NULL)
-				continue;
-			create_hw_interface_fn createFn = (create_hw_interface_fn)dlsym(
-				lib, "renku_create_venus_hw_interface");
-			if (createFn != NULL) {
-				interface = createFn(0);
-				if (interface != NULL && _AddHWInterface(interface) != NULL)
-					return;
-			}
-			dlclose(lib);
-		}
-	}
-
 	bool initDrivers = true;
 	while (initDrivers) {
 		interface = new AccelerantHWInterface();

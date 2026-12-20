@@ -705,8 +705,8 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 
 /*!	Walks visible windows front-to-back and promotes completely unobstructed,
-	opaque, non-wobbling 3D VRAM windows into direct GPU overlay planes on
-	Mode-B backends (such as VenusHWInterface). Any window that is occluded,
+	opaque, non-wobbling external-buffer windows into hardware composition
+	layers when supported by the active accelerant. Any window that is occluded,
 	minimizing, wobbling, translucent, or glass-blurred is omitted so the
 	composited 2D WindowBuffer handles it cleanly without bleed-through.
 */

@@ -105,6 +105,10 @@ public:
 	virtual status_t			CommitLayers(const accelerant_layer* layers,
 									const team_id* ownerTeams, uint32 count,
 									uint64* _sequence = NULL);
+	virtual	bool				SupportsHardware3DOverlays() const;
+	virtual	void				SyncHardware3DOverlays(
+									const HardwareOverlay3D* overlays,
+									uint32 count);
 
 	// cursor handling
 	virtual	void				SetCursor(ServerCursor* cursor);
@@ -127,6 +131,10 @@ protected:
 	virtual	void				_DrawCursor(IntRect area) const;
 	virtual	void				_FrontBufferChanged(int32 left, int32 top,
 									int32 right, int32 bottom) const;
+			status_t			_CommitLayersLocked(
+									const accelerant_layer* layers,
+									const team_id* ownerTeams, uint32 count,
+									uint64* _sequence);
 
 private:
 			int					_OpenGraphicsDevice(int deviceNumber);
@@ -237,6 +245,7 @@ private:
 			accelerant_validate_layer_buffer fAccValidateLayerBuffer;
 			accelerant_commit_layers	fAccCommitLayers;
 			accelerant_layer_capabilities fLayerCaps;
+			int32						fCommittedLayerCount;
 
 			frame_buffer_config	fFrameBufferConfig;
 			int					fModeCount;
