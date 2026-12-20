@@ -89,6 +89,8 @@ enum {
 	B_ACCELERANT_SET_GAMMA_LUT,							/* optional */
 	B_ACCELERANT_SET_COLOR_TRANSFORM,					/* optional */
 	B_ACCELERANT_SET_HDR_METADATA,						/* optional */
+	B_ACCELERANT_SUSPEND = 0x10000200,		/* optional */
+	B_ACCELERANT_RESUME,					/* optional */
 
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000
 };
@@ -375,6 +377,12 @@ typedef status_t (*accelerant_set_color_transform)(const float* matrix);
 typedef status_t (*accelerant_set_hdr_metadata)(
 	const accelerant_hdr_metadata* metadata);
 	/* NULL restores SDR output. */
+
+typedef status_t (*accelerant_suspend)(void);
+typedef status_t (*accelerant_resume)(void);
+	/* app_server calls suspend before system sleep and resume after wake-up,
+	   then re-applies the active display mode. Both hooks must be provided
+	   together. */
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);

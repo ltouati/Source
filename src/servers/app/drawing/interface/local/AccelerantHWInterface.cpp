@@ -132,6 +132,10 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccDPMSMode(NULL),
 	fAccSetDPMSMode(NULL),
 
+	// power hooks
+	fAccSuspend(NULL),
+	fAccResume(NULL),
+
 	// brightness hooks
 	fAccSetBrightness(NULL),
 	fAccGetBrightness(NULL),
@@ -193,6 +197,8 @@ AccelerantHWInterface::AccelerantHWInterface()
 	//fSyncToken.counter = 0;
 	//fSyncToken.engine_id = 0;
 	memset(&fSyncToken, 0, sizeof(sync_token));
+	fPowerState.suspended = false;
+	fPowerState.had_mode = false;
 }
 
 
@@ -439,6 +445,16 @@ AccelerantHWInterface::_SetupDefaultHooks()
 		= (dpms_capabilities)fAccelerantHook(B_DPMS_CAPABILITIES, NULL);
 	fAccDPMSMode = (dpms_mode)fAccelerantHook(B_DPMS_MODE, NULL);
 	fAccSetDPMSMode = (set_dpms_mode)fAccelerantHook(B_SET_DPMS_MODE, NULL);
+
+	// suspend / resume (require both hooks together)
+	fAccSuspend = (accelerant_suspend)fAccelerantHook(
+		B_ACCELERANT_SUSPEND, NULL);
+	fAccResume = (accelerant_resume)fAccelerantHook(
+		B_ACCELERANT_RESUME, NULL);
+	if (!display_power_hooks_usable(fAccSuspend != NULL, fAccResume != NULL)) {
+		fAccSuspend = NULL;
+		fAccResume = NULL;
+	}
 
 	// brightness
 	fAccGetBrightness = (get_brightness)fAccelerantHook(B_GET_BRIGHTNESS, NULL);
@@ -1318,6 +1334,60 @@ AccelerantHWInterface::DPMSCapabilities()
 		return B_UNSUPPORTED;
 
 	return fAccDPMSCapabilities();
+}
+
+
+status_t
+AccelerantHWInterface::Suspend()
+{
+	AutoWriteLocker _(this);
+
+	if (!display_power_hooks_usable(fAccSuspend != NULL, fAccResume != NULL))
+		return B_NOT_SUPPORTED;
+	if (!display_power_should_suspend(&fPowerState))
+		return B_OK;
+
+	status_t status = fAccSuspend();
+	bool hasMode = fDisplayMode.virtual_width > 0
+		&& fDisplayMode.virtual_height > 0;
+	display_power_record_suspend(&fPowerState, status == B_OK, hasMode);
+	return status;
+}
+
+
+status_t
+AccelerantHWInterface::Resume()
+{
+	display_mode modeToRestore;
+	bool restoreMode = false;
+
+	{
+		AutoWriteLocker _(this);
+
+		if (!display_power_hooks_usable(fAccSuspend != NULL,
+				fAccResume != NULL)) {
+			return B_NOT_SUPPORTED;
+		}
+		if (!display_power_should_resume(&fPowerState))
+			return B_OK;
+
+		status_t status = fAccResume();
+		restoreMode = display_power_record_resume(&fPowerState,
+			status == B_OK);
+		if (status != B_OK)
+			return status;
+
+		if (restoreMode) {
+			modeToRestore = fDisplayMode;
+			// Force SetMode() to re-program hardware even for the same mode.
+			fDisplayMode.virtual_width = 0;
+			fDisplayMode.virtual_height = 0;
+		}
+	}
+
+	if (restoreMode)
+		return SetMode(modeToRestore);
+	return B_OK;
 }
 
 
