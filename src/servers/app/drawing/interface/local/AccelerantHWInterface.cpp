@@ -47,6 +47,7 @@
 #include "AccelerantBuffer.h"
 #include "MallocBuffer.h"
 #include "Overlay.h"
+#include "PresentPacing.h"
 #include "RGBColor.h"
 #include "ServerConfig.h"
 #include "ServerCursor.h"
@@ -140,6 +141,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fDamageReportingLock("damage reporting"),
 	fDamageReportingRequested(false),
 	fHasBackBuffer(false),
+	fAccGetPresentFeedback(NULL),
 	fDisplayThread(-1),
 	fDisplayQuitSem(-1),
 	fInternalPanelOn(true),
@@ -458,6 +460,9 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	fAccSetBrightness = (set_brightness)fAccelerantHook(B_SET_BRIGHTNESS, NULL);
 	fAccUpdateConnectedDisplays = (update_connected_displays)fAccelerantHook(
 		B_UPDATE_CONNECTED_DISPLAYS, NULL);
+	fAccGetPresentFeedback
+		= (accelerant_get_present_feedback)fAccelerantHook(
+			B_ACCELERANT_GET_PRESENT_FEEDBACK, NULL);
 
 	// damage reporting
 	fAccFlushRegion = (accelerant_flush_region)fAccelerantHook(
@@ -1322,6 +1327,22 @@ AccelerantHWInterface::_HotplugWatcher()
 	}
 
 	return B_OK;
+}
+
+
+status_t
+AccelerantHWInterface::GetPresentFeedback(
+	accelerant_present_feedback* feedback)
+{
+	if (fAccGetPresentFeedback == NULL)
+		return B_NOT_SUPPORTED;
+	if (feedback == NULL
+		|| !present_feedback_size_valid(feedback->size,
+			sizeof(accelerant_present_feedback))) {
+		return B_BAD_VALUE;
+	}
+
+	return fAccGetPresentFeedback(feedback);
 }
 
 
