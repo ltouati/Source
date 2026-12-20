@@ -2772,7 +2772,7 @@ Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight,
 	uint32 flags, const BRect& viewFrame)
 {
 	bool unchanged = false;
-	bool tokenOnlyChange = false;
+	bool syncOnly = false;
 	{
 		BAutolock _(fOverlay3DLock);
 		bool sameGeometry = (fHardwareOverlay3DWidth == srcWidth
@@ -2780,7 +2780,7 @@ Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight,
 			&& fHardwareOverlay3DFlags == flags
 			&& fHardwareOverlay3DFrame == viewFrame);
 		unchanged = (fHardwareOverlay3DImageId == imageId && sameGeometry);
-		tokenOnlyChange = composition_overlay_token_only_change(
+		syncOnly = composition_overlay_sync_only(
 			fHardwareOverlay3DImageId, imageId, sameGeometry,
 			IsHardwareOverlay3DActive());
 		fHardwareOverlay3DImageId = imageId;
@@ -2791,11 +2791,11 @@ Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight,
 		if (imageId == 0)
 			atomic_set(&fHardwareOverlay3DActive, 0);
 	}
-	if (IsHidden() || (unchanged && (imageId == 0 || IsHardwareOverlay3DActive())))
+	if (IsHidden() || (unchanged && imageId == 0))
 		return;
 	if (fDesktop != NULL) {
 		if (Compositor* compositor = fDesktop->GetCompositor()) {
-			if (tokenOnlyChange) {
+			if (syncOnly) {
 				compositor->SyncOverlaysOnly();
 				return;
 			}

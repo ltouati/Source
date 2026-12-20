@@ -329,19 +329,57 @@ TestAlphaPunchAndPremultipliedSrcOver()
 
 
 static void
+TestCopyOpaqueSpanVectorizedAndUnaligned()
+{
+	/* Verify all alignments mod 16 and lengths (0..33) with guard sentinels. */
+	static const size_t kLengths[] = { 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 33 };
+	const uint32_t kGuard = 0xDEADBEEFU;
+	uint32_t srcBuf[64];
+	uint32_t dstBuf[64];
+
+	for (size_t i = 0; i < 64; i++)
+		srcBuf[i] = (uint32_t)((i * 0x010203U) & 0x00FFFFFFU)
+			| (uint32_t)((i & 0x7FU) << 24);
+
+	for (size_t srcOff = 0; srcOff < 4; srcOff++) {
+		for (size_t dstOff = 0; dstOff < 4; dstOff++) {
+			for (size_t li = 0; li < sizeof(kLengths) / sizeof(kLengths[0]);
+				li++) {
+				size_t len = kLengths[li];
+				for (size_t i = 0; i < 64; i++)
+					dstBuf[i] = kGuard;
+
+				composition_copy_opaque_span(dstBuf + 1 + dstOff,
+					srcBuf + 1 + srcOff, len);
+
+				CHECK(dstBuf[dstOff] == kGuard);
+				CHECK(dstBuf[1 + dstOff + len] == kGuard);
+				for (size_t i = 0; i < len; i++) {
+					uint32_t expected = srcBuf[1 + srcOff + i] | 0xFF000000U;
+					CHECK(dstBuf[1 + dstOff + i] == expected);
+				}
+			}
+		}
+	}
+}
+
+
+static void
 TestOverlayTokenOnlyFastPath()
 {
-	/* Token-only swap on already-active overlay with identical geometry -> fast path */
-	CHECK(composition_overlay_token_only_change(100, 200, true, true));
-	/* Same token -> not a token-only change */
-	CHECK(!composition_overlay_token_only_change(100, 100, true, true));
+	/* Token swap on already-active overlay with identical geometry -> sync only */
+	CHECK(composition_overlay_sync_only(100, 200, true, true));
+	/* Same non-zero token re-registered -> sync only (pokes zero-wake idle) */
+	CHECK(composition_overlay_sync_only(100, 100, true, true));
 	/* First activation (oldId == 0) or deactivation (newId == 0) -> full composite */
-	CHECK(!composition_overlay_token_only_change(0, 200, true, true));
-	CHECK(!composition_overlay_token_only_change(100, 0, true, true));
+	CHECK(!composition_overlay_sync_only(0, 200, true, true));
+	CHECK(!composition_overlay_sync_only(100, 0, true, true));
 	/* Geometry changed -> full composite */
-	CHECK(!composition_overlay_token_only_change(100, 200, false, true));
+	CHECK(!composition_overlay_sync_only(100, 200, false, true));
+	CHECK(!composition_overlay_sync_only(100, 100, false, true));
 	/* Not yet promoted active -> full composite */
-	CHECK(!composition_overlay_token_only_change(100, 200, true, false));
+	CHECK(!composition_overlay_sync_only(100, 200, true, false));
+	CHECK(!composition_overlay_sync_only(100, 100, true, false));
 }
 
 
@@ -356,6 +394,7 @@ main()
 	TestUnderlayCapabilityAndFlag();
 	TestCaptureRequestValidation();
 	TestAlphaPunchAndPremultipliedSrcOver();
+	TestCopyOpaqueSpanVectorizedAndUnaligned();
 	TestOverlayTokenOnlyFastPath();
 
 	printf("%d of %d checks failed\n", sFailures, sChecks);

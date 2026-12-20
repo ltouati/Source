@@ -11,6 +11,10 @@
 #endif
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+#if defined(__SSE2__)
+#	include <emmintrin.h>
+#endif
 
 
 /* Portable copies of capability flags so host tests need no Haiku headers. */
@@ -207,7 +211,17 @@ composition_capture_request_valid(uint32_t reqSize, size_t minSize,
 static inline void
 composition_copy_opaque_span(uint32_t* dst, const uint32_t* src, size_t count)
 {
-	for (size_t i = 0; i < count; i++)
+	size_t i = 0;
+#if defined(__SSE2__)
+	const __m128i alphaMask = _mm_set1_epi32((int)0xFF000000U);
+	for (; i + 4 <= count; i += 4) {
+		__m128i v;
+		memcpy(&v, src + i, sizeof(v));
+		v = _mm_or_si128(v, alphaMask);
+		memcpy(dst + i, &v, sizeof(v));
+	}
+#endif
+	for (; i < count; i++)
 		dst[i] = src[i] | 0xFF000000U;
 }
 
@@ -260,17 +274,17 @@ composition_composite_desktop_over_underlay(uint8_t out[4],
 }
 
 
-/*!	Returns true when an overlay registration only swapped its buffer handle on
-	an already-active hardware layer with identical geometry/flags, so 2D
-	desktop pixels (including any punched underlay hole) are unchanged and
-	Compositor can sync the updated layer handle without re-compositing 2D.
+/*!	Returns true when an overlay registration keeps the same geometry and flags
+	on an already-active hardware layer with a non-zero buffer handle (either a
+	buffer-token swap or a same-token frame poke), so 2D desktop pixels are
+	unchanged and Compositor can sync the layer without re-compositing 2D.
 */
 static inline bool
-composition_overlay_token_only_change(uint32_t oldImageId, uint32_t newImageId,
+composition_overlay_sync_only(uint32_t oldImageId, uint32_t newImageId,
 	bool sameGeometryAndFlags, bool alreadyActive)
 {
 	return alreadyActive && sameGeometryAndFlags
-		&& oldImageId != 0 && newImageId != 0 && oldImageId != newImageId;
+		&& oldImageId != 0 && newImageId != 0;
 }
 
 
