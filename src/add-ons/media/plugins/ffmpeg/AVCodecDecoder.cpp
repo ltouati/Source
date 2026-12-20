@@ -14,6 +14,7 @@
 
 
 #include "AVCodecDecoder.h"
+#include <graphics/venus/venus_video_overlay.h>
 
 #include <new>
 
@@ -134,7 +135,12 @@ AVCodecDecoder::AVCodecDecoder()
 	fBufferSinkContext(NULL),
 	fBufferSourceContext(NULL),
 	fFilterGraph(NULL),
-	fFilterFrame(NULL)
+	fFilterFrame(NULL),
+	fVenusVideo(NULL),
+	fVenusOverlayIo(NULL),
+	fVenusScanoutToken(0),
+	fVenusSkippedCpuCopy(false),
+	fVenusInterlacedSeen(false)
 {
 	TRACE("AVCodecDecoder::AVCodecDecoder()\n");
 }
@@ -151,6 +157,9 @@ AVCodecDecoder::~AVCodecDecoder()
 			conversionTime / profileCounter, fFrame);
 	}
 #endif
+
+	delete fVenusVideo;
+	fVenusVideo = NULL;
 
 	swr_free(&fResampleContext);
 	free(fChunkBuffer);
@@ -287,6 +296,8 @@ AVCodecDecoder::SeekedTo(int64 frame, bigtime_t time)
 	status_t ret = B_OK;
 	// Reset the FFmpeg codec to flush buffers, so we keep the sync
 	if (fCodecInitDone) {
+		if (fVenusVideo != NULL)
+			fVenusVideo->Reset();
 		avcodec_flush_buffers(fCodecContext);
 		_ResetTempPacket();
 	}
@@ -318,6 +329,8 @@ AVCodecDecoder::NegotiateOutputFormat(media_format* inOutFormat)
 #endif
 
 	// close any previous instance
+	delete fVenusVideo;
+	fVenusVideo = NULL;
 	if (fCodecContext != NULL) {
 		fCodecContext->extradata = NULL;
 		avcodec_free_context(&fCodecContext);
@@ -401,6 +414,15 @@ AVCodecDecoder::_AllocateCodecContext(const AVCodec* codec)
 status_t
 AVCodecDecoder::_OpenVideoCodec()
 {
+	delete fVenusVideo;
+	fVenusVideo = NULL;
+
+	if (fCodec != NULL) {
+		fVenusVideo = VenusVideoBridge::Create(fCodec->id,
+			fCodecContext->width, fCodecContext->height,
+			reinterpret_cast<const uint8_t*>(fExtraData), fExtraDataSize);
+	}
+
 	if (avcodec_open2(fCodecContext, fContextCodec, NULL) >= 0) {
 		if (fContextCodec != fCodec) {
 			TRACE("AVCodecDecoder: %s instead of %s\n", fContextCodec->name,
@@ -737,16 +759,34 @@ status_t
 AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 	media_header* mediaHeader, media_decode_info* info)
 {
+	renku_video_overlay_io* overlayIo = NULL;
+	if (info != NULL && info->codec_data != NULL
+		&& info->codec_data_size == sizeof(renku_video_overlay_io)) {
+		renku_video_overlay_io* candidate
+			= static_cast<renku_video_overlay_io*>(info->codec_data);
+		if (candidate->magic == RENKU_VIDEO_OVERLAY_MAGIC) {
+			overlayIo = candidate;
+			overlayIo->out_scanout_token = 0;
+			overlayIo->out_src_width = 0;
+			overlayIo->out_src_height = 0;
+			overlayIo->out_flags = 0;
+		}
+	}
+
 	// A frame decoded now can be converted straight into outBuffer, which
 	// saves a copy of the whole picture (about 11 ms for 1080p on a JH7110);
 	// the one decoded while negotiating the format is in fDecodedData.
 	bool decodeNow = fDecodedDataSizeInBytes == 0;
 	status_t videoDecodingStatus = B_OK;
+	fVenusScanoutToken = 0;
+	fVenusSkippedCpuCopy = false;
 	if (decodeNow) {
+		fVenusOverlayIo = overlayIo;
 		fConvertTarget = static_cast<uint8_t*>(outBuffer);
 		fConvertedToTarget = false;
 		videoDecodingStatus = _DecodeNextVideoFrame();
 		fConvertTarget = NULL;
+		fVenusOverlayIo = NULL;
 	}
 
 	if (videoDecodingStatus != B_OK)
@@ -756,6 +796,14 @@ AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 	*mediaHeader = fHeader;
 	if (!decodeNow || !fConvertedToTarget)
 		memcpy(outBuffer, fDecodedData, mediaHeader->size_used);
+
+	if (overlayIo != NULL && decodeNow && fVenusScanoutToken != 0) {
+		overlayIo->out_scanout_token = fVenusScanoutToken;
+		overlayIo->out_src_width = (uint32)fOutputWidth;
+		overlayIo->out_src_height = (uint32)fOutputHeight;
+		overlayIo->out_flags = fVenusSkippedCpuCopy
+			? RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY : 0;
+	}
 
 	fDecodedDataSizeInBytes = 0;
 
@@ -1387,6 +1435,57 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 	bigtime_t startTime = system_time();
 #endif
 
+	if (fVenusVideo != NULL) {
+		bool wantBgra = (fOutputColorSpace == B_RGB32);
+		bool exportScanout = wantBgra && fVenusOverlayIo != NULL
+			&& (fVenusOverlayIo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT) != 0;
+		bool skipCpuCopy = exportScanout && !fVenusInterlacedSeen
+			&& (fVenusOverlayIo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY) != 0;
+		bool frameReady = false;
+		uint32 scanoutToken = 0;
+		bool skippedCpu = false;
+		do {
+			status_t loadingChunkStatus
+				= _LoadNextChunkIfNeededAndAssignStartTime();
+			if (loadingChunkStatus == B_LAST_BUFFER_ERROR)
+				return _FlushOneVideoFrameFromDecoderBuffer();
+			if (loadingChunkStatus != B_OK)
+				return loadingChunkStatus;
+
+			status_t decStatus = fVenusVideo->DecodePacket(
+				fTempPacket->data, (size_t)fTempPacket->size,
+				fTempPacket->pts, wantBgra, exportScanout, skipCpuCopy,
+				fRawDecodedPicture, &frameReady, &scanoutToken, &skippedCpu);
+
+			if (decStatus == B_LAST_BUFFER_ERROR) {
+				fTempPacket->data = NULL;
+				fTempPacket->size = 0;
+				return B_LAST_BUFFER_ERROR;
+			}
+			if (decStatus != B_OK) {
+				// Graceful fallback to software decoding (keep fTempPacket intact!)
+				delete fVenusVideo;
+				fVenusVideo = NULL;
+				break;
+			}
+
+			fTempPacket->data = NULL;
+			fTempPacket->size = 0;
+		} while (!frameReady);
+
+		if (fVenusVideo != NULL && frameReady) {
+			fVenusScanoutToken = scanoutToken;
+			fVenusSkippedCpuCopy = skippedCpu;
+			if ((fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED) != 0)
+				fVenusInterlacedSeen = true;
+			fCodecContext->pix_fmt
+				= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
+			return _HandleNewVideoFrameAndUpdateSystemState();
+		}
+	}
+
 	error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
 
 	if (error == AVERROR_EOF)
@@ -1681,6 +1780,31 @@ AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 status_t
 AVCodecDecoder::_FlushOneVideoFrameFromDecoderBuffer()
 {
+	if (fVenusVideo != NULL) {
+		bool wantBgra = (fOutputColorSpace == B_RGB32);
+		bool exportScanout = wantBgra && fVenusOverlayIo != NULL
+			&& (fVenusOverlayIo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT) != 0;
+		bool skipCpuCopy = exportScanout && !fVenusInterlacedSeen
+			&& (fVenusOverlayIo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY) != 0;
+		bool frameReady = false;
+		uint32 scanoutToken = 0;
+		bool skippedCpu = false;
+		status_t rc = fVenusVideo->FlushDrain(wantBgra, exportScanout,
+			skipCpuCopy, fRawDecodedPicture, &frameReady, &scanoutToken,
+			&skippedCpu);
+		if (rc != B_OK || !frameReady)
+			return B_LAST_BUFFER_ERROR;
+		fVenusScanoutToken = scanoutToken;
+		fVenusSkippedCpuCopy = skippedCpu;
+		if ((fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED) != 0)
+			fVenusInterlacedSeen = true;
+		fCodecContext->pix_fmt
+			= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
+		return _HandleNewVideoFrameAndUpdateSystemState();
+	}
+
 	// Tell the decoder there is nothing to send anymore
 	avcodec_send_packet(fCodecContext, NULL);
 
@@ -1773,6 +1897,12 @@ AVCodecDecoder::_UpdateMediaHeaderForVideoFrame()
 status_t
 AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 {
+	if (fVenusSkippedCpuCopy) {
+		fDecodedDataSizeInBytes = fHeader.size_used;
+		fConvertedToTarget = true;
+		return B_OK;
+	}
+
 	int displayWidth = fRawDecodedPicture->width;
 	int displayHeight = fRawDecodedPicture->height;
 	AVFrame deinterlacedPicture;
@@ -1798,6 +1928,36 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 		_ProcessFilterGraph(&deinterlacedPicture, &rawPicture,
 			fCodecContext->pix_fmt, displayWidth, displayHeight);
 		useDeinterlacedPicture = true;
+	}
+
+	if (!useDeinterlacedPicture && fOutputColorSpace == B_RGB32
+		&& fRawDecodedPicture->format == AV_PIX_FMT_BGRA
+		&& fRawDecodedPicture->data[0] != NULL) {
+		fDecodedDataSizeInBytes = fHeader.size_used;
+		uint32 bytesPerRow = fHeader.u.raw_video.bytes_per_row;
+		uint32 srcStride = (uint32)fRawDecodedPicture->linesize[0];
+		uint32 copyRow = (uint32)displayWidth * 4;
+		if (copyRow <= bytesPerRow && copyRow <= srcStride) {
+			uint8_t* dst = fConvertTarget;
+			if (dst == NULL) {
+				if (fDecodedData == NULL) {
+					const size_t kOptimalAlignmentForColorConversion = 64;
+					posix_memalign(reinterpret_cast<void**>(&fDecodedData),
+						kOptimalAlignmentForColorConversion,
+						fDecodedDataSizeInBytes + 63);
+				}
+				if (fDecodedData == NULL)
+					return B_NO_MEMORY;
+				dst = fDecodedData;
+			}
+			const uint8_t* src = fRawDecodedPicture->data[0];
+			for (int y = 0; y < displayHeight; y++) {
+				memcpy(dst + (size_t)y * bytesPerRow,
+					src + (size_t)y * srcStride, copyRow);
+			}
+			fConvertedToTarget = (dst == fConvertTarget && fConvertTarget != NULL);
+			return B_OK;
+		}
 	}
 
 	// Some decoders do not set pix_fmt until they have decoded 1 frame

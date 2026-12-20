@@ -1343,6 +1343,13 @@ add_safe_mode_menu()
 	item->SetHelpText("Puts the system into safe mode. This can be enabled "
 		"independently from the other options.");
 
+#if defined(BOOT_SUPPORT_ELF64) && (defined(__i386__) || defined(__x86_64__))
+	safeMenu->AddItem(item = new(nothrow) MenuItem("Disable GPU microVM"));
+	item->SetData(B_SAFEMODE_DISABLE_GPU_MICROVM);
+	item->SetType(MENU_ITEM_MARKABLE);
+	item->SetHelpText("Uses the native display driver instead of Reverse Venus.");
+#endif
+
 	safeMenu->AddItem(item = new(nothrow) MenuItem("Disable user add-ons"));
 	item->SetData(B_SAFEMODE_DISABLE_USER_ADD_ONS);
 	item->SetType(MENU_ITEM_MARKABLE);

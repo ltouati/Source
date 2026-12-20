@@ -119,6 +119,7 @@ Compositor::Compositor(Desktop* desktop)
 	:
 	fDesktop(desktop),
 	fLock("compositor"),
+	fPresentLock("compositor present"),
 	fDamageLock("compositor damage"),
 	fFrame(0),
 	fWakePending(false),
@@ -235,11 +236,14 @@ void
 Compositor::ScreenTaken()
 {
 	{
-		// _Composite() looks at the owner of the screen with this held.
+		// _Composite() and _Present() look at the owner of the screen with
+		// these held. Lock order: fLock then fPresentLock.
 		BAutolock _(fLock);
+		BAutolock presentLocker(fPresentLock);
 	}
 
-	// The application draws to the first page.
+	// The application draws to the first page; clear any Mode-B 3D overlays.
+	fDesktop->HWInterface()->SyncHardware3DOverlays(NULL, 0);
 	fDesktop->HWInterface()->SetPageFlipping(false);
 }
 
@@ -392,7 +396,7 @@ Compositor::_Present(const BRegion& region)
 	if (region.CountRects() == 0)
 		return;
 
-	BAutolock _(fLock);
+	BAutolock _(fPresentLock);
 
 	::HWInterface* interface = fDesktop->HWInterface();
 	if (!interface->LockParallelAccess())
@@ -665,6 +669,9 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	if (keep.CountRects() > 0)
 		_RestorePixels(target, keep, fSavedPixels);
 
+	if (interface->SupportsHardware3DOverlays())
+		_SyncHardware3DOverlays(interface, target);
+
 	if (present != NULL) {
 		present->Include(&changed);
 		if (changed.CountRects() > 0)
@@ -679,6 +686,137 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	// It is looked at again in the next frame. The window's own damage brings
 	// it back when it is done, and so does running out of time.
 	Composite(held);
+}
+
+
+/*!	Walks visible windows front-to-back and promotes completely unobstructed,
+	opaque, non-wobbling 3D VRAM windows into direct GPU overlay planes on
+	Mode-B backends (such as VenusHWInterface). Any window that is occluded,
+	minimizing, wobbling, translucent, or glass-blurred is omitted so the
+	composited 2D WindowBuffer handles it cleanly without bleed-through.
+*/
+void
+Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
+	RenderingBuffer* target)
+{
+	static const uint32 kMaxHardwareOverlays = 8;
+	static const uint32 kMaxOverlaysPerTeam = 4;
+	::HWInterface::HardwareOverlay3D frontToBack[kMaxHardwareOverlays];
+	uint32 count = 0;
+	team_id teamIds[kMaxHardwareOverlays];
+	uint32 teamCounts[kMaxHardwareOverlays];
+	uint32 teamEntryCount = 0;
+
+	const BRect screenBounds((BRect)target->Bounds());
+	BRegion occluded;
+
+	// Minimizing genie-lamp snapshots float above every normal window.
+	for (size_t i = 0; i < fWobbles.size(); i++) {
+		Wobble* wobble = fWobbles[i];
+		if (wobble->isLamp && wobble->ready && !wobble->snapshot.empty())
+			occluded.Include(&wobble->area);
+	}
+
+	WindowList& windows = fDesktop->CurrentWindows();
+	int32 workspace = fDesktop->CurrentWorkspace();
+	for (Window* window = windows.LastWindow(); window != NULL;
+			window = window->PreviousWindow(workspace)) {
+		if (window->IsHidden() || !window->IsBufferReady()) {
+			window->SetHardwareOverlay3DActive(false);
+			continue;
+		}
+		if (window->TopLayerStackWindow() != window) {
+			window->SetHardwareOverlay3DActive(false);
+			continue;
+		}
+
+		Wobble* wobble = _WobbleFor(window);
+		bool isWobbling = (wobble != NULL && wobble->ready && !wobble->flat);
+		if (wobble != NULL && wobble->isLamp && !wobble->ready) {
+			window->SetHardwareOverlay3DActive(false);
+			continue;
+		}
+
+		uint32 imageId = 0;
+		uint32 srcW = 0;
+		uint32 srcH = 0;
+		uint32 ovFlags = 0;
+		BRect viewFrame;
+		window->GetHardwareOverlay3D(imageId, srcW, srcH, ovFlags, viewFrame);
+
+		team_id ownerTeam = window->ServerWindow() != NULL
+			? window->ServerWindow()->ClientTeam() : -1;
+		uint32 teamSlot = teamEntryCount;
+		uint32 teamUsed = 0;
+		if (ownerTeam > 0) {
+			for (uint32 t = 0; t < teamEntryCount; t++) {
+				if (teamIds[t] == ownerTeam) {
+					teamSlot = t;
+					teamUsed = teamCounts[t];
+					break;
+				}
+			}
+		}
+
+		bool promoted = false;
+		if (imageId != 0 && ownerTeam > 0 && count < kMaxHardwareOverlays
+			&& teamUsed < kMaxOverlaysPerTeam
+			&& !isWobbling
+			&& window->CompositeAlpha() == 255
+			&& !window->IsTransparent()
+			&& fGlass < 2) {
+			const BRegion& content = window->CompositeContentRegion();
+			if (content.CountRects() == 1) {
+				BRect dst = content.Frame();
+				if (viewFrame.IsValid()) {
+					BRect sub = viewFrame;
+					sub.OffsetBy(window->Frame().LeftTop());
+					dst = dst & sub;
+				}
+				if (dst.IsValid() && screenBounds.Contains(dst)
+					&& !occluded.Intersects(dst)) {
+					::HWInterface::HardwareOverlay3D& ov = frontToBack[count++];
+					ov.imageId = imageId;
+					ov.dstX = (int32)dst.left;
+					ov.dstY = (int32)dst.top;
+					ov.dstW = (uint32)(dst.IntegerWidth() + 1);
+					ov.dstH = (uint32)(dst.IntegerHeight() + 1);
+					ov.srcW = srcW;
+					ov.srcH = srcH;
+					ov.zOrder = 0;
+					ov.flags = ovFlags;
+					ov.ownerTeam = ownerTeam;
+					if (teamSlot == teamEntryCount) {
+						teamIds[teamEntryCount] = ownerTeam;
+						teamCounts[teamEntryCount] = 1;
+						teamEntryCount++;
+					} else {
+						teamCounts[teamSlot]++;
+					}
+					promoted = true;
+				}
+			}
+		}
+		window->SetHardwareOverlay3DActive(promoted);
+
+		// Record this window (and its shadow) as occluding anything behind it.
+		if (isWobbling) {
+			occluded.Include(&wobble->area);
+		} else {
+			occluded.Include(&window->CompositeRegion());
+			const WindowShape& shape = window->Shape();
+			if (shape.HasShadow())
+				occluded.Include(shape.ShadowFrame());
+		}
+	}
+
+	// Present overlays in back-to-front painter's order.
+	::HWInterface::HardwareOverlay3D ordered[kMaxHardwareOverlays];
+	for (uint32 i = 0; i < count; i++) {
+		ordered[i] = frontToBack[count - 1 - i];
+		ordered[i].zOrder = i;
+	}
+	interface->SyncHardware3DOverlays(ordered, count);
 }
 
 
