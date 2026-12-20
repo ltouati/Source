@@ -142,6 +142,9 @@ public:
 			bool				IsDirectScreenLocked() const
 									{ return fDirectScreenTeam != -1; }
 			bool				HasDirectFrontBufferAccess();
+	// A window started (+1) or stopped (-1) drawing to the front buffer
+	// itself, which app_server then can't report to the driver.
+			void				FrontBufferWritersChanged(int32 delta);
 
 			const ::VirtualScreen& VirtualScreen() const
 									{ return fVirtualScreen; }
@@ -297,6 +300,7 @@ private:
 			WindowList&			_Windows(int32 index);
 
 			void				_FlushPendingColors();
+			void				_UpdateDamageReporting();
 
 			void				_LaunchInputServer();
 			void				_GetLooperName(char* name, size_t size);
@@ -376,6 +380,8 @@ private:
 			MultiLocker			fScreenLock;
 			BLocker				fDirectScreenLock;
 			team_id				fDirectScreenTeam;
+			int32				fFrontBufferWriters;
+			BLocker				fDamageReportingLock;
 			int32				fCurrentWorkspace;
 			int32				fPreviousWorkspace;
 
