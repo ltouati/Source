@@ -167,6 +167,7 @@ struct nvmm_ioc_ctl {
 #define NVMM_IOC_HVA_UNMAP		_IOW ('N', 14, struct nvmm_ioc_hva_unmap)
 #define NVMM_IOC_VCPU_INTWIN		_IOW ('N', 15, struct nvmm_ioc_vcpu_intwin)
 #define NVMM_IOC_CTL			_IOW ('N', 20, struct nvmm_ioc_ctl)
+#define NVMM_IOC_HVA_ATTACH		_IOW ('N', 41, struct nvmm_ioc_hva_map)
 
 struct nvmm_ioc_ioapic_ctrl {
 	nvmm_machid_t machid;

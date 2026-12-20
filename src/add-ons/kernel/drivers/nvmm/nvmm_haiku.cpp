@@ -365,6 +365,7 @@ os_curcpu_tss_sel()
 struct haiku_vmobj {
 	VMCache *cache;
 	int32	ref_count;
+	bool	borrowed;
 };
 
 
@@ -625,6 +626,7 @@ os_vmobj_create(voff_t size)
 		return NULL;
 	}
 	ret->ref_count = 0;
+	ret->borrowed = false;
 	ret->cache->temporary = 1;
 	ret->cache->virtual_base = 0;
 	ret->cache->virtual_end = size;
@@ -647,31 +649,33 @@ os_vmobj_rel(os_vmobj_t *vmobj)
 	if (previous != 0)
 		return;
 
-	while (true) {
-		vmobj->cache->Lock();
-		VMArea *area = vmobj->cache->areas.First();
-		if (area == NULL) {
+	if (!vmobj->borrowed) {
+		while (true) {
+			vmobj->cache->Lock();
+			VMArea *area = vmobj->cache->areas.First();
+			if (area == NULL) {
+				vmobj->cache->Unlock();
+				break;
+			}
+			vaddr_t start = area->Base();
+			VMAddressSpace *address_space = area->address_space;
+			address_space->Get();
 			vmobj->cache->Unlock();
-			break;
-		}
-		vaddr_t start = area->Base();
-		VMAddressSpace *address_space = area->address_space;
-		address_space->Get();
-		vmobj->cache->Unlock();
-		
-		address_space->WriteLock();
-		if (address_space->LookupArea(start) != area
-				|| area->cache != vmobj->cache) {
-			// Something changed; restart.
+
+			address_space->WriteLock();
+			if (address_space->LookupArea(start) != area
+					|| area->cache != vmobj->cache) {
+				// Something changed; restart.
+				address_space->WriteUnlock();
+				address_space->Put();
+				continue;
+			}
+
+			vm_unmap_address_range(address_space, start, area->Size(), true);
+
 			address_space->WriteUnlock();
 			address_space->Put();
-			continue;
 		}
-
-		vm_unmap_address_range(address_space, start, area->Size(), true);
-
-		address_space->WriteUnlock();
-		address_space->Put();
 	}
 
 	vmobj->cache->ReleaseRef();
@@ -689,6 +693,68 @@ address_space_for(os_vmmap_t *map)
 
 	ASSERT(map->address_space != NULL);
 	return map->address_space;
+}
+
+
+extern "C" os_vmobj_t *
+os_vmobj_attach_user(os_vmmap_t *map, vaddr_t addr, vsize_t size,
+	voff_t *offset_out)
+{
+	if (map != &sDummyCurrentProcessMap || size == 0 || offset_out == NULL)
+		return NULL;
+
+	VMAddressSpace *addressSpace = address_space_for(map);
+	if (addressSpace == NULL || addressSpace == VMAddressSpace::GetKernel())
+		return NULL;
+
+	if (addressSpace->ReadLock() != B_OK)
+		return NULL;
+
+	VMArea *area = addressSpace->LookupArea(addr);
+	if (area == NULL
+			|| addr < area->Base()
+			|| size > area->Size()
+			|| (addr - area->Base()) > area->Size() - size
+			|| (area->protection & (B_READ_AREA | B_WRITE_AREA))
+				!= (B_READ_AREA | B_WRITE_AREA)
+			|| area->cache == NULL) {
+		addressSpace->ReadUnlock();
+		return NULL;
+	}
+
+	VMCache *cache = area->cache;
+	cache->Lock();
+	if (cache->type != CACHE_TYPE_RAM
+			|| cache->source != NULL
+			|| area->page_protections != NULL
+			|| area->cache_offset < 0) {
+		cache->Unlock();
+		addressSpace->ReadUnlock();
+		return NULL;
+	}
+
+	voff_t delta = (voff_t)(addr - area->Base());
+	voff_t cacheOff = area->cache_offset + delta;
+	if (delta < 0 || cacheOff < area->cache_offset) {
+		cache->Unlock();
+		addressSpace->ReadUnlock();
+		return NULL;
+	}
+
+	cache->AcquireRefLocked();
+	cache->Unlock();
+	addressSpace->ReadUnlock();
+
+	os_vmobj_t *ret = (os_vmobj_t *)os_mem_alloc(sizeof(os_vmobj_t));
+	if (ret == NULL) {
+		cache->ReleaseRef();
+		return NULL;
+	}
+	ret->cache = cache;
+	ret->ref_count = 0;
+	ret->borrowed = true;
+	*offset_out = cacheOff;
+	return ret;
 }
 
 

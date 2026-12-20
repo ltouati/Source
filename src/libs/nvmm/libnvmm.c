@@ -533,6 +533,23 @@ nvmm_hva_map(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 }
 
 int
+nvmm_hva_attach(struct nvmm_machine *mach, uintptr_t hva, size_t size)
+{
+	struct nvmm_ioc_hva_map args;
+	int ret;
+
+	args.machid = mach->machid;
+	args.hva = hva;
+	args.size = size;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_HVA_ATTACH, &args);
+	if (ret == -1)
+		return -1;
+
+	return 0;
+}
+
+int
 nvmm_hva_unmap(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 {
 	struct nvmm_ioc_hva_unmap args;
