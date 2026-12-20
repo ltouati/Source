@@ -352,8 +352,8 @@ test_full_hdmi_bringup_and_teardown_sequence()
 	mmio.writeCount = 0;
 	mmio.totalDelayUs = 0;
 	CHECK(hsw_pre_enable_hdmi(&ops, 3, 1, 2200, 148500, 0, 0) == B_OK);
-	int wPllOff = find_write(mmio, 0x46040, (uint32)WRPLL_PLL_ENABLE, 0);
-	int wPllOn = find_write(mmio, 0x46040, (uint32)WRPLL_PLL_ENABLE,
+	wPllOff = find_write(mmio, 0x46040, (uint32)WRPLL_PLL_ENABLE, 0);
+	wPllOn = find_write(mmio, 0x46040, (uint32)WRPLL_PLL_ENABLE,
 		(uint32)WRPLL_PLL_ENABLE);
 	CHECK(wPllOff >= 0 && wPllOn > wPllOff && mmio.totalDelayUs >= 40);
 
@@ -541,7 +541,8 @@ test_edp_panel_fitter_stop_timeout()
 	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
 		3040, 337750) == B_TIMED_OUT);
 	CHECK(find_write(mmio, INTEL_DISPLAY_A_PIPE_SIZE) < 0
-		&& find_write(mmio, kPfCtlA) < 0
+		&& find_write(mmio, PCH_PANEL_FITTER_BASE_REGISTER
+			+ PCH_PANEL_FITTER_CONTROL) < 0
 		&& find_write(mmio, PIPE_DDI_FUNC_CTL_EDP) < 0);
 	CHECK((reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP)
 			& (uint32)INTEL_PIPE_ENABLED) != 0

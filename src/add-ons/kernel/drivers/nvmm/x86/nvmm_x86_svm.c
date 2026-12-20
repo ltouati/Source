@@ -1814,6 +1814,15 @@ svm_exit_evt(struct svm_cpudata *cpudata, struct vmcb *vmcb)
 	cpudata->evt_pending = true;
 }
 
+#define SVM_SEG_ATTRIB_TYPE		__BITS(3,0)
+#define SVM_SEG_ATTRIB_S		__BIT(4)
+#define SVM_SEG_ATTRIB_DPL		__BITS(6,5)
+#define SVM_SEG_ATTRIB_P		__BIT(7)
+#define SVM_SEG_ATTRIB_AVL		__BIT(8)
+#define SVM_SEG_ATTRIB_L		__BIT(9)
+#define SVM_SEG_ATTRIB_DEF		__BIT(10)
+#define SVM_SEG_ATTRIB_G		__BIT(11)
+
 static int
 svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
     struct nvmm_vcpu_exit *exit)
@@ -2107,15 +2116,6 @@ svm_vcpu_msr_allow(uint8_t *bitmap, uint64_t msr, bool read, bool write)
 		bitmap[byte] &= ~(SVM_MSRBM_WRITE << bitoff);
 	}
 }
-
-#define SVM_SEG_ATTRIB_TYPE		__BITS(3,0)
-#define SVM_SEG_ATTRIB_S		__BIT(4)
-#define SVM_SEG_ATTRIB_DPL		__BITS(6,5)
-#define SVM_SEG_ATTRIB_P		__BIT(7)
-#define SVM_SEG_ATTRIB_AVL		__BIT(8)
-#define SVM_SEG_ATTRIB_L		__BIT(9)
-#define SVM_SEG_ATTRIB_DEF		__BIT(10)
-#define SVM_SEG_ATTRIB_G		__BIT(11)
 
 static void
 svm_vcpu_setstate_seg(const struct nvmm_x64_state_seg *seg,

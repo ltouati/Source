@@ -2512,6 +2512,16 @@ vmx_exit_evt(struct nvmm_cpu *vcpu)
 	cpudata->evt_pending = true;
 }
 
+#define VMX_SEG_ATTRIB_TYPE		__BITS(3,0)
+#define VMX_SEG_ATTRIB_S		__BIT(4)
+#define VMX_SEG_ATTRIB_DPL		__BITS(6,5)
+#define VMX_SEG_ATTRIB_P		__BIT(7)
+#define VMX_SEG_ATTRIB_AVL		__BIT(12)
+#define VMX_SEG_ATTRIB_L		__BIT(13)
+#define VMX_SEG_ATTRIB_DEF		__BIT(14)
+#define VMX_SEG_ATTRIB_G		__BIT(15)
+#define VMX_SEG_ATTRIB_UNUSABLE		__BIT(16)
+
 static int
 vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
     struct nvmm_vcpu_exit *exit)
@@ -2850,16 +2860,6 @@ vmx_vcpu_msr_allow(uint8_t *bitmap, uint64_t msr, bool read, bool write)
 		bitmap[2048 + byte] &= ~__BIT(bitoff);
 	}
 }
-
-#define VMX_SEG_ATTRIB_TYPE		__BITS(3,0)
-#define VMX_SEG_ATTRIB_S		__BIT(4)
-#define VMX_SEG_ATTRIB_DPL		__BITS(6,5)
-#define VMX_SEG_ATTRIB_P		__BIT(7)
-#define VMX_SEG_ATTRIB_AVL		__BIT(12)
-#define VMX_SEG_ATTRIB_L		__BIT(13)
-#define VMX_SEG_ATTRIB_DEF		__BIT(14)
-#define VMX_SEG_ATTRIB_G		__BIT(15)
-#define VMX_SEG_ATTRIB_UNUSABLE		__BIT(16)
 
 static void
 vmx_vcpu_setstate_seg(const struct nvmm_x64_state_seg *segs, int idx)
