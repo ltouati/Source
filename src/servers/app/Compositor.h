@@ -51,6 +51,10 @@ public:
 			// anywhere, and doesn't wait for anything.
 			void				Composite(const BRegion& damage);
 
+			// Schedules a hardware layer-only update (swapchain token swap)
+			// without re-compositing unchanged 2D desktop pixels.
+			void				SyncOverlaysOnly();
+
 			// The frame that will show what is passed to Composite() from now
 			// on. Windows hear about each frame through FramePresented().
 			uint32				NextFrame();
@@ -146,6 +150,8 @@ private:
 									PendingOverlays* pendingOverlays = NULL);
 			void				_Present(const BRegion& region,
 									const PendingOverlays* pendingOverlays);
+			void				_CollectOverlaysOnly(
+									PendingOverlays* pendingOverlays);
 			uint32				_CollectHardware3DOverlays(
 									HWInterface* interface,
 									RenderingBuffer* target,
@@ -245,6 +251,7 @@ private:
 			BRegion				fMoved;
 			uint32				fFrame;
 			bool				fWakePending;
+			bool				fOverlaysOnlyDirty;
 			sem_id				fWakeSem;
 			thread_id			fThread;
 			volatile bool		fQuit;

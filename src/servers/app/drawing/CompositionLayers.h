@@ -260,4 +260,18 @@ composition_composite_desktop_over_underlay(uint8_t out[4],
 }
 
 
+/*!	Returns true when an overlay registration only swapped its buffer handle on
+	an already-active hardware layer with identical geometry/flags, so 2D
+	desktop pixels (including any punched underlay hole) are unchanged and
+	Compositor can sync the updated layer handle without re-compositing 2D.
+*/
+static inline bool
+composition_overlay_token_only_change(uint32_t oldImageId, uint32_t newImageId,
+	bool sameGeometryAndFlags, bool alreadyActive)
+{
+	return alreadyActive && sameGeometryAndFlags
+		&& oldImageId != 0 && newImageId != 0 && oldImageId != newImageId;
+}
+
+
 #endif	// COMPOSITION_LAYERS_H

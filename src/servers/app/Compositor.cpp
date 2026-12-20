@@ -125,6 +125,7 @@ Compositor::Compositor(Desktop* desktop)
 	fDamageLock("compositor damage"),
 	fFrame(0),
 	fWakePending(false),
+	fOverlaysOnlyDirty(false),
 	fWakeSem(create_sem(0, "compositor wake")),
 	fThread(-1),
 	fQuit(false),
@@ -211,6 +212,18 @@ Compositor::Composite(const BRegion& damage)
 
 	BAutolock _(fDamageLock);
 	fDamage.Include(&damage);
+	if (!fWakePending) {
+		fWakePending = true;
+		release_sem(fWakeSem);
+	}
+}
+
+
+void
+Compositor::SyncOverlaysOnly()
+{
+	BAutolock _(fDamageLock);
+	fOverlaysOnlyDirty = true;
 	if (!fWakePending) {
 		fWakePending = true;
 		release_sem(fWakeSem);
@@ -367,6 +380,7 @@ Compositor::_CompositeDamage(BRegion* present,
 {
 	BRegion damage;
 	BRegion moved;
+	bool overlaysOnly = false;
 	uint32 frame;
 	{
 		BAutolock _(fDamageLock);
@@ -374,6 +388,8 @@ Compositor::_CompositeDamage(BRegion* present,
 		fDamage.MakeEmpty();
 		moved = fMoved;
 		fMoved.MakeEmpty();
+		overlaysOnly = fOverlaysOnlyDirty;
+		fOverlaysOnlyDirty = false;
 		fWakePending = false;
 		frame = ++fFrame;
 	}
@@ -394,7 +410,10 @@ Compositor::_CompositeDamage(BRegion* present,
 	}
 	damage.Include(&direct);
 
-	_Composite(damage, moved, present, pendingOverlays);
+	if (damage.CountRects() == 0 && overlaysOnly)
+		_CollectOverlaysOnly(pendingOverlays);
+	else
+		_Composite(damage, moved, present, pendingOverlays);
 
 	WindowList& all = fDesktop->AllWindows();
 	for (Window* window = all.FirstWindow(); window != NULL;
@@ -773,6 +792,46 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	// It is looked at again in the next frame. The window's own damage brings
 	// it back when it is done, and so does running out of time.
 	Composite(held);
+}
+
+
+void
+Compositor::_CollectOverlaysOnly(PendingOverlays* pendingOverlays)
+{
+	BAutolock _(fLock);
+	if (fDesktop->IsDirectScreenLocked())
+		return;
+
+	::HWInterface* interface = fDesktop->HWInterface();
+	if (!interface->SupportsHardware3DOverlays())
+		return;
+	if (!interface->LockParallelAccess())
+		return;
+
+	RenderingBuffer* target = interface->DrawingBuffer();
+	if (target == NULL || target->Bits() == NULL) {
+		interface->UnlockParallelAccess();
+		return;
+	}
+
+	BAutolock wobbleLocker(fWobbleLock);
+	::HWInterface::HardwareOverlay3D collected[PendingOverlays::kMax];
+	BRegion underlayRegion;
+	uint32 count = _CollectHardware3DOverlays(interface, target, collected,
+		PendingOverlays::kMax, underlayRegion);
+
+	if (pendingOverlays != NULL) {
+		if (count > 0) {
+			memcpy(pendingOverlays->overlays, collected,
+				count * sizeof(collected[0]));
+		}
+		pendingOverlays->count = count;
+		pendingOverlays->dirty = true;
+	} else {
+		interface->SyncHardware3DOverlays(collected, count);
+	}
+
+	interface->UnlockParallelAccess();
 }
 
 

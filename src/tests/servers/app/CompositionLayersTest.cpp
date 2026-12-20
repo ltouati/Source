@@ -328,6 +328,23 @@ TestAlphaPunchAndPremultipliedSrcOver()
 }
 
 
+static void
+TestOverlayTokenOnlyFastPath()
+{
+	/* Token-only swap on already-active overlay with identical geometry -> fast path */
+	CHECK(composition_overlay_token_only_change(100, 200, true, true));
+	/* Same token -> not a token-only change */
+	CHECK(!composition_overlay_token_only_change(100, 100, true, true));
+	/* First activation (oldId == 0) or deactivation (newId == 0) -> full composite */
+	CHECK(!composition_overlay_token_only_change(0, 200, true, true));
+	CHECK(!composition_overlay_token_only_change(100, 0, true, true));
+	/* Geometry changed -> full composite */
+	CHECK(!composition_overlay_token_only_change(100, 200, false, true));
+	/* Not yet promoted active -> full composite */
+	CHECK(!composition_overlay_token_only_change(100, 200, true, false));
+}
+
+
 int
 main()
 {
@@ -339,6 +356,7 @@ main()
 	TestUnderlayCapabilityAndFlag();
 	TestCaptureRequestValidation();
 	TestAlphaPunchAndPremultipliedSrcOver();
+	TestOverlayTokenOnlyFastPath();
 
 	printf("%d of %d checks failed\n", sFailures, sChecks);
 	return sFailures == 0 ? 0 : 1;

@@ -29,6 +29,7 @@
 #include <WindowPrivate.h>
 
 #include "ClickTarget.h"
+#include "CompositionLayers.h"
 #include "Compositor.h"
 #include "Decorator.h"
 #include "DecorManager.h"
@@ -2771,13 +2772,17 @@ Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight,
 	uint32 flags, const BRect& viewFrame)
 {
 	bool unchanged = false;
+	bool tokenOnlyChange = false;
 	{
 		BAutolock _(fOverlay3DLock);
-		unchanged = (fHardwareOverlay3DImageId == imageId
-			&& fHardwareOverlay3DWidth == srcWidth
+		bool sameGeometry = (fHardwareOverlay3DWidth == srcWidth
 			&& fHardwareOverlay3DHeight == srcHeight
 			&& fHardwareOverlay3DFlags == flags
 			&& fHardwareOverlay3DFrame == viewFrame);
+		unchanged = (fHardwareOverlay3DImageId == imageId && sameGeometry);
+		tokenOnlyChange = composition_overlay_token_only_change(
+			fHardwareOverlay3DImageId, imageId, sameGeometry,
+			IsHardwareOverlay3DActive());
 		fHardwareOverlay3DImageId = imageId;
 		fHardwareOverlay3DWidth = srcWidth;
 		fHardwareOverlay3DHeight = srcHeight;
@@ -2790,6 +2795,10 @@ Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight,
 		return;
 	if (fDesktop != NULL) {
 		if (Compositor* compositor = fDesktop->GetCompositor()) {
+			if (tokenOnlyChange) {
+				compositor->SyncOverlaysOnly();
+				return;
+			}
 			BRect dirty = fCompositeContentRegion.Frame();
 			if (viewFrame.IsValid()) {
 				BRect sub = viewFrame;
