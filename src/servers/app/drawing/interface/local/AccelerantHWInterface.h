@@ -51,6 +51,8 @@ public:
 	virtual sem_id				RetraceSemaphore();
 	virtual status_t			WaitForRetrace(
 									bigtime_t timeout = B_INFINITE_TIMEOUT);
+	virtual status_t			GetPresentFeedback(
+									accelerant_present_feedback* feedback);
 
 	virtual status_t			SetDPMSMode(uint32 state);
 	virtual uint32				DPMSMode();
@@ -169,6 +171,7 @@ private:
 			BLocker				fDamageReportingLock;
 			bool				fDamageReportingRequested;
 			bool				fHasBackBuffer;
+			accelerant_get_present_feedback fAccGetPresentFeedback;
 			// overlay hooks
 			overlay_count				fAccOverlayCount;
 			overlay_supported_spaces	fAccOverlaySupportedSpaces;

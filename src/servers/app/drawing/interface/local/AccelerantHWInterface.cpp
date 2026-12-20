@@ -47,6 +47,7 @@
 #include "AccelerantBuffer.h"
 #include "MallocBuffer.h"
 #include "Overlay.h"
+#include "PresentPacing.h"
 #include "RGBColor.h"
 #include "ServerConfig.h"
 #include "ServerCursor.h"
@@ -140,6 +141,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fDamageReportingLock("damage reporting"),
 	fDamageReportingRequested(false),
 	fHasBackBuffer(false),
+	fAccGetPresentFeedback(NULL),
 	// overlay hooks
 	fAccOverlayCount(NULL),
 	fAccOverlaySupportedSpaces(NULL),
@@ -436,7 +438,6 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	// brightness
 	fAccGetBrightness = (get_brightness)fAccelerantHook(B_GET_BRIGHTNESS, NULL);
 	fAccSetBrightness = (set_brightness)fAccelerantHook(B_SET_BRIGHTNESS, NULL);
-
 	// damage reporting
 	fAccFlushRegion = (accelerant_flush_region)fAccelerantHook(
 		B_ACCELERANT_FLUSH_REGION, NULL);
@@ -444,6 +445,9 @@ AccelerantHWInterface::_SetupDefaultHooks()
 		B_ACCELERANT_SET_DAMAGE_REPORTING, NULL);
 	if (fAccFlushRegion == NULL)
 		fAccSetDamageReporting = NULL;
+	fAccGetPresentFeedback
+		= (accelerant_get_present_feedback)fAccelerantHook(
+			B_ACCELERANT_GET_PRESENT_FEEDBACK, NULL);
 
 	return B_OK;
 }
@@ -1248,6 +1252,22 @@ AccelerantHWInterface::_HotplugWatcher()
 	}
 
 	return B_OK;
+}
+
+
+status_t
+AccelerantHWInterface::GetPresentFeedback(
+	accelerant_present_feedback* feedback)
+{
+	if (fAccGetPresentFeedback == NULL)
+		return B_NOT_SUPPORTED;
+	if (feedback == NULL
+		|| !present_feedback_size_valid(feedback->size,
+			sizeof(accelerant_present_feedback))) {
+		return B_BAD_VALUE;
+	}
+
+	return fAccGetPresentFeedback(feedback);
 }
 
 
