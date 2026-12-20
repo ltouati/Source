@@ -296,13 +296,13 @@ console_fill_glyph(int32 x, int32 y, int32 width, int32 height, uint8 glyph,
 		return;
 
 	if (x < 0) {
-		if (width <= -x)
+		if (x <= -width)
 			return;
 		width += x;
 		x = 0;
 	}
 	if (y < 0) {
-		if (height <= -y)
+		if (y <= -height)
 			return;
 		height += y;
 		y = 0;
