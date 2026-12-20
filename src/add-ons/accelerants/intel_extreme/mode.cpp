@@ -1431,7 +1431,7 @@ status_t
 intel_set_gamma_lut(const uint16* red, const uint16* green, const uint16* blue,
 	uint32 entries)
 {
-	uint32 palette[256];
+	uint32_t palette[256];
 	if (!color_build_palette_256(red, green, blue, entries, palette))
 		return B_BAD_VALUE;
 
