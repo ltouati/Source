@@ -96,6 +96,10 @@ enum {
 	B_ACCELERANT_SUSPEND = 0x10000200,		/* optional */
 	B_ACCELERANT_RESUME,					/* optional */
 
+	B_ACCELERANT_GET_LAYER_CAPABILITIES = 0x10000300,	/* optional */
+	B_ACCELERANT_VALIDATE_LAYER_BUFFER,					/* optional */
+	B_ACCELERANT_COMMIT_LAYERS,							/* optional */
+
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000
 };
 
@@ -392,6 +396,42 @@ typedef status_t (*accelerant_resume)(void);
 	/* app_server calls suspend before system sleep and resume after wake-up,
 	   then re-applies the active display mode. Both hooks must be provided
 	   together. */
+
+typedef uint64 accelerant_buffer_handle;
+	/* Opaque handle issued by the driver's client library; 0 is invalid. */
+
+enum {
+	B_ACCELERANT_LAYER_CAP_ALPHA		= 0x01,	/* per-layer alpha */
+	B_ACCELERANT_LAYER_CAP_SCALING		= 0x02,	/* source != dest size */
+	B_ACCELERANT_LAYER_CAP_CLIP_REGION	= 0x04	/* visible clip rects */
+};
+
+typedef struct {
+	uint32	size;					/* sizeof(accelerant_layer_capabilities) */
+	uint32	max_layers;
+	uint32	flags;					/* B_ACCELERANT_LAYER_CAP_* */
+} accelerant_layer_capabilities;
+
+typedef struct {
+	uint32						size;		/* sizeof(accelerant_layer) */
+	accelerant_buffer_handle	buffer;
+	fill_rect_params			source;		/* inclusive, in buffer pixels */
+	fill_rect_params			destination;/* inclusive, in screen pixels */
+	const fill_rect_params*		visible;	/* optional clip rects */
+	uint32						visible_count;
+	uint32						z_order;	/* above the frame buffer */
+	uint8						alpha;		/* 255 = opaque */
+	uint32						flags;
+} accelerant_layer;
+
+typedef status_t (*accelerant_get_layer_capabilities)(
+	accelerant_layer_capabilities* caps);
+typedef status_t (*accelerant_validate_layer_buffer)(
+	accelerant_buffer_handle buffer, team_id team);
+	/* Returns B_OK only if the driver issued this handle to team. */
+typedef status_t (*accelerant_commit_layers)(const accelerant_layer* layers,
+	uint32 count, uint64* _sequence);
+	/* Atomically replaces the active layer set; count == 0 clears all. */
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);
