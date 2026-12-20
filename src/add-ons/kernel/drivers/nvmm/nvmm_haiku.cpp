@@ -723,19 +723,28 @@ os_vmobj_attach_user(os_vmmap_t *map, vaddr_t addr, vsize_t size,
 	}
 
 	VMCache *cache = area->cache;
-	cache->Lock();
+	if (!cache->Lock()) {
+		addressSpace->ReadUnlock();
+		return NULL;
+	}
 	if (cache->type != CACHE_TYPE_RAM
 			|| cache->source != NULL
 			|| area->page_protections != NULL
-			|| area->cache_offset < 0) {
+			|| area->cache_offset < cache->virtual_base) {
 		cache->Unlock();
 		addressSpace->ReadUnlock();
 		return NULL;
 	}
 
 	voff_t delta = (voff_t)(addr - area->Base());
-	voff_t cacheOff = area->cache_offset + delta;
-	if (delta < 0 || cacheOff < area->cache_offset) {
+	voff_t relBase = area->cache_offset - cache->virtual_base;
+	voff_t cacheOff = relBase + delta;
+	voff_t span = (voff_t)size;
+	if (delta < 0 || relBase < 0 || cacheOff < relBase
+			|| span <= 0
+			|| cache->virtual_end < cache->virtual_base
+			|| span > (cache->virtual_end - cache->virtual_base)
+			|| cacheOff > (cache->virtual_end - cache->virtual_base) - span) {
 		cache->Unlock();
 		addressSpace->ReadUnlock();
 		return NULL;

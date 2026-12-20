@@ -42,7 +42,7 @@ struct nvmm_vpit;
 
 #define NVMM_MAX_MACHINES	128
 #define NVMM_MAX_VCPUS		128
-#define NVMM_MAX_HMAPPINGS	32
+#define NVMM_MAX_HMAPPINGS	256
 
 #if defined(__NetBSD__)
 #define NVMM_MAX_RAM		(128ULL * (1 << 30))

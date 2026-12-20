@@ -678,7 +678,8 @@ nvmm_hmapping_getvmobj(struct nvmm_machine *mach, uintptr_t hva, size_t size,
 			continue;
 		}
 		if (hva >= hmapping->hva &&
-		    hva + size <= hmapping->hva + hmapping->size) {
+		    size <= hmapping->size &&
+		    (hva - hmapping->hva) <= hmapping->size - size) {
 			size_t delta = hva - hmapping->hva;
 			if ((size_t)hmapping->cache_offset > SIZE_MAX - delta)
 				return NULL;
