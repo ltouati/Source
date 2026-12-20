@@ -4,6 +4,7 @@ UseHeaders [ FDirName $(HAIKU_TOP) headers compatibility bsd ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) headers libs nvmm ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm driver include ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel drivers nvmm ] : true ;
 
 UsePrivateKernelHeaders ;
 
@@ -33,3 +34,14 @@ SimpleTest libnvmm_iommu_lifetime :
 	h_iommu_lifetime_test.c
 	: libnvmm.so libbsd.so
 ;
+
+if $(TARGET_ARCH) = x86_64 {
+	SimpleTest libnvmm_sec_test :
+		h_nvmm_sec_test.c
+		: libnvmm.so libbsd.so
+	;
+
+	SimpleTest libnvmm_iommu_sec_test :
+		h_iommu_sec_test.c
+	;
+}
