@@ -172,6 +172,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccGetLayerCapabilities(NULL),
 	fAccValidateLayerBuffer(NULL),
 	fAccCommitLayers(NULL),
+	fAccCaptureFrame(NULL),
 	fCommittedLayerCount(0),
 
 	fModeCount(0),
@@ -545,6 +546,8 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
 			B_ACCELERANT_VALIDATE_LAYER_BUFFER, NULL);
 	fAccCommitLayers = (accelerant_commit_layers)fAccelerantHook(
 		B_ACCELERANT_COMMIT_LAYERS, NULL);
+	fAccCaptureFrame = (accelerant_capture_frame)fAccelerantHook(
+		B_ACCELERANT_CAPTURE_FRAME, NULL);
 	memset(&fLayerCaps, 0, sizeof(fLayerCaps));
 	if (composition_layers_hooks_usable(fAccGetLayerCapabilities != NULL,
 			fAccValidateLayerBuffer != NULL, fAccCommitLayers != NULL)) {
@@ -1885,6 +1888,47 @@ AccelerantHWInterface::SupportsHardware3DOverlays() const
 }
 
 
+bool
+AccelerantHWInterface::SupportsUnderlayLayers() const
+{
+	return SupportsHardware3DOverlays()
+		&& (fLayerCaps.flags & B_ACCELERANT_LAYER_CAP_UNDERLAY) != 0;
+}
+
+
+bool
+AccelerantHWInterface::HasActiveCompositionLayers() const
+{
+	return atomic_get(&fCommittedLayerCount) > 0;
+}
+
+
+status_t
+AccelerantHWInterface::CaptureFrame(void* buffer, uint32 bytesPerRow,
+	uint32 width, uint32 height, color_space space)
+{
+	if (fAccCaptureFrame == NULL)
+		return B_NOT_SUPPORTED;
+
+	bool supportedSpace = (space == B_RGB32 || space == B_RGBA32);
+	if (!composition_capture_request_valid(sizeof(accelerant_capture_request),
+			sizeof(accelerant_capture_request), buffer, bytesPerRow, width,
+			height, supportedSpace)) {
+		return B_BAD_VALUE;
+	}
+
+	accelerant_capture_request req;
+	memset(&req, 0, sizeof(req));
+	req.size = sizeof(req);
+	req.buffer = buffer;
+	req.bytes_per_row = bytesPerRow;
+	req.width = width;
+	req.height = height;
+	req.space = space;
+	return fAccCaptureFrame(&req);
+}
+
+
 void
 AccelerantHWInterface::SyncHardware3DOverlays(
 	const HardwareOverlay3D* overlays, uint32 count)
@@ -1901,7 +1945,7 @@ AccelerantHWInterface::SyncHardware3DOverlays(
 	if (overlays == NULL)
 		return;
 
-	static const uint32 kMaxBridgeLayers = 16;
+	static const uint32 kMaxBridgeLayers = 32;
 	uint32 maxLayers = std::min(fLayerCaps.max_layers, kMaxBridgeLayers);
 	accelerant_layer layers[kMaxBridgeLayers];
 	team_id teams[kMaxBridgeLayers];

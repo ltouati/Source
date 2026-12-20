@@ -13,6 +13,7 @@
 #include <Autolock.h>
 #include <ByteOrder.h>
 
+#include "CompositionLayers.h"
 #include "Desktop.h"
 #include "HWInterface.h"
 #include "PresentPacing.h"
@@ -141,6 +142,8 @@ Compositor::Compositor(Desktop* desktop)
 	fGlass(0),
 	fGlassOpacity(100),
 	fBandHasGlass(false),
+	fUnderlayAlpha(false),
+	fPrevUnderlayAlpha(false),
 	fSceneBits(NULL),
 	fSceneWidth(0),
 	fSceneHeight(0)
@@ -303,14 +306,15 @@ Compositor::_Run()
 		// blank lasts, so building it after the retrace left the top of the
 		// screen to tear; the copy alone runs ahead of the scanout.
 		BRegion present;
+		PendingOverlays pendingOverlays;
 		bool wobbling = false;
 		if (fDesktop->LockSingleWindow()) {
 			wobbling = _StepWobbles();
-			_CompositeDamage(&present);
+			_CompositeDamage(&present, &pendingOverlays);
 			fDesktop->UnlockSingleWindow();
 		}
 		_WaitForFrame();
-		_Present(present);
+		_Present(present, &pendingOverlays);
 
 		if (wobbling)
 			_ScheduleFrame();
@@ -358,7 +362,8 @@ Compositor::_WaitForFrame()
 
 
 void
-Compositor::_CompositeDamage(BRegion* present)
+Compositor::_CompositeDamage(BRegion* present,
+	PendingOverlays* pendingOverlays)
 {
 	BRegion damage;
 	BRegion moved;
@@ -389,7 +394,7 @@ Compositor::_CompositeDamage(BRegion* present)
 	}
 	damage.Include(&direct);
 
-	_Composite(damage, moved, present);
+	_Composite(damage, moved, present, pendingOverlays);
 
 	WindowList& all = fDesktop->AllWindows();
 	for (Window* window = all.FirstWindow(); window != NULL;
@@ -406,9 +411,11 @@ Compositor::_CompositeDamage(BRegion* present)
 	screen.
 */
 void
-Compositor::_Present(const BRegion& region)
+Compositor::_Present(const BRegion& region,
+	const PendingOverlays* pendingOverlays)
 {
-	if (region.CountRects() == 0)
+	bool hasOverlays = pendingOverlays != NULL && pendingOverlays->dirty;
+	if (region.CountRects() == 0 && !hasOverlays)
 		return;
 
 	BAutolock _(fPresentLock);
@@ -417,10 +424,17 @@ Compositor::_Present(const BRegion& region)
 	if (!interface->LockParallelAccess())
 		return;
 
-	if (fDesktop->IsDirectScreenLocked())
-		interface->CancelPendingFrame();
-	else
-		interface->PresentRegion(region);
+	if (fDesktop->IsDirectScreenLocked()) {
+		if (region.CountRects() > 0)
+			interface->CancelPendingFrame();
+	} else {
+		if (region.CountRects() > 0)
+			interface->PresentRegion(region);
+		if (hasOverlays && interface->SupportsHardware3DOverlays()) {
+			interface->SyncHardware3DOverlays(pendingOverlays->overlays,
+				pendingOverlays->count);
+		}
+	}
 
 	interface->UnlockParallelAccess();
 }
@@ -432,7 +446,7 @@ Compositor::_Present(const BRegion& region)
 */
 void
 Compositor::_Composite(const BRegion& damage, const BRegion& moved,
-	BRegion* present)
+	BRegion* present, PendingOverlays* pendingOverlays)
 {
 	if (damage.CountRects() == 0)
 		return;
@@ -460,12 +474,30 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 	BAutolock wobbleLocker(fWobbleLock);
 
+	::HWInterface::HardwareOverlay3D collectedOverlays[PendingOverlays::kMax];
+	uint32 pendingOverlayCount = 0;
+	BRegion underlayRegion;
+	if (interface->SupportsHardware3DOverlays()) {
+		pendingOverlayCount = _CollectHardware3DOverlays(interface, target,
+			collectedOverlays, PendingOverlays::kMax, underlayRegion);
+	}
+	fUnderlayAlpha = interface->SupportsUnderlayLayers()
+		&& pendingOverlayCount > 0;
+
+	BRegion effectiveDamage(damage);
+	if (fUnderlayAlpha && !fPrevUnderlayAlpha) {
+		// Entering underlay alpha-punch mode: ensure every pixel in target
+		// gets a valid alpha byte (0xFF outside punched underlay holes).
+		effectiveDamage.Include((BRect)target->Bounds());
+	}
+	fPrevUnderlayAlpha = fUnderlayAlpha;
+
 	// Glass needs more of what is behind it to be drawn again than what
 	// changes. What doesn't change is put back afterwards.
 	BRegion changed;
 	BRegion remaining;
 	BRegion glassReach;
-	_GetGlassDamage(damage, changed, remaining, glassReach);
+	_GetGlassDamage(effectiveDamage, changed, remaining, glassReach);
 	BRegion bounds((BRect)target->Bounds());
 	changed.IntersectWith(&bounds);
 	remaining.IntersectWith(&bounds);
@@ -535,6 +567,11 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 			continue;
 		if (wobble != NULL && (!wobble->ready || wobble->flat))
 			wobble = NULL;
+		if (fUnderlayAlpha && window->IsHardwareOverlay3DActive()
+			&& wobble != NULL && !wobble->isLamp) {
+			// Move underlay windows smoothly without CPU wobble mesh warp.
+			wobble = NULL;
+		}
 
 		BRect bounds = shape.Bounds();
 		if (wobble != NULL)
@@ -631,6 +668,7 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	for (size_t i = 0; i < layerCount; i++) {
 		Layer* layer = fLayers[i];
 		layer->opaque = layer->region;
+		layer->underlayPunch.MakeEmpty();
 		layer->clear.MakeEmpty();
 		layer->edge.MakeEmpty();
 		if (layer->wobble != NULL)
@@ -638,6 +676,11 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 		layer->glass.IntersectWith(&layer->region);
 		layer->tinted.IntersectWith(&layer->region);
+		if (fUnderlayAlpha && layer->glass.CountRects() > 0) {
+			// Over an underlay hole, render frosted glass as clean translucent
+			// tint so we never blur punched alpha=0 pixels or trigger readback.
+			layer->glass.Exclude(&underlayRegion);
+		}
 		if (layer->glass.CountRects() > 0)
 			fBandHasGlass = true;
 
@@ -667,6 +710,25 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		layer->tinted.Exclude(&layer->clear);
 		layer->tinted.Exclude(&layer->edge);
 		layer->opaque.Exclude(&layer->tinted);
+
+		if (fUnderlayAlpha && window->IsHardwareOverlay3DActive()) {
+			uint32 imageId = 0, srcW = 0, srcH = 0, ovFlags = 0;
+			BRect viewFrame;
+			window->GetHardwareOverlay3D(imageId, srcW, srcH, ovFlags,
+				viewFrame);
+			BRect punch = window->CompositeContentRegion().Frame();
+			if (viewFrame.IsValid()) {
+				BRect sub = viewFrame;
+				sub.OffsetBy(window->Frame().LeftTop());
+				punch = punch & sub;
+			}
+			if (punch.IsValid()) {
+				BRegion punchRegion(punch);
+				layer->underlayPunch = layer->opaque;
+				layer->underlayPunch.IntersectWith(&punchRegion);
+				layer->opaque.Exclude(&layer->underlayPunch);
+			}
+		}
 	}
 
 	// Then draw them from the back to the front.
@@ -684,15 +746,25 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	if (keep.CountRects() > 0)
 		_RestorePixels(target, keep, fSavedPixels);
 
-	if (interface->SupportsHardware3DOverlays())
-		_SyncHardware3DOverlays(interface, target);
-
 	if (present != NULL) {
 		present->Include(&changed);
 		if (changed.CountRects() > 0)
 			interface->SetFramePending();
-	} else
+		if (pendingOverlays != NULL && interface->SupportsHardware3DOverlays()) {
+			if (pendingOverlayCount > 0) {
+				memcpy(pendingOverlays->overlays, collectedOverlays,
+					pendingOverlayCount * sizeof(collectedOverlays[0]));
+			}
+			pendingOverlays->count = pendingOverlayCount;
+			pendingOverlays->dirty = true;
+		}
+	} else {
 		interface->InvalidateRegion(changed);
+		if (interface->SupportsHardware3DOverlays()) {
+			interface->SyncHardware3DOverlays(collectedOverlays,
+				pendingOverlayCount);
+		}
+	}
 	if (cursorLocked)
 		interface->UnlockFloatingOverlays();
 
@@ -704,18 +776,21 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 }
 
 
-/*!	Walks visible windows front-to-back and promotes completely unobstructed,
-	opaque, non-wobbling external-buffer windows into hardware composition
-	layers when supported by the active accelerant. Any window that is occluded,
-	minimizing, wobbling, translucent, or glass-blurred is omitted so the
-	composited 2D WindowBuffer handles it cleanly without bleed-through.
+/*!	Walks visible windows front-to-back and selects external-buffer windows
+	eligible for hardware composition layers. When the active accelerant
+	supports underlay alpha-punch (B_ACCELERANT_LAYER_CAP_UNDERLAY), occluded,
+	shadowed, and dragged windows stay promoted with zero readback; otherwise
+	only unobstructed opaque non-wobbling windows are promoted as overlays.
 */
-void
-Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
-	RenderingBuffer* target)
+uint32
+Compositor::_CollectHardware3DOverlays(::HWInterface* interface,
+	RenderingBuffer* target, ::HWInterface::HardwareOverlay3D* out,
+	uint32 maxOut, BRegion& underlayRegion)
 {
-	static const uint32 kMaxHardwareOverlays = 8;
-	static const uint32 kMaxOverlaysPerTeam = 4;
+	static const uint32 kMaxHardwareOverlays = 32;
+	static const uint32 kMaxOverlaysPerTeam = 8;
+	const uint32 limit = min_c(maxOut, kMaxHardwareOverlays);
+	const bool underlayMode = interface->SupportsUnderlayLayers();
 	::HWInterface::HardwareOverlay3D frontToBack[kMaxHardwareOverlays];
 	uint32 count = 0;
 	team_id teamIds[kMaxHardwareOverlays];
@@ -773,13 +848,14 @@ Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
 			}
 		}
 
+		bool allowWobble = underlayMode && (wobble == NULL || !wobble->isLamp);
 		bool promoted = false;
-		if (imageId != 0 && ownerTeam > 0 && count < kMaxHardwareOverlays
+		if (imageId != 0 && ownerTeam > 0 && count < limit
 			&& teamUsed < kMaxOverlaysPerTeam
-			&& !isWobbling
+			&& (allowWobble || !isWobbling)
 			&& window->CompositeAlpha() == 255
 			&& !window->IsTransparent()
-			&& fGlass < 2) {
+			&& (underlayMode || fGlass < 2)) {
 			const BRegion& content = window->CompositeContentRegion();
 			if (content.CountRects() == 1) {
 				BRect dst = content.Frame();
@@ -789,7 +865,7 @@ Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
 					dst = dst & sub;
 				}
 				if (dst.IsValid() && screenBounds.Contains(dst)
-					&& !occluded.Intersects(dst)) {
+					&& (underlayMode || !occluded.Intersects(dst))) {
 					::HWInterface::HardwareOverlay3D& ov = frontToBack[count++];
 					ov.imageId = imageId;
 					ov.dstX = (int32)dst.left;
@@ -799,8 +875,11 @@ Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
 					ov.srcW = srcW;
 					ov.srcH = srcH;
 					ov.zOrder = 0;
-					ov.flags = ovFlags;
+					ov.flags = ovFlags
+						| (underlayMode ? B_ACCELERANT_LAYER_FLAG_UNDERLAY : 0U);
 					ov.ownerTeam = ownerTeam;
+					if (underlayMode)
+						underlayRegion.Include(dst);
 					if (teamSlot == teamEntryCount) {
 						teamIds[teamEntryCount] = ownerTeam;
 						teamCounts[teamEntryCount] = 1;
@@ -825,13 +904,12 @@ Compositor::_SyncHardware3DOverlays(::HWInterface* interface,
 		}
 	}
 
-	// Present overlays in back-to-front painter's order.
-	::HWInterface::HardwareOverlay3D ordered[kMaxHardwareOverlays];
+	// Present layers in back-to-front painter's order.
 	for (uint32 i = 0; i < count; i++) {
-		ordered[i] = frontToBack[count - 1 - i];
-		ordered[i].zOrder = i;
+		out[i] = frontToBack[count - 1 - i];
+		out[i].zOrder = i;
 	}
-	interface->SyncHardware3DOverlays(ordered, count);
+	return count;
 }
 
 
@@ -982,6 +1060,11 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 			else
 				_Blend(target, window, part, layer->tintAlpha);
 		}
+
+		part = clip;
+		part.IntersectWith(&layer->underlayPunch);
+		if (part.CountRects() > 0)
+			_PunchUnderlay(target, part);
 
 		part = clip;
 		part.IntersectWith(&layer->opaque);
@@ -1451,6 +1534,24 @@ Compositor::_Fill(RenderingBuffer* target, const BRegion& region,
 
 
 void
+Compositor::_PunchUnderlay(RenderingBuffer* target, const BRegion& region)
+{
+	uint8* bits = (uint8*)target->Bits();
+	uint32 bytesPerRow = target->BytesPerRow();
+
+	int32 count = region.CountRects();
+	for (int32 i = 0; i < count; i++) {
+		clipping_rect rect = region.RectAtInt(i);
+		size_t pixelCount = (size_t)(rect.right - rect.left + 1);
+		for (int32 y = rect.top; y <= rect.bottom; y++) {
+			uint32* dst = (uint32*)(bits + y * bytesPerRow) + rect.left;
+			composition_punch_underlay_span(dst, pixelCount);
+		}
+	}
+}
+
+
+void
 Compositor::_Copy(RenderingBuffer* target, Window* window,
 	const BRegion& region)
 {
@@ -1473,13 +1574,23 @@ Compositor::_Copy(RenderingBuffer* target, Window* window,
 		if (rect.left > rect.right || rect.top > rect.bottom)
 			continue;
 
-		size_t bytes = (size_t)(rect.right - rect.left + 1) * 4;
+		size_t pixelCount = (size_t)(rect.right - rect.left + 1);
+		size_t bytes = pixelCount * 4;
 		const uint8* src = buffer.PixelAt(rect.left, rect.top);
 		uint8* dst = bits + rect.top * bytesPerRow + rect.left * 4;
-		for (int32 y = rect.top; y <= rect.bottom; y++) {
-			memcpy(dst, src, bytes);
-			src += buffer.BytesPerRow();
-			dst += bytesPerRow;
+		if (fUnderlayAlpha) {
+			for (int32 y = rect.top; y <= rect.bottom; y++) {
+				composition_copy_opaque_span((uint32*)dst, (const uint32*)src,
+					pixelCount);
+				src += buffer.BytesPerRow();
+				dst += bytesPerRow;
+			}
+		} else {
+			for (int32 y = rect.top; y <= rect.bottom; y++) {
+				memcpy(dst, src, bytes);
+				src += buffer.BytesPerRow();
+				dst += bytesPerRow;
+			}
 		}
 	}
 }
@@ -1512,12 +1623,21 @@ Compositor::_Blend(RenderingBuffer* target, Window* window,
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
 			const uint8* src = buffer.PixelAt(rect.left, y);
 			uint8* dst = bits + y * bytesPerRow + rect.left * 4;
-			for (int32 x = rect.left; x <= rect.right; x++) {
-				dst[0] = (src[0] * alpha + dst[0] * inverse + 127) / 255;
-				dst[1] = (src[1] * alpha + dst[1] * inverse + 127) / 255;
-				dst[2] = (src[2] * alpha + dst[2] * inverse + 127) / 255;
-				src += 4;
-				dst += 4;
+			if (fUnderlayAlpha) {
+				for (int32 x = rect.left; x <= rect.right; x++) {
+					composition_blend_over_premul(dst, src[0], src[1], src[2],
+						alpha);
+					src += 4;
+					dst += 4;
+				}
+			} else {
+				for (int32 x = rect.left; x <= rect.right; x++) {
+					dst[0] = (src[0] * alpha + dst[0] * inverse + 127) / 255;
+					dst[1] = (src[1] * alpha + dst[1] * inverse + 127) / 255;
+					dst[2] = (src[2] * alpha + dst[2] * inverse + 127) / 255;
+					src += 4;
+					dst += 4;
+				}
 			}
 		}
 	}
@@ -1556,11 +1676,18 @@ Compositor::_BlendPixels(RenderingBuffer* target, Window* window,
 					dst[0] = src[0];
 					dst[1] = src[1];
 					dst[2] = src[2];
+					if (fUnderlayAlpha)
+						dst[3] = 255;
 				} else if (cover != 0) {
-					uint32 inverse = 255 - cover;
-					dst[0] = (src[0] * cover + dst[0] * inverse + 127) / 255;
-					dst[1] = (src[1] * cover + dst[1] * inverse + 127) / 255;
-					dst[2] = (src[2] * cover + dst[2] * inverse + 127) / 255;
+					if (fUnderlayAlpha) {
+						composition_blend_over_premul(dst, src[0], src[1],
+							src[2], (uint8)cover);
+					} else {
+						uint32 inverse = 255 - cover;
+						dst[0] = (src[0] * cover + dst[0] * inverse + 127) / 255;
+						dst[1] = (src[1] * cover + dst[1] * inverse + 127) / 255;
+						dst[2] = (src[2] * cover + dst[2] * inverse + 127) / 255;
+					}
 				}
 				src += 4;
 				dst += 4;
@@ -1618,10 +1745,15 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 
 					uint32 cover = coverage[row * corner.radius + column]
 						* alpha / 255;
-					uint32 inverse = 255 - cover;
-					dst[0] = (src[0] * cover + dst[0] * inverse + 127) / 255;
-					dst[1] = (src[1] * cover + dst[1] * inverse + 127) / 255;
-					dst[2] = (src[2] * cover + dst[2] * inverse + 127) / 255;
+					if (fUnderlayAlpha) {
+						composition_blend_over_premul(dst, src[0], src[1],
+							src[2], (uint8)cover);
+					} else {
+						uint32 inverse = 255 - cover;
+						dst[0] = (src[0] * cover + dst[0] * inverse + 127) / 255;
+						dst[1] = (src[1] * cover + dst[1] * inverse + 127) / 255;
+						dst[2] = (src[2] * cover + dst[2] * inverse + 127) / 255;
+					}
 					src += 4;
 					dst += 4;
 				}
@@ -1788,10 +1920,18 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 				}
 
 				uint32 keep = 255 - (alpha / 255) * strength / 255;
-				if (isGlow) {
+				const uint32 give = 255 - keep;
+				if (fUnderlayAlpha) {
+					if (isGlow) {
+						composition_blend_over_premul(dst, glow.blue,
+							glow.green, glow.red, (uint8)give);
+					} else {
+						composition_blend_over_premul(dst, 0, 0, 0,
+							(uint8)give);
+					}
+				} else if (isGlow) {
 					// Rounded, or the faint end of it comes out darker than
 					// what is behind it.
-					const uint32 give = 255 - keep;
 					dst[0] = (dst[0] * keep + glow.blue * give + 127) / 255;
 					dst[1] = (dst[1] * keep + glow.green * give + 127) / 255;
 					dst[2] = (dst[2] * keep + glow.red * give + 127) / 255;

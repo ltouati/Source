@@ -258,9 +258,17 @@ public:
 			};
 	virtual	bool				SupportsHardware3DOverlays() const
 									{ return false; }
+	virtual	bool				SupportsUnderlayLayers() const
+									{ return false; }
+	virtual	bool				HasActiveCompositionLayers() const
+									{ return false; }
 	virtual	void				SyncHardware3DOverlays(
 									const HardwareOverlay3D* overlays,
 									uint32 count) {}
+	virtual	status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
+									uint32 width, uint32 height,
+									color_space space)
+									{ return B_NOT_SUPPORTED; }
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
