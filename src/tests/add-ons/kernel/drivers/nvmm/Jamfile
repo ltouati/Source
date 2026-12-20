@@ -23,3 +23,8 @@ SimpleTest libnvmm_preempt_race :
 	h_preempt_race.c
 	: libnvmm.so libbsd.so
 ;
+
+SimpleTest libnvmm_hva_attach :
+	h_hva_attach.c
+	: libnvmm.so libbsd.so
+;
