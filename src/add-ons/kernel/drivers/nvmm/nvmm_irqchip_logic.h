@@ -158,6 +158,9 @@ nvmm_vioapic_eoi_eval(uint64_t *rte, uint32_t irr_mask,
 #define NVMM_VLAPIC_REG_LVT_LINT1	0x0360U
 #define NVMM_VLAPIC_REG_LVT_ERROR	0x0370U
 
+/* Floor host LAPIC timer period at 300 us (~3.3 kHz) to prevent timer storms. */
+#define NVMM_VLAPIC_MIN_PERIOD_US	300U
+
 #define NVMM_VLAPIC_VER_RESET		0x00050014U
 #define NVMM_VLAPIC_DFR_RESET		0xFFFFFFFFU
 #define NVMM_VLAPIC_SVR_RESET		0x000000FFU
@@ -293,6 +296,31 @@ nvmm_vlapic_tmcct_remaining(uint32_t tmict, uint32_t divisor,
 	uint64_t rem_r = ((r * 1000ULL) / div) % tmict;
 	uint64_t mod_ticks = (rem_q + rem_r) % tmict;
 	return (uint32_t)((uint64_t)tmict - mod_ticks);
+}
+
+/* True if an xAPIC register offset is read-only or beyond 0x3FF. */
+static inline bool
+nvmm_vlapic_reg_is_readonly(uint32_t offset)
+{
+	if (offset == NVMM_VLAPIC_REG_ID || offset == NVMM_VLAPIC_REG_VER
+	    || offset == 0x0090U /* APR */ || offset == 0x00A0U /* PPR */
+	    || offset == 0x00C0U /* RRD */ || offset == 0x0390U /* TMCCT */) {
+		return true;
+	}
+	/* ISR (0x100..0x17F), TMR (0x180..0x1FF), IRR (0x200..0x27F) */
+	if (offset >= 0x0100U && offset < 0x0280U)
+		return true;
+	return offset >= 0x0400U;
+}
+
+/* Clamped host timer period (us) for a 1 GHz APIC bus clock. */
+static inline uint64_t
+nvmm_vlapic_timer_period_us(uint32_t tmict, uint32_t divisor)
+{
+	uint64_t div = (divisor == 0U) ? 1U : (uint64_t)divisor;
+	uint64_t period_us = ((uint64_t)tmict * div) / 1000ULL;
+	return (period_us < NVMM_VLAPIC_MIN_PERIOD_US)
+	    ? NVMM_VLAPIC_MIN_PERIOD_US : period_us;
 }
 
 /* =========================================================================
@@ -930,49 +958,10 @@ nvmm_rdtscp_allowed(bool cr4_tsd, uint8_t cpl)
 	return !cr4_tsd || (cpl == 0U);
 }
 
-/*
- * nvmm_vcpu_conf_cpuid entries match by EAX leaf only (no ECX subleaf filter).
- * Multi-subleaf CPUID leaves must only have userspace masks applied to subleaf
- * 0; applying subleaf-0 masks to non-zero subleaves corrupts terminating
- * subleaves (e.g., Intel leaf 0x04 cache enumeration EAX[4:0] == 0).
- */
-static inline bool
-nvmm_cpuid_apply_mask(uint32_t eax, uint32_t ecx)
-{
-	if (ecx == 0U)
-		return true;
-
-	switch (eax) {
-	case 0x00000004U: /* Deterministic Cache Parameters */
-	case 0x00000007U: /* Structured Extended Feature Flags */
-	case 0x0000000BU: /* Extended Topology Enumeration */
-	case 0x0000000DU: /* Processor Extended State Enumeration */
-	case 0x0000001FU: /* V2 Extended Topology Enumeration */
-	case 0x8000001DU: /* AMD Cache Topology Information */
-		return false;
-	default:
-		return true;
-	}
-}
-
-/*
- * Intel SDM CPUID Leaf 0x0B shift width: smallest integer s such that
- * (1U << s) >= count (i.e. ceil(log2(count)), or 0 when count <= 1).
- */
-static inline uint32_t
-nvmm_cpuid_topo_shift(uint32_t count)
-{
-	if (count <= 1U)
-		return 0U;
-
-	uint32_t v = count - 1U;
-	uint32_t shift = 0U;
-	while (v != 0U) {
-		v >>= 1;
-		shift++;
-	}
-	return shift;
-}
+/* =========================================================================
+ * CPUID subleaf mask & topology helpers (shared with x86 backend)
+ * ========================================================================= */
+#include "x86/nvmm_x86_logic.h"
 
 /*
  * Determine whether a guest HLT exit should immediately resume the in-kernel

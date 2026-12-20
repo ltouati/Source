@@ -35,6 +35,14 @@ SimpleTest libnvmm_iommu_lifetime :
 	: libnvmm.so libbsd.so
 ;
 
+SimpleTest libnvmm_irqchip_test :
+	h_irqchip_test.c
+;
+
+SimpleTest libnvmm_x86_logic_test :
+	h_x86_logic_test.c
+;
+
 if $(TARGET_ARCH) = x86_64 {
 	SimpleTest libnvmm_sec_test :
 		h_nvmm_sec_test.c

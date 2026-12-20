@@ -686,6 +686,9 @@ nvmm_vcpu_intwin(struct nvmm_owner *owner, struct nvmm_ioc_vcpu_intwin *args)
 	struct nvmm_cpu *vcpu;
 	int error;
 
+	if ((args->flags & ~(NVMM_INTWIN_INT | NVMM_INTWIN_NMI)) != 0)
+		return EINVAL;
+
 	error = nvmm_machine_get(owner, args->machid, &mach, false);
 	if (error)
 		return error;
