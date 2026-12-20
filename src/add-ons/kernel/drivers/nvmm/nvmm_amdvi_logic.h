@@ -56,6 +56,13 @@ extern "C" {
 #define AMDVI_CTRL_CMD_BUF_EN		(1ULL << 12)
 #define AMDVI_CTRL_COHERENT		(1ULL << 16)
 
+/* Exclusion Base Register (0x0020) bits */
+#define AMDVI_EXCL_BASE_EN		(1ULL << 0)
+#define AMDVI_EXCL_BASE_ALLOW		(1ULL << 1)
+
+/* IVHD header flags (byte 1) */
+#define AMDVI_IVHD_FLAG_COHERENT	(1U << 5)
+
 /* Status Register (0x2020) bits */
 #define AMDVI_STS_EVT_OVERFLOW		(1ULL << 0)
 #define AMDVI_STS_EVT_LOG_INT		(1ULL << 1)
@@ -215,6 +222,7 @@ struct amdvi_ivhd_unit {
 struct amdvi_ivmd_region {
 	uint8_t type;			/* 0x20, 0x21, or 0x22 */
 	uint8_t flags;
+	uint16_t segment;
 	uint16_t start_devid;
 	uint16_t end_devid;
 	uint64_t base;
@@ -327,7 +335,9 @@ amdvi_parse_ivhd_devices(const uint8_t *buf, size_t len,
 				break;
 			case AMDVI_IVHD_DE_SELECT:
 			case AMDVI_IVHD_DE_EXT_SELECT:
-				if (unit->range_count < AMDVI_IVRS_MAX_RANGES) {
+				if (unit->range_count >= AMDVI_IVRS_MAX_RANGES)
+					return -1;
+				{
 					struct amdvi_dev_range *r = &unit->ranges[unit->range_count++];
 					r->start_devid = devid;
 					r->end_devid = devid;
@@ -336,7 +346,9 @@ amdvi_parse_ivhd_devices(const uint8_t *buf, size_t len,
 				}
 				break;
 			case AMDVI_IVHD_DE_ALIAS_SELECT:
-				if (elen >= 8U && unit->range_count < AMDVI_IVRS_MAX_RANGES) {
+				if (elen < 8U || unit->range_count >= AMDVI_IVRS_MAX_RANGES)
+					return -1;
+				{
 					struct amdvi_dev_range *r = &unit->ranges[unit->range_count++];
 					r->start_devid = devid;
 					r->end_devid = devid;
@@ -352,16 +364,17 @@ amdvi_parse_ivhd_devices(const uint8_t *buf, size_t len,
 				range_has_alias = false;
 				break;
 			case AMDVI_IVHD_DE_ALIAS_START:
-				if (elen >= 8U) {
-					in_range = true;
-					range_start = devid;
-					range_alias = amdvi_rd16(buf + off + 5);
-					range_has_alias = true;
-				}
+				if (elen < 8U)
+					return -1;
+				in_range = true;
+				range_start = devid;
+				range_alias = amdvi_rd16(buf + off + 5);
+				range_has_alias = true;
 				break;
 			case AMDVI_IVHD_DE_END:
-				if (in_range && devid >= range_start &&
-				    unit->range_count < AMDVI_IVRS_MAX_RANGES) {
+				if (in_range && devid >= range_start) {
+					if (unit->range_count >= AMDVI_IVRS_MAX_RANGES)
+						return -1;
 					struct amdvi_dev_range *r = &unit->ranges[unit->range_count++];
 					r->start_devid = range_start;
 					r->end_devid = devid;
@@ -450,7 +463,9 @@ amdvi_parse_ivrs(const void *table, size_t len, struct amdvi_ivrs_info *out)
 				    amdvi_ivhd_priority(out->ivhds[slot].ivhd_type)) {
 					should_populate = true;
 				}
-			} else if (out->ivhd_count < AMDVI_IVRS_MAX_IVHD) {
+			} else {
+				if (out->ivhd_count >= AMDVI_IVRS_MAX_IVHD)
+					return -1;
 				slot = (int)out->ivhd_count++;
 				should_populate = true;
 			}
@@ -476,16 +491,17 @@ amdvi_parse_ivrs(const void *table, size_t len, struct amdvi_ivrs_info *out)
 		    stype == AMDVI_IVRS_TYPE_IVMD_RANGE) {
 			if (slen < 32U)
 				return -1;
-			if (out->ivmd_count < AMDVI_IVRS_MAX_IVMD) {
-				struct amdvi_ivmd_region *m = &out->ivmds[out->ivmd_count++];
-				m->type = stype;
-				m->flags = sflags;
-				m->start_devid = sdevid;
-				m->end_devid = (stype == AMDVI_IVRS_TYPE_IVMD_RANGE)
-					? amdvi_rd16(b + off + 6) : sdevid;
-				m->base = amdvi_rd64(b + off + 16);
-				m->length = amdvi_rd64(b + off + 24);
-			}
+			if (out->ivmd_count >= AMDVI_IVRS_MAX_IVMD)
+				return -1;
+			struct amdvi_ivmd_region *m = &out->ivmds[out->ivmd_count++];
+			m->type = stype;
+			m->flags = sflags;
+			m->segment = amdvi_rd16(b + off + 8);
+			m->start_devid = sdevid;
+			m->end_devid = (stype == AMDVI_IVRS_TYPE_IVMD_RANGE)
+				? amdvi_rd16(b + off + 6) : sdevid;
+			m->base = amdvi_rd64(b + off + 16);
+			m->length = amdvi_rd64(b + off + 24);
 		}
 
 		off += slen;
@@ -531,8 +547,8 @@ amdvi_find_ivhd_for_device(const struct amdvi_ivrs_info *info,
 }
 
 static inline bool
-amdvi_device_has_ivmd(const struct amdvi_ivrs_info *info,
-	uint8_t bus, uint8_t dev, uint8_t func)
+amdvi_device_has_ivmd_seg(const struct amdvi_ivrs_info *info,
+	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func)
 {
 	if (info == NULL)
 		return false;
@@ -540,8 +556,10 @@ amdvi_device_has_ivmd(const struct amdvi_ivrs_info *info,
 	uint16_t devid = amdvi_make_devid(bus, dev, func);
 	for (uint32_t i = 0; i < info->ivmd_count; i++) {
 		const struct amdvi_ivmd_region *m = &info->ivmds[i];
-		if (m->length == 0)
+		if (m->length == 0 || m->segment != segment)
 			continue;
+		if (m->type == AMDVI_IVRS_TYPE_IVMD_ALL)
+			return true;
 		if (m->type == AMDVI_IVRS_TYPE_IVMD_SPEC && devid == m->start_devid)
 			return true;
 		if (m->type == AMDVI_IVRS_TYPE_IVMD_RANGE &&
@@ -551,15 +569,69 @@ amdvi_device_has_ivmd(const struct amdvi_ivrs_info *info,
 	return false;
 }
 
+static inline bool
+amdvi_device_has_ivmd(const struct amdvi_ivrs_info *info,
+	uint8_t bus, uint8_t dev, uint8_t func)
+{
+	return amdvi_device_has_ivmd_seg(info, 0, bus, dev, func);
+}
+
 
 /* IVRS may route this BDF through an alias requester ID. Check both. */
+static inline bool
+amdvi_requester_has_ivmd_seg(const struct amdvi_ivrs_info *info,
+	uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func,
+	uint16_t effective_devid)
+{
+	return amdvi_device_has_ivmd_seg(info, segment, bus, dev, func)
+		|| amdvi_device_has_ivmd_seg(info, segment, (uint8_t)(effective_devid >> 8),
+			(uint8_t)((effective_devid >> 3) & 31U),
+			(uint8_t)(effective_devid & 7U));
+}
+
 static inline bool
 amdvi_requester_has_ivmd(const struct amdvi_ivrs_info *info, uint8_t bus,
 	uint8_t dev, uint8_t func, uint16_t effective_devid)
 {
-	return amdvi_device_has_ivmd(info, bus, dev, func)
-		|| amdvi_device_has_ivmd(info, (uint8_t)(effective_devid >> 8),
-			(uint8_t)((effective_devid >> 3) & 31U), (uint8_t)(effective_devid & 7U));
+	return amdvi_requester_has_ivmd_seg(info, 0, bus, dev, func,
+		effective_devid);
+}
+
+/*
+ * Check whether an aliased requester ID (eff_devid != orig_devid) is shared
+ * with any other PCI DeviceID in the IVRS table (e.g. ALIAS_START..END
+ * covering multiple functions, or multiple ALIAS entries targeting the same
+ * eff_devid). Modifying a shared alias DTE would hijack sibling host DMA.
+ */
+static inline bool
+amdvi_alias_is_shared(const struct amdvi_ivrs_info *info, uint16_t segment,
+	uint8_t bus, uint8_t dev, uint8_t func, uint16_t eff_devid)
+{
+	if (info == NULL)
+		return true;
+	uint16_t orig_devid = amdvi_make_devid(bus, dev, func);
+	if (eff_devid == orig_devid)
+		return false;
+
+	for (uint32_t i = 0; i < info->ivhd_count; i++) {
+		const struct amdvi_ivhd_unit *u = &info->ivhds[i];
+		if (u->segment != segment)
+			continue;
+		for (uint32_t r = 0; r < u->range_count; r++) {
+			const struct amdvi_dev_range *dr = &u->ranges[r];
+			if (dr->has_alias && dr->alias_devid == eff_devid) {
+				if (dr->start_devid != orig_devid
+					|| dr->end_devid != orig_devid) {
+					return true;
+				}
+			}
+			if (!dr->has_alias && eff_devid >= dr->start_devid
+				&& eff_devid <= dr->end_devid) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 /* -------------------------------------------------------------------------- */

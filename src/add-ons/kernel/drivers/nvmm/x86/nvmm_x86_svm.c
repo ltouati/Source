@@ -506,7 +506,7 @@ static struct svm_hsave *hsave;
 
 static uint8_t *svm_asidmap __read_mostly;
 static uint32_t svm_maxasid __read_mostly;
-static os_mtx_t svm_asidlock __cacheline_aligned;
+static os_spinlock_t svm_asidlock __cacheline_aligned;
 
 static bool svm_decode_assist __read_mostly;
 static uint32_t svm_ctrl_tlb_flush __read_mostly;
@@ -1170,6 +1170,7 @@ svm_exit_wcr4(struct nvmm_cpu *vcpu, struct nvmm_vcpu_exit *exit)
 
 	if ((newval & ~cpudata->cr4_valid) != 0) {
 		svm_inject_gp(vcpu);
+		exit->reason = NVMM_VCPU_EXIT_NONE;
 		return;
 	}
 
@@ -2436,9 +2437,10 @@ svm_asid_alloc(struct nvmm_cpu *vcpu)
 {
 	struct svm_cpudata *cpudata = vcpu->cpudata;
 	struct vmcb *vmcb = cpudata->vmcb;
+	os_irq_state_t st;
 	size_t i, oct, bit;
 
-	os_mtx_lock(&svm_asidlock);
+	os_spinlock_lock(&svm_asidlock, st);
 
 	for (i = 0; i < svm_maxasid; i++) {
 		oct = i / 8;
@@ -2450,7 +2452,7 @@ svm_asid_alloc(struct nvmm_cpu *vcpu)
 
 		svm_asidmap[oct] |= __BIT(bit);
 		vmcb->ctrl.guest_asid = i;
-		os_mtx_unlock(&svm_asidlock);
+		os_spinlock_unlock(&svm_asidlock, st);
 		return;
 	}
 
@@ -2460,7 +2462,7 @@ svm_asid_alloc(struct nvmm_cpu *vcpu)
 	 */
 	cpudata->shared_asid = true;
 	vmcb->ctrl.guest_asid = svm_maxasid - 1;
-	os_mtx_unlock(&svm_asidlock);
+	os_spinlock_unlock(&svm_asidlock, st);
 }
 
 static void
@@ -2468,6 +2470,7 @@ svm_asid_free(struct nvmm_cpu *vcpu)
 {
 	struct svm_cpudata *cpudata = vcpu->cpudata;
 	struct vmcb *vmcb = cpudata->vmcb;
+	os_irq_state_t st;
 	size_t oct, bit;
 
 	if (cpudata->shared_asid) {
@@ -2477,9 +2480,9 @@ svm_asid_free(struct nvmm_cpu *vcpu)
 	oct = vmcb->ctrl.guest_asid / 8;
 	bit = vmcb->ctrl.guest_asid % 8;
 
-	os_mtx_lock(&svm_asidlock);
+	os_spinlock_lock(&svm_asidlock, st);
 	svm_asidmap[oct] &= ~__BIT(bit);
-	os_mtx_unlock(&svm_asidlock);
+	os_spinlock_unlock(&svm_asidlock, st);
 }
 
 static void
@@ -2851,10 +2854,14 @@ svm_tlb_flush(struct pmap *pm)
 }
 #endif
 
-static void
+static int
 svm_machine_create(struct nvmm_machine *mach)
 {
 	struct svm_machdata *machdata;
+
+	machdata = os_mem_zalloc(sizeof(struct svm_machdata));
+	if (machdata == NULL)
+		return ENOMEM;
 
 	/* Fill in pmap info. */
 #if defined(__NetBSD__)
@@ -2866,11 +2873,11 @@ svm_machine_create(struct nvmm_machine *mach)
 	pmap->pm_tlb_flush = svm_tlb_flush;
 #endif
 
-	machdata = os_mem_zalloc(sizeof(struct svm_machdata));
 	mach->machdata = machdata;
 
 	/* Start with an hTLB flush everywhere. */
 	machdata->mach_htlb_gen = 1;
+	return 0;
 }
 
 static void
@@ -2954,7 +2961,7 @@ svm_init_asid(uint32_t maxasid)
 {
 	size_t i, j, allocsz;
 
-	os_mtx_init(&svm_asidlock);
+	os_spinlock_init(&svm_asidlock);
 
 	/* Arbitrarily limit. */
 	maxasid = uimin(maxasid, 8192);
@@ -3067,7 +3074,7 @@ svm_fini_asid(void)
 	allocsz = roundup(svm_maxasid, 8) / 8;
 	os_mem_free(svm_asidmap, allocsz);
 
-	os_mtx_destroy(&svm_asidlock);
+	os_spinlock_destroy(&svm_asidlock);
 }
 
 static void

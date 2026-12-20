@@ -48,6 +48,20 @@ extern "C" {
 #define PCI_AF_CTRL_FLR			(1U << 0)
 #define PCI_AF_STATUS_TP		(1U << 0)
 
+#define PCI_EXT_CAP_ID_ACS		0x000DU
+#define PCI_ACS_CTRL_OFF		0x06U
+#define PCI_ACS_CTRL_SV			(1U << 0)
+#define PCI_ACS_CTRL_RR			(1U << 2)
+#define PCI_ACS_CTRL_CR			(1U << 3)
+#define PCI_ACS_CTRL_UF			(1U << 4)
+#define PCI_ACS_ISOLATION_MASK \
+	(PCI_ACS_CTRL_SV | PCI_ACS_CTRL_RR | PCI_ACS_CTRL_CR | PCI_ACS_CTRL_UF)
+
+#define PCIE_CAPS_PORT_TYPE_MASK	0x00F0U
+#define PCIE_CAPS_PORT_TYPE_SHIFT	4U
+#define PCIE_PORT_TYPE_DOWNSTREAM	0x6U
+#define PCIE_PORT_TYPE_PCIE_TO_PCI	0x7U
+
 struct nvmm_pt_msi_entry {
 	bool active;
 	uint32_t seq;		/* Seqlock (odd = writer updating addr/data) */
@@ -94,6 +108,12 @@ struct nvmm_pt_device {
 	uint32_t kdl_miss_count;
 	struct nvmm_pt_kdl_fb_slot kdl_slots[NVMM_PT_KDL_FB_SLOTS];
 	struct nvmm_pt_bar_desc bars[6];
+	bool has_msix_table;
+	uint64_t msix_table_hpa;
+	uint64_t msix_table_size;
+	bool has_msix_pba;
+	uint64_t msix_pba_hpa;
+	uint64_t msix_pba_size;
 	struct nvmm_pt_msi_entry msi_entries[NVMM_PT_MAX_MSI_VECTORS];
 };
 
@@ -803,6 +823,194 @@ nvmm_pt_is_intel_igd(const pci_info &info)
 }
 
 
+static bool
+nvmm_pt_class_allowed(const pci_info &info)
+{
+	if (info.class_base == PCI_display)
+		return true;
+	if (info.class_base == PCI_multimedia && info.class_sub == PCI_hd_audio)
+		return true;
+	return false;
+}
+
+
+static bool
+nvmm_pt_device_has_acs_isolation(pci_module_info *pci, uint8_t bus,
+	uint8_t dev, uint8_t func)
+{
+	uint16_t acs_off = 0;
+	if (pci->find_pci_extended_capability == NULL)
+		return false;
+	if (pci->find_pci_extended_capability(bus, dev, func,
+		PCI_EXT_CAP_ID_ACS, &acs_off) != B_OK || acs_off < 0x100U) {
+		return false;
+	}
+	uint16_t ctrl = (uint16_t)pci->read_pci_config(bus, dev, func,
+		(uint16_t)(acs_off + PCI_ACS_CTRL_OFF), 2);
+	if (ctrl == UINT16_MAX)
+		return false;
+	return (ctrl & PCI_ACS_ISOLATION_MASK) == PCI_ACS_ISOLATION_MASK;
+}
+
+
+static bool
+nvmm_pt_find_parent_bridge(pci_module_info *pci, uint8_t target_bus,
+	pci_info *parent_out)
+{
+	bool found = false;
+	uint8_t best_sec = 0;
+	pci_info cur;
+	for (long idx = 0; pci->get_nth_pci_info(idx, &cur) == B_OK; idx++) {
+		if ((cur.header_type & PCI_header_type_mask)
+			!= PCI_header_type_PCI_to_PCI_bridge) {
+			continue;
+		}
+		uint8_t sec = cur.u.h1.secondary_bus;
+		uint8_t sub = cur.u.h1.subordinate_bus;
+		if (sec == 0 || target_bus < sec || target_bus > sub)
+			continue;
+		if (!found || sec > best_sec) {
+			*parent_out = cur;
+			best_sec = sec;
+			found = true;
+		}
+	}
+	return found;
+}
+
+
+static int
+nvmm_pt_validate_isolation(pci_module_info *pci, const pci_info &info)
+{
+	/*
+	 * 1. Check multifunction siblings on (bus, dev). If a sibling exists
+	 *    without PCIe ACS isolation on both functions, only allow co-located
+	 *    display + companion HDA functions (e.g. dGPU 01:00.0 + HDMI HDA
+	 *    01:00.1). Reject any unisolated non-companion sibling (e.g. PCH
+	 *    devices or ivshmem sharing a multifunction slot).
+	 */
+	bool self_acs = nvmm_pt_device_has_acs_isolation(pci, info.bus,
+		info.device, info.function);
+	pci_info peer;
+	for (long idx = 0; pci->get_nth_pci_info(idx, &peer) == B_OK; idx++) {
+		if (peer.bus != info.bus || peer.device != info.device
+			|| peer.function == info.function) {
+			continue;
+		}
+		bool peer_acs = nvmm_pt_device_has_acs_isolation(pci, peer.bus,
+			peer.device, peer.function);
+		if (self_acs && peer_acs)
+			continue;
+		if (!nvmm_pt_class_allowed(peer))
+			return EPERM;
+	}
+
+	/*
+	 * 2. Walk upstream PCI bridges to the Root Complex. Reject endpoints
+	 *    behind conventional PCI-to-PCI or PCIe-to-PCI bridges (whose bridge
+	 *    BDF aliases child DMA requester IDs under VT-d), and require ACS
+	 *    isolation on PCIe switch downstream ports shared with peer devices.
+	 */
+	uint8_t cur_bus = info.bus;
+	for (int depth = 0; depth < 32 && cur_bus != 0; depth++) {
+		pci_info br;
+		if (!nvmm_pt_find_parent_bridge(pci, cur_bus, &br))
+			return EPERM;
+		if (br.bus >= cur_bus)
+			return EPERM;
+
+		uint8_t pcie_off = 0;
+		if (pci->find_pci_capability(br.bus, br.device, br.function,
+			PCI_CAP_ID_PCIE, &pcie_off) != B_OK || pcie_off == 0) {
+			/* Conventional PCI-to-PCI bridge: requester ID aliasing! */
+			return EPERM;
+		}
+		uint16_t pcie_caps = (uint16_t)pci->read_pci_config(br.bus,
+			br.device, br.function, (uint16_t)(pcie_off + 2), 2);
+		if (pcie_caps == UINT16_MAX)
+			return EIO;
+		uint8_t port_type = (uint8_t)((pcie_caps & PCIE_CAPS_PORT_TYPE_MASK)
+			>> PCIE_CAPS_PORT_TYPE_SHIFT);
+		if (port_type == PCIE_PORT_TYPE_PCIE_TO_PCI)
+			return EPERM;
+		if (port_type == PCIE_PORT_TYPE_DOWNSTREAM
+			&& !nvmm_pt_device_has_acs_isolation(pci, br.bus, br.device,
+				br.function)) {
+			return EPERM;
+		}
+		cur_bus = br.bus;
+	}
+	if (cur_bus != 0)
+		return EPERM;
+
+	return 0;
+}
+
+
+static void
+nvmm_pt_read_msix_ranges(pci_module_info *pci, uint8_t bus, uint8_t dev,
+	uint8_t func, struct nvmm_pt_device *slot)
+{
+	uint8_t msix_off = 0;
+	if (pci->find_pci_capability(bus, dev, func, PCI_cap_id_msix, &msix_off)
+		!= B_OK || msix_off == 0) {
+		return;
+	}
+
+	uint16_t ctrl = (uint16_t)pci->read_pci_config(bus, dev, func,
+		(uint16_t)(msix_off + PCI_msix_control), 2);
+	uint32_t tbl_reg = pci->read_pci_config(bus, dev, func,
+		(uint16_t)(msix_off + PCI_msix_table), 4);
+	uint32_t pba_reg = pci->read_pci_config(bus, dev, func,
+		(uint16_t)(msix_off + PCI_msix_pba), 4);
+	if (ctrl == UINT16_MAX || tbl_reg == UINT32_MAX || pba_reg == UINT32_MAX)
+		return;
+
+	uint64_t entries = (uint64_t)(ctrl & 0x07FFU) + 1ULL;
+	uint32_t tbl_bir = tbl_reg & 0x7U;
+	uint64_t tbl_off = (uint64_t)(tbl_reg & ~0x7U);
+	uint64_t tbl_bytes = entries * 16ULL;
+
+	if (tbl_bir < 6U && slot->bars[tbl_bir].hpa != 0
+		&& (slot->bars[tbl_bir].flags & NVMM_PT_BAR_IO) == 0
+		&& tbl_off < slot->bars[tbl_bir].size) {
+		uint64_t raw_start = slot->bars[tbl_bir].hpa + tbl_off;
+		uint64_t raw_end = raw_start + tbl_bytes;
+		if (raw_end > raw_start) {
+			uint64_t pg_start = raw_start & ~(uint64_t)(B_PAGE_SIZE - 1);
+			uint64_t pg_end = (raw_end + B_PAGE_SIZE - 1)
+				& ~(uint64_t)(B_PAGE_SIZE - 1);
+			if (pg_end > pg_start) {
+				slot->has_msix_table = true;
+				slot->msix_table_hpa = pg_start;
+				slot->msix_table_size = pg_end - pg_start;
+			}
+		}
+	}
+
+	uint32_t pba_bir = pba_reg & 0x7U;
+	uint64_t pba_off = (uint64_t)(pba_reg & ~0x7U);
+	uint64_t pba_bytes = ((entries + 63ULL) / 64ULL) * 8ULL;
+
+	if (pba_bir < 6U && slot->bars[pba_bir].hpa != 0
+		&& (slot->bars[pba_bir].flags & NVMM_PT_BAR_IO) == 0
+		&& pba_off < slot->bars[pba_bir].size) {
+		uint64_t raw_start = slot->bars[pba_bir].hpa + pba_off;
+		uint64_t raw_end = raw_start + pba_bytes;
+		if (raw_end > raw_start) {
+			uint64_t pg_start = raw_start & ~(uint64_t)(B_PAGE_SIZE - 1);
+			uint64_t pg_end = (raw_end + B_PAGE_SIZE - 1)
+				& ~(uint64_t)(B_PAGE_SIZE - 1);
+			if (pg_end > pg_start) {
+				slot->has_msix_pba = true;
+				slot->msix_pba_hpa = pg_start;
+				slot->msix_pba_size = pg_end - pg_start;
+			}
+		}
+	}
+}
+
+
 static int
 nvmm_pt_read_endpoint(pci_module_info *pci, uint16_t segment, uint8_t bus,
 	uint8_t dev, uint8_t func, pci_info *info)
@@ -817,7 +1025,9 @@ nvmm_pt_read_endpoint(pci_module_info *pci, uint16_t segment, uint8_t bus,
 		|| info->class_base == PCI_bridge) {
 		return EPERM;
 	}
-	return 0;
+	if (!nvmm_pt_class_allowed(*info))
+		return EPERM;
+	return nvmm_pt_validate_isolation(pci, *info);
 }
 
 
@@ -1030,6 +1240,7 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 	}
 
 	nvmm_pt_read_bars(pci, &pinfo, slot->bars);
+	nvmm_pt_read_msix_ranges(pci, args->bus, args->dev, args->func, slot);
 
 	// Validate the requester and prepare the IOMMU before the quiesce callback.
 	// FLR is irreversible, so leave it until after the isolated bind succeeds.
@@ -1204,6 +1415,8 @@ nvmm_pt_pci_msi_map(struct nvmm_machine *mach, struct nvmm_ioc_pci_msi_map *args
 	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
 	if (pt == NULL || args->vector_index >= NVMM_PT_MAX_MSI_VECTORS)
 		return EINVAL;
+	if (args->use_msix != 0)
+		return ENOTSUP;
 	if (!nvmm_pt_msi_addr_valid(args->guest_msi_addr))
 		return EINVAL;
 
@@ -1355,6 +1568,16 @@ nvmm_pt_gpa_map_mmio(struct nvmm_machine *mach,
 	bool is_prefetch = false;
 	if (!nvmm_pt_validate_bar_range(ptd->bars, args->hpa, args->size,
 		&is_prefetch)) {
+		mutex_unlock(&pt->lock);
+		return EPERM;
+	}
+
+	/* SECURITY (SEC-03): never expose hardware MSI-X table/PBA BAR pages
+	 * directly into guest EPT without IOMMU Interrupt Remapping. */
+	if ((ptd->has_msix_table && nvmm_pt_ranges_overlap(args->hpa, args->size,
+			ptd->msix_table_hpa, ptd->msix_table_size))
+		|| (ptd->has_msix_pba && nvmm_pt_ranges_overlap(args->hpa, args->size,
+			ptd->msix_pba_hpa, ptd->msix_pba_size))) {
 		mutex_unlock(&pt->lock);
 		return EPERM;
 	}

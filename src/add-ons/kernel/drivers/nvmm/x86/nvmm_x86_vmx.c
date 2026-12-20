@@ -766,7 +766,7 @@ static uint64_t vmx_cr4_fixed1 __read_mostly;
 
 static uint8_t *vmx_asidmap __read_mostly;
 static uint32_t vmx_maxasid __read_mostly;
-static os_mtx_t vmx_asidlock __cacheline_aligned;
+static os_spinlock_t vmx_asidlock __cacheline_aligned;
 
 #define VMX_XCR0_MASK_DEFAULT	(XCR0_X87|XCR0_SSE)
 static uint64_t vmx_xcr0_mask __read_mostly;
@@ -3189,9 +3189,11 @@ static void
 vmx_asid_alloc(struct nvmm_cpu *vcpu)
 {
 	struct vmx_cpudata *cpudata = vcpu->cpudata;
+	os_irq_state_t st;
 	size_t i, oct, bit;
+	bool found = false;
 
-	os_mtx_lock(&vmx_asidlock);
+	os_spinlock_lock(&vmx_asidlock, st);
 
 	for (i = 0; i < vmx_maxasid; i++) {
 		oct = i / 8;
@@ -3202,14 +3204,17 @@ vmx_asid_alloc(struct nvmm_cpu *vcpu)
 		}
 
 		cpudata->asid = i;
-
 		vmx_asidmap[oct] |= __BIT(bit);
-		vmx_vmwrite(VMCS_VPID, i);
-		os_mtx_unlock(&vmx_asidlock);
-		return;
+		found = true;
+		break;
 	}
 
-	os_mtx_unlock(&vmx_asidlock);
+	os_spinlock_unlock(&vmx_asidlock, st);
+
+	if (found) {
+		vmx_vmwrite(VMCS_VPID, i);
+		return;
+	}
 
 	panic("%s: impossible", __func__);
 }
@@ -3217,6 +3222,7 @@ vmx_asid_alloc(struct nvmm_cpu *vcpu)
 static void
 vmx_asid_free(struct nvmm_cpu *vcpu)
 {
+	os_irq_state_t st;
 	size_t oct, bit;
 	uint64_t asid;
 
@@ -3225,9 +3231,9 @@ vmx_asid_free(struct nvmm_cpu *vcpu)
 	oct = asid / 8;
 	bit = asid % 8;
 
-	os_mtx_lock(&vmx_asidlock);
+	os_spinlock_lock(&vmx_asidlock, st);
 	vmx_asidmap[oct] &= ~__BIT(bit);
-	os_mtx_unlock(&vmx_asidlock);
+	os_spinlock_unlock(&vmx_asidlock, st);
 }
 
 static void
@@ -3419,7 +3425,10 @@ vmx_vcpu_create(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 	if (error)
 		goto error;
 
-	os_cpuset_init(&cpudata->htlb_want_flush);
+	if (os_cpuset_init(&cpudata->htlb_want_flush) != B_OK) {
+		error = ENOMEM;
+		goto error;
+	}
 
 	/* Init the VCPU info. */
 	vmx_vcpu_init(mach, vcpu);
@@ -3563,11 +3572,15 @@ vmx_tlb_flush(struct pmap *pm)
 }
 #endif
 
-static void
+static int
 vmx_machine_create(struct nvmm_machine *mach)
 {
 	struct pmap *pmap = os_vmspace_pmap(mach->vm);
 	struct vmx_machdata *machdata;
+
+	machdata = os_mem_zalloc(sizeof(struct vmx_machdata));
+	if (machdata == NULL)
+		return ENOMEM;
 
 	/* Transform into an EPT pmap. */
 #if defined(__NetBSD__) || defined(__HAIKU__)
@@ -3578,11 +3591,11 @@ vmx_machine_create(struct nvmm_machine *mach)
 	pmap_ept_transform(pmap, vmx_ept_has_ad ? 0 : PMAP_EMULATE_AD_BITS);
 #endif
 
-	machdata = os_mem_zalloc(sizeof(struct vmx_machdata));
 	mach->machdata = machdata;
 
 	/* Start with an hTLB flush everywhere. */
 	machdata->mach_htlb_gen = 1;
+	return 0;
 }
 
 static void
@@ -3824,7 +3837,7 @@ vmx_init_asid(uint32_t maxasid)
 {
 	size_t allocsz;
 
-	os_mtx_init(&vmx_asidlock);
+	os_spinlock_init(&vmx_asidlock);
 
 	vmx_maxasid = maxasid;
 	allocsz = roundup(maxasid, 8) / 8;
@@ -3979,7 +3992,7 @@ vmx_fini_asid(void)
 	allocsz = roundup(vmx_maxasid, 8) / 8;
 	os_mem_free(vmx_asidmap, allocsz);
 
-	os_mtx_destroy(&vmx_asidlock);
+	os_spinlock_destroy(&vmx_asidlock);
 }
 
 static void

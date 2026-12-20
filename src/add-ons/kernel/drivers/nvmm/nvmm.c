@@ -127,8 +127,7 @@ nvmm_machine_get_internal(struct nvmm_owner *owner, nvmm_machid_t machid,
 	if (__predict_false(writer)) {
 		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
 			return ENOENT;
-		if (__atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner &&
-		    owner != &nvmm_root_owner)
+		if (__atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner)
 			return EPERM;
 		nvmm_machine_wlock(mach);
 	} else {
@@ -138,8 +137,7 @@ nvmm_machine_get_internal(struct nvmm_owner *owner, nvmm_machid_t machid,
 		os_rwl_unlock(&mach->lock);
 		return ENOENT;
 	}
-	if (__predict_false(mach->owner == NULL ||
-	    (mach->owner != owner && owner != &nvmm_root_owner))) {
+	if (__predict_false(mach->owner == NULL || mach->owner != owner)) {
 		os_rwl_unlock(&mach->lock);
 		return EPERM;
 	}
@@ -319,7 +317,9 @@ nvmm_machine_create(struct nvmm_owner *owner,
 		goto fail_vpit;
 	}
 
-	(*nvmm_impl->machine_create)(mach);
+	error = (*nvmm_impl->machine_create)(mach);
+	if (error != 0)
+		goto fail_mach;
 	nvmm_pt_machine_init(mach);
 
 	args->machid = mach->machid;
@@ -327,6 +327,9 @@ nvmm_machine_create(struct nvmm_owner *owner,
 
 	return 0;
 
+fail_mach:
+	nvmm_vpit_destroy(mach->vpit);
+	mach->vpit = NULL;
 fail_vpit:
 	nvmm_vpic_destroy(mach->vpic);
 	mach->vpic = NULL;
@@ -693,6 +696,9 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	os_vmspace_t *vm = mach->vm;
 	int ret;
 
+	memset(exit, 0, sizeof(*exit));
+	exit->reason = NVMM_VCPU_EXIT_NONE;
+
 	while (1) {
 		/* Got a signal? Or pending resched? Leave. */
 		if (__predict_false(os_return_needed())) {
@@ -786,7 +792,7 @@ nvmm_hmapping_validate(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 	if ((hva % PAGE_SIZE) != 0 || (size % PAGE_SIZE) != 0) {
 		return EINVAL;
 	}
-	if (hva == 0) {
+	if (hva == 0 || size == 0 || size > NVMM_MAX_RAM) {
 		return EINVAL;
 	}
 
@@ -797,6 +803,10 @@ nvmm_hmapping_validate(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 	hva_end = hva + size;
 	if (hva_end <= hva)
 		return EINVAL;
+#ifdef __HAIKU__
+	if (!IS_USER_ADDRESS(hva) || !IS_USER_ADDRESS(hva_end - 1))
+		return EINVAL;
+#endif
 
 	/*
 	 * Overlap tests
@@ -810,7 +820,7 @@ nvmm_hmapping_validate(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 		hmap_end = hmapping->hva + hmapping->size;
 
 		if (hva >= hmapping->hva && hva_end <= hmap_end)
-			break;
+			return EEXIST;
 		if (hva >= hmapping->hva && hva < hmap_end)
 			return EEXIST;
 		if (hva_end > hmapping->hva && hva_end <= hmap_end)
@@ -896,6 +906,11 @@ nvmm_hva_map(struct nvmm_owner *owner, struct nvmm_ioc_hva_map *args)
 	hmapping->hva = args->hva;
 	hmapping->size = args->size;
 	hmapping->vmobj = os_vmobj_create(hmapping->size);
+	if (hmapping->vmobj == NULL) {
+		hmapping->present = false;
+		error = ENOMEM;
+		goto out;
+	}
 	uva = hmapping->hva;
 
 	/* Map the vmobj into the user address space, as pageable. */
@@ -1059,53 +1074,11 @@ out:
 /* -------------------------------------------------------------------------- */
 
 static int
-nvmm_ctl_mach_info(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
-{
-	struct nvmm_ctl_mach_info ctl;
-	struct nvmm_machine *mach;
-	int error;
-	size_t i;
-
-	if (args->size != sizeof(ctl))
-		return EINVAL;
-	error = os_copy_from_user(args->data, &ctl, sizeof(ctl));
-	if (error)
-		return error;
-
-	error = nvmm_machine_get(owner, ctl.machid, &mach, true);
-	if (error)
-		return error;
-
-	ctl.nvcpus = mach->ncpus;
-
-	ctl.nram = 0;
-	for (i = 0; i < NVMM_MAX_HMAPPINGS; i++) {
-		if (!mach->hmap[i].present)
-			continue;
-		ctl.nram += mach->hmap[i].size;
-	}
-
-	ctl.pid = mach->owner->pid;
-	ctl.time = mach->time;
-
-	nvmm_machine_put(mach);
-
-	error = os_copy_to_user(&ctl, args->data, sizeof(ctl));
-	if (error)
-		return error;
-
-	return 0;
-}
-
-static int
 nvmm_ctl(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
 {
-	switch (args->op) {
-	case NVMM_CTL_MACH_INFO:
-		return nvmm_ctl_mach_info(owner, args);
-	default:
-		return EINVAL;
-	}
+	(void)owner;
+	(void)args;
+	return EPERM;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1324,7 +1297,7 @@ nvmm_pt_dispatch_mach(struct nvmm_owner *owner, nvmm_machid_t machid,
 	int error;
 
 #ifdef __HAIKU__
-	if (geteuid() != 0)
+	if (!haiku_is_privileged())
 		return EPERM;
 #endif
 

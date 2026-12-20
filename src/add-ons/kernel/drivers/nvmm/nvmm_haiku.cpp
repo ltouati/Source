@@ -24,6 +24,7 @@ extern "C" {
 #include <kernel/elf.h>
 #include <kernel/heap.h>
 #include <kernel/smp.h>
+#include <kernel/team.h>
 #include <kernel/thread.h>
 
 #include <fcntl.h>
@@ -202,6 +203,13 @@ haiku_vcpu_kick(int hcpu)
 
 
 extern "C" bool
+haiku_is_privileged(void)
+{
+	return geteuid() == 0 && !team_current_is_jailed();
+}
+
+
+extern "C" bool
 haiku_signal_pending(void)
 {
 	Thread* thread = thread_get_current_thread();
@@ -332,8 +340,8 @@ os_return_needed()
 extern "C" status_t
 os_mtx_lock(os_mtx_t *lock)
 {
+	ASSERT(!os_preempt_disabled());
 	if (os_preempt_disabled()) {
-		// This happens under the VMX backend during ASID allocation, at least.
 		int32 spins = 0;
 		while (mutex_trylock(lock) != B_OK) {
 			cpu_pause();
@@ -655,13 +663,18 @@ os_vmspace_get_vmmap(os_vmspace_t *vm)
 extern "C" os_vmobj_t *
 os_vmobj_create(voff_t size)
 {
+	if (size <= 0)
+		return NULL;
+
+	uint64 pages = ((uint64)size + PAGE_SIZE - 1) / PAGE_SIZE;
+	if (pages == 0 || pages > (uint64)INT32_MAX)
+		return NULL;
+
 	os_vmobj_t *ret = (os_vmobj_t *)os_mem_alloc(sizeof(os_vmobj_t));
 	if (ret == NULL)
 		return NULL;
 
-	int32 numPages = size / PAGE_SIZE;
-	if (size % PAGE_SIZE != 0)
-		numPages++;
+	int32 numPages = (int32)pages;
 
 	// TODO: We can't enable swapping unless we know A/D bits are supported.
 	status_t status = VMCacheFactory::CreateAnonymousCache(ret->cache, false,
@@ -721,6 +734,9 @@ static int
 os_vmobj_map(os_vmmap_t *map, vaddr_t *addr, vsize_t size, os_vmobj_t *vmobj,
 	voff_t offset, bool wired, bool fixed, bool shared __unused, int prot, int maxprot)
 {
+	if (vmobj == NULL || vmobj->cache == NULL)
+		return B_BAD_VALUE;
+
 	// The address space first, then the cache, like the rest of the VM: a
 	// fault (vm_soft_fault()) holds the address space and waits for the
 	// cache, so the other way round a guest or host fault on this cache
@@ -814,7 +830,7 @@ os_vmspace_map_mmio(os_vmspace_t *vm, gpaddr_t gpa, paddr_t hpa,
 	size_t size, uint32_t memtype)
 {
 	if (vm == NULL || vm->address_space == NULL || size == 0 ||
-	    size > (32ULL << 30) ||
+	    size > (8ULL << 30) ||
 	    gpa + size < gpa || hpa + size < hpa ||
 	    (gpa % PAGE_SIZE) != 0 || (hpa % PAGE_SIZE) != 0 ||
 	    (size % PAGE_SIZE) != 0)
@@ -868,6 +884,10 @@ os_vmspace_map_mmio(os_vmspace_t *vm, gpaddr_t gpa, paddr_t hpa,
 	status_t mapStatus = B_OK;
 	for (size_t chunkOff = 0; chunkOff < size && mapStatus == B_OK;
 	    chunkOff += kChunkSize) {
+		if (haiku_signal_pending()) {
+			mapStatus = B_INTERRUPTED;
+			break;
+		}
 		size_t chunkLen = size - chunkOff;
 		if (chunkLen > kChunkSize)
 			chunkLen = kChunkSize;
@@ -1045,18 +1065,16 @@ nvmm_open_hook(const char *name, uint32 flags, void **cookie)
 {
 	if (!(flags & O_CLOEXEC))
 		return B_BAD_VALUE;
-
-	struct nvmm_owner *owner;
+	if (!haiku_is_privileged())
+		return B_NOT_ALLOWED;
 	if ((flags & O_ACCMODE) == O_WRONLY)
-		owner = &nvmm_root_owner;
-	else {
-		owner = (struct nvmm_owner *)os_mem_alloc(sizeof(*owner));
-		if (owner == NULL)
-			return B_NO_MEMORY;
+		return B_NOT_ALLOWED;
 
-		owner->pid = getpid();
-	}
+	struct nvmm_owner *owner = (struct nvmm_owner *)os_mem_alloc(sizeof(*owner));
+	if (owner == NULL)
+		return B_NO_MEMORY;
 
+	owner->pid = getpid();
 	*cookie = owner;
 	return B_OK;
 }
@@ -1069,7 +1087,8 @@ nvmm_close_hook(void *cookie)
 		return B_NO_INIT;
 
 	struct nvmm_owner *owner = (struct nvmm_owner *)cookie;
-	nvmm_kill_machines(owner);
+	if (owner != &nvmm_root_owner)
+		nvmm_kill_machines(owner);
 	return B_OK;
 }
 

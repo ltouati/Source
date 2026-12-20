@@ -140,7 +140,7 @@ struct nvmm_impl {
 
 	size_t state_size;
 
-	void (*machine_create)(struct nvmm_machine *);
+	int (*machine_create)(struct nvmm_machine *);
 	void (*machine_destroy)(struct nvmm_machine *);
 	int (*machine_configure)(struct nvmm_machine *, uint64_t, void *);
 
@@ -182,6 +182,7 @@ void haiku_vcpu_wake_hlt(struct nvmm_cpu *vcpu);
 int haiku_vcpu_wait_hlt(struct nvmm_cpu *vcpu,
     bool (*has_work)(struct nvmm_cpu *, void *), void *arg);
 bool haiku_signal_pending(void);
+bool haiku_is_privileged(void);
 #endif
 
 #endif /* _NVMM_INTERNAL_H_ */

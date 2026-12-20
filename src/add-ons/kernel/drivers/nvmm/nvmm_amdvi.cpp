@@ -32,12 +32,14 @@ struct amdvi_page_pool {
 	struct vtd_pa_slot *slots;
 	uint32_t capacity;
 	uint32_t count;
+	bool coherent;
 };
 
 struct amdvi_unit {
 	bool present;
 	bool translation_enabled;
 	bool faulted;
+	bool coherent;
 	uint16_t segment;
 	phys_addr_t reg_pa;
 	area_id reg_area;
@@ -204,6 +206,27 @@ amdvi_pool_pa_to_va(void *ctx, uint64_t pa)
 }
 
 
+static void
+amdvi_clflush_range(void *va, size_t len)
+{
+	uintptr_t start = (uintptr_t)va & ~63ULL;
+	uintptr_t end = (uintptr_t)va + len;
+	for (uintptr_t p = start; p < end; p += 64) {
+		asm volatile("clflush (%0)" :: "r"(p) : "memory");
+	}
+	asm volatile("mfence" ::: "memory");
+}
+
+
+static void
+amdvi_pool_clflush(void *ctx, void *va, size_t len)
+{
+	struct amdvi_page_pool *pool = (struct amdvi_page_pool *)ctx;
+	if (!pool->coherent)
+		amdvi_clflush_range(va, len);
+}
+
+
 /* -------------------------------------------------------------------------- */
 /* Command Buffer Submission & Event Log Draining                             */
 /* -------------------------------------------------------------------------- */
@@ -228,7 +251,10 @@ amdvi_cmd_enqueue(struct amdvi_unit *u, const struct amdvi_cmd *cmd)
 	uint32_t idx = u->cmd_tail / 16U;
 	u->cmd_va[idx].q[0] = cmd->q[0];
 	u->cmd_va[idx].q[1] = cmd->q[1];
-	asm volatile("mfence" ::: "memory");
+	if (!u->coherent)
+		amdvi_clflush_range(&u->cmd_va[idx], sizeof(u->cmd_va[idx]));
+	else
+		asm volatile("mfence" ::: "memory");
 
 	u->cmd_tail = next_tail;
 	amdvi_mmio_write64(u, AMDVI_REG_CMDBUF_TAIL, (uint64_t)u->cmd_tail);
@@ -310,10 +336,29 @@ amdvi_enable_unit_translation(struct amdvi_unit *u)
 		AMDVI_DOMAIN_ID_PASSTHROUGH);
 	for (uint32_t i = 0; i < AMDVI_DEVTAB_ENTRIES; i++)
 		u->devtab_va[i] = pt;
-	asm volatile("mfence" ::: "memory");
+	if (!u->coherent)
+		amdvi_clflush_range(u->devtab_va, AMDVI_DEVTAB_BYTES);
+	else
+		asm volatile("mfence" ::: "memory");
 
 	/* Disable control bits before programming base registers */
 	amdvi_mmio_write64(u, AMDVI_REG_CONTROL, 0);
+
+	/* Clear any firmware-programmed Exclusion Range so DMA cannot bypass IOPT */
+	uint64_t excl_base = amdvi_mmio_read64(u, AMDVI_REG_EXCL_BASE);
+	if ((excl_base & AMDVI_EXCL_BASE_EN) != 0) {
+		dprintf("nvmm_amdvi: clearing firmware exclusion range base=%#"
+			B_PRIx64 " on unit seg=%u\n", excl_base, u->segment);
+		amdvi_mmio_write64(u, AMDVI_REG_EXCL_BASE, 0);
+		amdvi_mmio_write64(u, AMDVI_REG_EXCL_LIMIT, 0);
+		if ((amdvi_mmio_read64(u, AMDVI_REG_EXCL_BASE)
+			& AMDVI_EXCL_BASE_EN) != 0) {
+			dprintf("nvmm_amdvi: firmware exclusion range locked enabled; "
+				"refusing passthrough\n");
+			u->faulted = true;
+			return EIO;
+		}
+	}
 
 	uint64_t devtab_reg = ((uint64_t)u->devtab_pa & AMDVI_DTE0_PTROOT_MASK)
 		| (uint64_t)AMDVI_DEVTAB_SIZE_FIELD;
@@ -333,9 +378,11 @@ amdvi_enable_unit_translation(struct amdvi_unit *u)
 	amdvi_mmio_write64(u, AMDVI_REG_EVTLOG_HEAD, 0);
 	amdvi_mmio_write64(u, AMDVI_REG_EVTLOG_TAIL, 0);
 
-	/* Enable IOMMU + Command Buffer + Event Log + Coherent walks */
+	/* Enable IOMMU + Command Buffer + Event Log (+ Coherent only if supported) */
 	uint64_t ctrl = AMDVI_CTRL_IOMMU_EN | AMDVI_CTRL_CMD_BUF_EN
-		| AMDVI_CTRL_EVT_LOG_EN | AMDVI_CTRL_COHERENT;
+		| AMDVI_CTRL_EVT_LOG_EN;
+	if (u->coherent)
+		ctrl |= AMDVI_CTRL_COHERENT;
 	amdvi_mmio_write64(u, AMDVI_REG_CONTROL, ctrl);
 
 	struct amdvi_cmd inv_all = amdvi_cmd_inv_iommu_all();
@@ -436,6 +483,7 @@ nvmm_amdvi_init(void)
 	for (uint32_t i = 0; i < sIvrsInfo.ivhd_count; i++) {
 		struct amdvi_unit *u = &sUnits[i];
 		u->segment = sIvrsInfo.ivhds[i].segment;
+		u->coherent = (sIvrsInfo.ivhds[i].flags & AMDVI_IVHD_FLAG_COHERENT) != 0;
 		u->reg_pa = (phys_addr_t)sIvrsInfo.ivhds[i].mmio_base;
 
 		void *regVa = NULL;
@@ -575,6 +623,11 @@ nvmm_amdvi_domain_create(uint16_t domain_id)
 {
 	mutex_lock(&sAmdviLock);
 	bool avail = sAmdviAvailable;
+	bool coherent = true;
+	for (uint32_t i = 0; i < AMDVI_IVRS_MAX_IVHD; i++) {
+		if (sUnits[i].present && !sUnits[i].coherent)
+			coherent = false;
+	}
 	mutex_unlock(&sAmdviLock);
 	if (!avail || domain_id < AMDVI_DOMAIN_ID_FIRST_VM)
 		return NULL;
@@ -585,13 +638,14 @@ nvmm_amdvi_domain_create(uint16_t domain_id)
 		return NULL;
 
 	dom->domain_id = domain_id;
+	dom->pool.coherent = coherent;
 	mutex_init(&dom->lock, "nvmm_amdvi_domain");
 
 	struct amdvi_page_ops ops;
 	ops.alloc_page = amdvi_pool_alloc_page;
 	ops.free_page = amdvi_pool_free_page;
 	ops.pa_to_va = amdvi_pool_pa_to_va;
-	ops.clflush = NULL;
+	ops.clflush = coherent ? NULL : amdvi_pool_clflush;
 	ops.ctx = &dom->pool;
 
 	if (amdvi_iopt_init(&dom->iopt, true, &ops) != 0) {
@@ -684,13 +738,22 @@ amdvi_write_dte_safe(struct amdvi_unit *u, uint16_t devid,
 	struct amdvi_dte *slot = &u->devtab_va[devid];
 	/* Clear V bit first before updating upper qwords */
 	slot->q[0] = 0;
-	asm volatile("mfence" ::: "memory");
+	if (!u->coherent)
+		amdvi_clflush_range(slot, sizeof(*slot));
+	else
+		asm volatile("mfence" ::: "memory");
 	slot->q[3] = dte->q[3];
 	slot->q[2] = dte->q[2];
 	slot->q[1] = dte->q[1];
-	asm volatile("mfence" ::: "memory");
+	if (!u->coherent)
+		amdvi_clflush_range(slot, sizeof(*slot));
+	else
+		asm volatile("mfence" ::: "memory");
 	slot->q[0] = dte->q[0];
-	asm volatile("mfence" ::: "memory");
+	if (!u->coherent)
+		amdvi_clflush_range(slot, sizeof(*slot));
+	else
+		asm volatile("mfence" ::: "memory");
 }
 
 
@@ -720,13 +783,19 @@ amdvi_check_device_locked(uint16_t segment, uint8_t bus, uint8_t dev,
 	if (!sAmdviAvailable)
 		return ENODEV;
 
-	uint16_t devid = amdvi_make_devid(bus, dev, func);
+	uint16_t orig_devid = amdvi_make_devid(bus, dev, func);
+	uint16_t devid = orig_devid;
 	int index = amdvi_find_ivhd_for_device(&sIvrsInfo, segment, bus, dev,
 		func, &devid);
 	if (index < 0 || !sUnits[index].present)
 		return ENODEV;
-	if (amdvi_requester_has_ivmd(&sIvrsInfo, bus, dev, func, devid))
+	if (amdvi_requester_has_ivmd_seg(&sIvrsInfo, segment, bus, dev, func,
+		devid))
 		return EPERM;
+	if (devid != orig_devid && amdvi_alias_is_shared(&sIvrsInfo, segment,
+		bus, dev, func, devid)) {
+		return EPERM;
+	}
 
 	struct amdvi_unit *u = &sUnits[index];
 	if (u->faulted)
@@ -735,8 +804,11 @@ amdvi_check_device_locked(uint16_t segment, uint8_t bus, uint8_t dev,
 		&& (amdvi_mmio_read64(u, AMDVI_REG_CONTROL) & AMDVI_CTRL_IOMMU_EN) != 0) {
 		return EBUSY; // Do not replace firmware-owned translation.
 	}
-	if (u->translation_enabled && amdvi_dte_is_translated(&u->devtab_va[devid]))
+	if (u->translation_enabled && (amdvi_dte_is_translated(&u->devtab_va[devid])
+		|| (devid != orig_devid
+			&& amdvi_dte_is_translated(&u->devtab_va[orig_devid])))) {
 		return EBUSY;
+	}
 
 	*unit = u;
 	*effective_devid = devid;
@@ -780,10 +852,15 @@ nvmm_amdvi_attach_device(struct nvmm_amdvi_domain *dom, uint16_t segment,
 	*uncertain = true;
 	err = amdvi_enable_unit_translation(u);
 	if (err == 0) {
+		uint16_t orig_devid = amdvi_make_devid(bus, dev, func);
 		struct amdvi_dte dte = amdvi_encode_dte_translated(
 			dom->iopt.root_pa, dom->domain_id);
 		amdvi_write_dte_safe(u, eff_devid, &dte);
 		err = amdvi_invalidate_requester(u, eff_devid, dom->domain_id);
+		if (err == 0 && eff_devid != orig_devid) {
+			amdvi_write_dte_safe(u, orig_devid, &dte);
+			err = amdvi_invalidate_requester(u, orig_devid, dom->domain_id);
+		}
 	}
 	if (err == 0) {
 		u->attached_devices++;
@@ -819,16 +896,26 @@ nvmm_amdvi_detach_device(struct nvmm_amdvi_domain *dom, uint16_t segment,
 	}
 
 	// Revoke and confirm the VM context before publishing host passthrough.
+	uint16_t orig_devid = amdvi_make_devid(bus, dev, func);
 	struct amdvi_dte deny = {};
 	deny.q[0] = AMDVI_DTE0_V;
 	amdvi_write_dte_safe(u, eff_devid, &deny);
 	int error = amdvi_invalidate_requester(u, eff_devid, dom->domain_id);
+	if (error == 0 && eff_devid != orig_devid) {
+		amdvi_write_dte_safe(u, orig_devid, &deny);
+		error = amdvi_invalidate_requester(u, orig_devid, dom->domain_id);
+	}
 	if (error == 0) {
 		struct amdvi_dte pt = amdvi_encode_dte_passthrough(
 			AMDVI_DOMAIN_ID_PASSTHROUGH);
 		amdvi_write_dte_safe(u, eff_devid, &pt);
 		error = amdvi_invalidate_requester(u, eff_devid,
 			AMDVI_DOMAIN_ID_PASSTHROUGH);
+		if (error == 0 && eff_devid != orig_devid) {
+			amdvi_write_dte_safe(u, orig_devid, &pt);
+			error = amdvi_invalidate_requester(u, orig_devid,
+				AMDVI_DOMAIN_ID_PASSTHROUGH);
+		}
 	}
 	if (error != 0) {
 		mutex_unlock(&sAmdviLock);

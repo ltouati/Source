@@ -38,6 +38,8 @@ nvmm_vpit_timer_hook(timer *t)
 	if (vpit == NULL || __atomic_load_n(&vpit->dying, __ATOMIC_ACQUIRE))
 		return B_HANDLED_INTERRUPT;
 
+	__atomic_store_n(&vpit->tick_pending, 1, __ATOMIC_RELEASE);
+
 	/* Coalesce pending ticks so the semaphore never grows unbounded. */
 	if (get_sem_count(vpit->sem, &count) == B_OK && count < 1)
 		release_sem_etc(vpit->sem, 1, B_DO_NOT_RESCHEDULE);
@@ -57,6 +59,45 @@ nvmm_vpit_worker(void *arg)
 			break;
 		if (__atomic_load_n(&vpit->exit_thread, __ATOMIC_ACQUIRE))
 			break;
+
+		/*
+		 * Apply any deferred timer reprogramming here (preemption-enabled
+		 * worker context) so nvmm_vpit_handle_io() never acquires sleeping
+		 * timer_mtx while VMX/SVM preemption is disabled (SEC-17).
+		 */
+		bool do_reprogram = false;
+		bool periodic = false;
+		bigtime_t period_us = 0;
+		os_irq_state_t st;
+		os_spinlock_lock(&vpit->lock, st);
+		if (!vpit->dying && vpit->reprogram_pending) {
+			do_reprogram = true;
+			periodic = vpit->pending_periodic;
+			period_us = vpit->pending_period_us;
+			vpit->reprogram_pending = false;
+		}
+		os_spinlock_unlock(&vpit->lock, st);
+
+		if (do_reprogram) {
+			os_mtx_lock(&vpit->timer_mtx);
+			if (vpit->timer_armed) {
+				cancel_timer(&vpit->timer);
+				vpit->timer_armed = false;
+			}
+			if (!__atomic_load_n(&vpit->dying, __ATOMIC_ACQUIRE)) {
+				uint32 flags = periodic ? B_PERIODIC_TIMER
+				    : B_ONE_SHOT_RELATIVE_TIMER;
+				vpit->timer.user_data = vpit;
+				if (add_timer(&vpit->timer, nvmm_vpit_timer_hook,
+				    period_us, flags) == B_OK) {
+					vpit->timer_armed = true;
+				}
+			}
+			os_mtx_unlock(&vpit->timer_mtx);
+		}
+
+		if (__atomic_exchange_n(&vpit->tick_pending, 0, __ATOMIC_ACQ_REL) == 0)
+			continue;
 
 		/*
 		 * Pulse ISA IRQ 0 (PIC pin 0; IOAPIC GSI 2 per standard PC/AT
@@ -108,38 +149,27 @@ nvmm_vpit_handle_io(struct nvmm_machine *mach, uint16_t port, bool is_in,
 
 	memcpy(&val, data, 1);
 
+	bool wake_worker = false;
 	os_spinlock_lock(&vpit->lock, st);
 	if (!vpit->dying) {
 		nvmm_pit_core_write(&vpit->core, port, val, now_ns,
 		    &arm_timer, &periodic, &period_ns);
+		if (arm_timer) {
+			bigtime_t period_us = (bigtime_t)(period_ns / 1000ULL);
+			if (period_us < NVMM_VPIT_MIN_PERIOD_US)
+				period_us = NVMM_VPIT_MIN_PERIOD_US;
+			vpit->reprogram_pending = true;
+			vpit->pending_periodic = periodic;
+			vpit->pending_period_us = period_us;
+			wake_worker = true;
+		}
 	}
 	os_spinlock_unlock(&vpit->lock, st);
 
-	if (arm_timer) {
-		bigtime_t period_us = (bigtime_t)(period_ns / 1000ULL);
-		if (period_us < NVMM_VPIT_MIN_PERIOD_US)
-			period_us = NVMM_VPIT_MIN_PERIOD_US;
-
-		/*
-		 * Serialize timer reprogramming across concurrent vCPUs without
-		 * holding vpit->lock (timer_hook never takes timer_mtx).
-		 */
-		os_mtx_lock(&vpit->timer_mtx);
-		if (vpit->timer_armed) {
-			cancel_timer(&vpit->timer);
-			vpit->timer_armed = false;
-		}
-
-		if (!__atomic_load_n(&vpit->dying, __ATOMIC_ACQUIRE)) {
-			uint32 flags = periodic ? B_PERIODIC_TIMER
-			    : B_ONE_SHOT_RELATIVE_TIMER;
-			vpit->timer.user_data = vpit;
-			if (add_timer(&vpit->timer, nvmm_vpit_timer_hook,
-			    period_us, flags) == B_OK) {
-				vpit->timer_armed = true;
-			}
-		}
-		os_mtx_unlock(&vpit->timer_mtx);
+	if (wake_worker) {
+		int32 count = 0;
+		if (get_sem_count(vpit->sem, &count) == B_OK && count < 1)
+			release_sem_etc(vpit->sem, 1, B_DO_NOT_RESCHEDULE);
 	}
 
 	return 0;

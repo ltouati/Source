@@ -133,6 +133,10 @@ struct nvmm_vpit {
 	bool present;
 	bool dying;
 	bool timer_armed;
+	bool reprogram_pending;
+	bool pending_periodic;
+	bigtime_t pending_period_us;
+	volatile int32_t tick_pending;
 	os_spinlock_t lock;
 	os_mtx_t timer_mtx;
 	struct nvmm_machine *mach;

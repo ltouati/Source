@@ -9,6 +9,7 @@
 #include <ACPI.h>
 #include <KernelExport.h>
 #include <OS.h>
+#include <PCI.h>
 
 #include <lock.h>
 #include <vm/vm.h>
@@ -466,6 +467,30 @@ vtd_log_unit_faults(struct vtd_unit *u)
 }
 
 
+static bool
+vtd_pci_lookup_bridge_buses(void *ctx, uint16_t segment, uint8_t bus,
+	uint8_t dev, uint8_t func, uint8_t *sec_bus_out, uint8_t *sub_bus_out)
+{
+	pci_module_info *pci = (pci_module_info *)ctx;
+	if (pci == NULL || segment != 0 || dev >= 32U || func >= 8U)
+		return false;
+
+	uint32_t vendor = pci->read_pci_config(bus, dev, func, PCI_vendor_id, 2);
+	if (vendor == 0xFFFFU || vendor == 0x0000U)
+		return false;
+	uint8_t hdr = (uint8_t)pci->read_pci_config(bus, dev, func,
+		PCI_header_type, 1);
+	if ((hdr & PCI_header_type_mask) != PCI_header_type_PCI_to_PCI_bridge)
+		return false;
+
+	*sec_bus_out = (uint8_t)pci->read_pci_config(bus, dev, func,
+		PCI_secondary_bus, 1);
+	*sub_bus_out = (uint8_t)pci->read_pci_config(bus, dev, func,
+		PCI_subordinate_bus, 1);
+	return true;
+}
+
+
 /* -------------------------------------------------------------------------- */
 /* Public Kernel VT-d API                                                     */
 /* -------------------------------------------------------------------------- */
@@ -516,6 +541,14 @@ nvmm_vtd_init(void)
 		sUseAmdvi = nvmm_amdvi_is_available();
 		mutex_unlock(&sVtdLock);
 		return 0;
+	}
+
+	/* Resolve multi-hop and PCI sub-hierarchy DMAR scopes via live PCI bridges. */
+	pci_module_info *pci = NULL;
+	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK
+		&& pci != NULL) {
+		vtd_resolve_dmar_scopes(&sDmarInfo, vtd_pci_lookup_bridge_buses, pci);
+		put_module(B_PCI_MODULE_NAME);
 	}
 
 	for (uint32_t i = 0; i < sDmarInfo.drhd_count; i++) {

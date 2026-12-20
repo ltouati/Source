@@ -282,6 +282,7 @@ vtd_encode_context_passthrough(uint16_t domain_id, uint8_t aw_code)
 #define VTD_DMAR_MAX_DRHD	8U
 #define VTD_DMAR_MAX_SCOPES	32U
 #define VTD_DMAR_MAX_RMRR	16U
+#define VTD_DMAR_MAX_PATH_HOPS	8U
 
 #define VTD_DMAR_TYPE_DRHD	0U
 #define VTD_DMAR_TYPE_RMRR	1U
@@ -291,12 +292,24 @@ vtd_encode_context_passthrough(uint16_t domain_id, uint8_t aw_code)
 #define VTD_SCOPE_PCI_ENDPOINT	1U
 #define VTD_SCOPE_PCI_SUBHIER	2U
 
+struct vtd_dmar_scope_hop {
+	uint8_t dev;
+	uint8_t func;
+};
+
 struct vtd_dmar_scope {
 	uint8_t type;
 	uint8_t bus;
 	uint8_t dev;
 	uint8_t func;
 	uint8_t path_hops;		/* Number of (dev, func) hops; 1 = root bus */
+	uint8_t start_bus;		/* DMAR start bus number */
+	bool resolved;			/* True once multi-hop / SUBHIER resolved */
+	uint8_t resolved_bus;		/* Endpoint bus or SUBHIER secondary bus */
+	uint8_t resolved_dev;		/* Endpoint dev (for PCI_ENDPOINT) */
+	uint8_t resolved_func;		/* Endpoint func (for PCI_ENDPOINT) */
+	uint8_t sub_bus_end;		/* Subordinate bus (for PCI_SUBHIER) */
+	struct vtd_dmar_scope_hop hops[VTD_DMAR_MAX_PATH_HOPS];
 };
 
 struct vtd_dmar_drhd {
@@ -353,27 +366,122 @@ vtd_acpi_sum(const uint8_t *buf, size_t len)
 	return s;
 }
 
-static inline void
+static inline int
 vtd_parse_scopes(const uint8_t *buf, size_t len,
 	struct vtd_dmar_scope *scopes, uint32_t *count_io)
 {
 	size_t off = 0;
-	while (off + 6 <= len && *count_io < VTD_DMAR_MAX_SCOPES) {
+	while (off < len) {
+		if (off + 6U > len)
+			return -71;
 		uint8_t stype = buf[off + 0];
 		uint8_t slen = buf[off + 1];
 		uint8_t start_bus = buf[off + 5];
-		if (slen < 8 || ((slen - 6U) & 1U) != 0 || off + slen > len)
-			break;
+		if (slen < 8U || ((slen - 6U) & 1U) != 0 || off + slen > len)
+			return -71;
 		if (stype == VTD_SCOPE_PCI_ENDPOINT || stype == VTD_SCOPE_PCI_SUBHIER) {
+			uint8_t nhops = (uint8_t)((slen - 6U) / 2U);
+			if (nhops == 0U || nhops > VTD_DMAR_MAX_PATH_HOPS)
+				return -71;
+			if (*count_io >= VTD_DMAR_MAX_SCOPES)
+				return -28;
 			struct vtd_dmar_scope *sc = &scopes[*count_io];
+			memset(sc, 0, sizeof(*sc));
 			sc->type = stype;
+			sc->start_bus = start_bus;
 			sc->bus = start_bus;
 			sc->dev = buf[off + 6];
 			sc->func = buf[off + 7];
-			sc->path_hops = (uint8_t)((slen - 6U) / 2U);
+			sc->path_hops = nhops;
+			for (uint8_t h = 0; h < nhops; h++) {
+				sc->hops[h].dev = buf[off + 6U + (size_t)h * 2U];
+				sc->hops[h].func = buf[off + 7U + (size_t)h * 2U];
+			}
+			if (stype == VTD_SCOPE_PCI_ENDPOINT && nhops == 1U) {
+				sc->resolved = true;
+				sc->resolved_bus = start_bus;
+				sc->resolved_dev = sc->hops[0].dev;
+				sc->resolved_func = sc->hops[0].func;
+			}
 			(*count_io)++;
 		}
 		off += slen;
+	}
+	return 0;
+}
+
+typedef bool (*vtd_bridge_bus_lookup_fn)(void *ctx, uint16_t segment,
+	uint8_t bus, uint8_t dev, uint8_t func, uint8_t *sec_bus_out,
+	uint8_t *sub_bus_out);
+
+static inline void
+vtd_resolve_scope_list(uint16_t segment, struct vtd_dmar_scope *scopes,
+	uint32_t scope_count, vtd_bridge_bus_lookup_fn lookup, void *ctx)
+{
+	if (lookup == NULL)
+		return;
+	for (uint32_t s = 0; s < scope_count; s++) {
+		struct vtd_dmar_scope *sc = &scopes[s];
+		if (sc->resolved || sc->path_hops == 0U)
+			continue;
+		uint8_t cur_bus = sc->start_bus;
+		if (sc->type == VTD_SCOPE_PCI_ENDPOINT) {
+			bool ok = true;
+			for (uint8_t h = 0; h + 1U < sc->path_hops; h++) {
+				uint8_t sec = 0, sub = 0;
+				if (!lookup(ctx, segment, cur_bus, sc->hops[h].dev,
+					sc->hops[h].func, &sec, &sub) || sec == 0U || sec <= cur_bus) {
+					ok = false;
+					break;
+				}
+				cur_bus = sec;
+			}
+			if (ok) {
+				const struct vtd_dmar_scope_hop *last = &sc->hops[sc->path_hops - 1U];
+				sc->resolved = true;
+				sc->resolved_bus = cur_bus;
+				sc->resolved_dev = last->dev;
+				sc->resolved_func = last->func;
+			}
+		} else if (sc->type == VTD_SCOPE_PCI_SUBHIER) {
+			bool ok = true;
+			uint8_t sec = 0, sub = 0;
+			for (uint8_t h = 0; h < sc->path_hops; h++) {
+				if (!lookup(ctx, segment, cur_bus, sc->hops[h].dev,
+					sc->hops[h].func, &sec, &sub) || sec == 0U || sub < sec) {
+					ok = false;
+					break;
+				}
+				if (h + 1U < sc->path_hops) {
+					if (sec <= cur_bus) {
+						ok = false;
+						break;
+					}
+					cur_bus = sec;
+				}
+			}
+			if (ok) {
+				sc->resolved = true;
+				sc->resolved_bus = sec;
+				sc->sub_bus_end = sub;
+			}
+		}
+	}
+}
+
+static inline void
+vtd_resolve_dmar_scopes(struct vtd_dmar_info *dmar,
+	vtd_bridge_bus_lookup_fn lookup, void *ctx)
+{
+	if (dmar == NULL || lookup == NULL)
+		return;
+	for (uint32_t i = 0; i < dmar->drhd_count; i++) {
+		vtd_resolve_scope_list(dmar->drhds[i].segment, dmar->drhds[i].scopes,
+			dmar->drhds[i].scope_count, lookup, ctx);
+	}
+	for (uint32_t i = 0; i < dmar->rmrr_count; i++) {
+		vtd_resolve_scope_list(dmar->rmrrs[i].segment, dmar->rmrrs[i].scopes,
+			dmar->rmrrs[i].scope_count, lookup, ctx);
 	}
 }
 
@@ -411,17 +519,19 @@ vtd_parse_dmar(const void *table_ptr, size_t buf_len, struct vtd_dmar_info *out)
 		if (rtype == VTD_DMAR_TYPE_DRHD) {
 			if (rlen < 16)
 				return -71;
-			if (out->drhd_count < VTD_DMAR_MAX_DRHD) {
-				struct vtd_dmar_drhd *d = &out->drhds[out->drhd_count++];
-				d->flags = p[off + 4];
-				d->segment = vtd_rd16(p + off + 6);
-				d->reg_base = vtd_rd64(p + off + 8);
-				if (d->reg_base == 0 || (d->reg_base & 0xFFFULL) != 0)
-					return -71;
-				if (rlen > 16) {
-					vtd_parse_scopes(p + off + 16, rlen - 16,
-						d->scopes, &d->scope_count);
-				}
+			if (out->drhd_count >= VTD_DMAR_MAX_DRHD)
+				return -28;
+			struct vtd_dmar_drhd *d = &out->drhds[out->drhd_count++];
+			d->flags = p[off + 4];
+			d->segment = vtd_rd16(p + off + 6);
+			d->reg_base = vtd_rd64(p + off + 8);
+			if (d->reg_base == 0 || (d->reg_base & 0xFFFULL) != 0)
+				return -71;
+			if (rlen > 16) {
+				int sc_rc = vtd_parse_scopes(p + off + 16, rlen - 16,
+					d->scopes, &d->scope_count);
+				if (sc_rc != 0)
+					return sc_rc;
 			}
 		} else if (rtype == VTD_DMAR_TYPE_RMRR) {
 			if (rlen < 24)
@@ -430,15 +540,17 @@ vtd_parse_dmar(const void *table_ptr, size_t buf_len, struct vtd_dmar_info *out)
 			uint64_t limit_addr = vtd_rd64(p + off + 16);
 			if (limit_addr < base_addr)
 				return -71;
-			if (out->rmrr_count < VTD_DMAR_MAX_RMRR) {
-				struct vtd_dmar_rmrr *r = &out->rmrrs[out->rmrr_count++];
-				r->segment = vtd_rd16(p + off + 6);
-				r->base_addr = base_addr;
-				r->limit_addr = limit_addr;
-				if (rlen > 24) {
-					vtd_parse_scopes(p + off + 24, rlen - 24,
-						r->scopes, &r->scope_count);
-				}
+			if (out->rmrr_count >= VTD_DMAR_MAX_RMRR)
+				return -28;
+			struct vtd_dmar_rmrr *r = &out->rmrrs[out->rmrr_count++];
+			r->segment = vtd_rd16(p + off + 6);
+			r->base_addr = base_addr;
+			r->limit_addr = limit_addr;
+			if (rlen > 24) {
+				int sc_rc = vtd_parse_scopes(p + off + 24, rlen - 24,
+					r->scopes, &r->scope_count);
+				if (sc_rc != 0)
+					return sc_rc;
 			}
 		}
 		off += rlen;
@@ -447,16 +559,37 @@ vtd_parse_dmar(const void *table_ptr, size_t buf_len, struct vtd_dmar_info *out)
 	return (out->drhd_count > 0) ? 0 : -2;
 }
 
+static inline bool
+vtd_scope_matches_device(const struct vtd_dmar_scope *sc, uint8_t bus,
+	uint8_t dev, uint8_t func)
+{
+	if (!sc->resolved)
+		return false;
+	if (sc->type == VTD_SCOPE_PCI_ENDPOINT) {
+		return sc->resolved_bus == bus && sc->resolved_dev == dev
+			&& sc->resolved_func == func;
+	}
+	if (sc->type == VTD_SCOPE_PCI_SUBHIER) {
+		return bus >= sc->resolved_bus && bus <= sc->sub_bus_end;
+	}
+	return false;
+}
+
 /*
  * Find the DRHD index governing PCI device (segment, bus, dev, func):
- * prefers explicit endpoint scope match, then falls back to INCLUDE_PCI_ALL.
- * Returns index >= 0 or -1 if no DRHD covers this device.
+ * prefers explicit endpoint/sub-hierarchy scope match, then falls back to
+ * INCLUDE_PCI_ALL ONLY if no specific DRHD on this segment has unresolved
+ * multi-hop or sub-hierarchy scopes (fail-closed against wrong-DRHD bypass).
+ * Returns index >= 0 or -1 if no DRHD covers this device or resolution is
+ * ambiguous.
  */
 static inline int
 vtd_find_drhd_for_device(const struct vtd_dmar_info *dmar, uint16_t segment,
 	uint8_t bus, uint8_t dev, uint8_t func)
 {
 	int include_all_idx = -1;
+	int subhier_idx = -1;
+	bool unresolved_specific = false;
 	uint32_t i, s;
 
 	if (dmar == NULL)
@@ -470,13 +603,25 @@ vtd_find_drhd_for_device(const struct vtd_dmar_info *dmar, uint16_t segment,
 			include_all_idx = (int)i;
 		for (s = 0; s < d->scope_count; s++) {
 			const struct vtd_dmar_scope *sc = &d->scopes[s];
-			if (sc->type == VTD_SCOPE_PCI_ENDPOINT &&
-			    sc->path_hops == 1U &&
-			    sc->bus == bus && sc->dev == dev && sc->func == func)
+			if (!sc->resolved) {
+				if ((d->flags & VTD_DRHD_INCLUDE_ALL) == 0)
+					unresolved_specific = true;
+				continue;
+			}
+			if (sc->type == VTD_SCOPE_PCI_ENDPOINT
+				&& vtd_scope_matches_device(sc, bus, dev, func))
 				return (int)i;
+			if (sc->type == VTD_SCOPE_PCI_SUBHIER
+				&& vtd_scope_matches_device(sc, bus, dev, func)
+				&& subhier_idx < 0)
+				subhier_idx = (int)i;
 		}
 	}
 
+	if (subhier_idx >= 0)
+		return subhier_idx;
+	if (unresolved_specific)
+		return -1;
 	return include_all_idx;
 }
 
@@ -499,14 +644,15 @@ vtd_drhd_is_dedicated_device(const struct vtd_dmar_drhd *d, uint16_t segment,
 		return false;
 	const struct vtd_dmar_scope *sc = &d->scopes[0];
 	return sc->type == VTD_SCOPE_PCI_ENDPOINT &&
-		sc->path_hops == 1U &&
-		sc->bus == bus && sc->dev == dev && sc->func == func;
+		vtd_scope_matches_device(sc, bus, dev, func);
 }
 
 /*
  * Check whether a PCI device is referenced by any ACPI DMAR RMRR (firmware
  * reserved DMA region). Passing such a device without identity-mapping its
  * RMRR would break platform/UEFI DMA, so passthrough rejects it.
+ * Fails closed (returns true) if any RMRR on the same segment has an
+ * unresolved multi-hop or sub-hierarchy scope.
  */
 static inline bool
 vtd_device_has_rmrr(const struct vtd_dmar_info *dmar, uint16_t segment,
@@ -521,9 +667,9 @@ vtd_device_has_rmrr(const struct vtd_dmar_info *dmar, uint16_t segment,
 			continue;
 		for (s = 0; s < r->scope_count; s++) {
 			const struct vtd_dmar_scope *sc = &r->scopes[s];
-			if (sc->type == VTD_SCOPE_PCI_ENDPOINT &&
-			    sc->path_hops == 1U &&
-			    sc->bus == bus && sc->dev == dev && sc->func == func)
+			if (!sc->resolved)
+				return true;
+			if (vtd_scope_matches_device(sc, bus, dev, func))
 				return true;
 		}
 	}
@@ -916,6 +1062,19 @@ nvmm_pt_validate_bar_range(const struct nvmm_pt_bar_desc bars[6],
 		}
 	}
 	return false;
+}
+
+/* Overflow-safe half-open range overlap check for [a_start, a_start + a_size)
+ * vs [b_start, b_start + b_size). Returns true on overlap or overflow. */
+static inline bool
+nvmm_pt_ranges_overlap(uint64_t a_start, uint64_t a_size,
+	uint64_t b_start, uint64_t b_size)
+{
+	if (a_size == 0 || b_size == 0)
+		return false;
+	if (a_start + a_size < a_start || b_start + b_size < b_start)
+		return true;
+	return a_start < (b_start + b_size) && (a_start + a_size) > b_start;
 }
 
 /*
