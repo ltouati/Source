@@ -43,11 +43,8 @@ struct mock_mmio {
 	int			pwPollsUntilOn;
 	bool		pwNeverOn;
 	bool		bufNeverActive;
-<<<<<<< HEAD
 	bool		edpNeverStops;
-=======
 	bool		edpStateStuck;
->>>>>>> 9700ed9ebc (intel_extreme: sync Haswell hotplug and backlight fixes)
 	uint32		totalDelayUs;
 };
 

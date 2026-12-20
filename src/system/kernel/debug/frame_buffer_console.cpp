@@ -471,11 +471,13 @@ validate_fb_geometry(int32 width, int32 height, int32 depth,
 		return false;
 
 	int32 bytesPerPixel = (depth + 7) / 8;
-	if (depth >= 8 && (uint64)bytesPerRow < (uint64)width * (uint64)bytesPerPixel)
+	if (depth >= 8
+		&& (uint64)bytesPerRow < (uint64)width * (uint64)bytesPerPixel) {
 		return false;
+	}
 
 	uint64 totalSize = (uint64)height * (uint64)bytesPerRow;
-	if (totalSize == 0 || totalSize > (256ULL << 20))
+	if (totalSize == 0 || totalSize > ((uint64)256 << 20))
 		return false;
 
 	if (_totalSize != NULL)
@@ -515,11 +517,11 @@ frame_buffer_update(addr_t baseAddress, int32 width, int32 height, int32 depth,
 
 #ifndef _BOOT_MODE
 	cpu_status state = disable_interrupts();
-#endif
 	// Hide framebuffer while geometry changes so a panic IPI on another CPU
 	// can never observe a torn (frame_buffer, bytes_per_row/rows) pair.
 	sConsole.frame_buffer = 0;
 	memory_write_barrier();
+#endif
 
 	sConsole.font = font;
 	sConsole.width = width;
@@ -533,10 +535,12 @@ frame_buffer_update(addr_t baseAddress, int32 width, int32 height, int32 depth,
 	sConsole.cursor_x = -1;
 	sConsole.cursor_y = -1;
 
+#ifndef _BOOT_MODE
 	memory_write_barrier();
 	sConsole.frame_buffer = baseAddress;
-#ifndef _BOOT_MODE
 	restore_interrupts(state);
+#else
+	sConsole.frame_buffer = baseAddress;
 #endif
 
 	TRACE(("framebuffer mapped at %p, %ld columns, %ld rows\n",

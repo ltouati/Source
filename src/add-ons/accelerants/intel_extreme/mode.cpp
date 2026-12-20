@@ -1158,8 +1158,13 @@ intel_lpt_ensure_pch_override()
 	if ((pchCtl1 & BLM_PCH_PWM_ENABLE) != 0
 		&& (pchCtl1 & BLM_PCH_OVERRIDE_ENABLE) == 0
 		&& (cpuCtl2 & BLM_CPU_PWM_ENABLE) != 0) {
-		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
 		uint32 pchCtl2 = read32(BLC_PWM_PCH_CTL2);
+		uint32 pchPeriod = pchCtl2 >> 16;
+		if (pchPeriod == 0)
+			return;
+		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
+		if (cpuDuty > pchPeriod)
+			cpuDuty = pchPeriod;
 		TRACE("LPT backlight in CPU mode (pchCtl1=%#" B_PRIx32
 			", pchCtl2=%#" B_PRIx32 ", cpuCtl2=%#" B_PRIx32
 			", cpuDuty=%#" B_PRIx32 "), switching to PCH override\n",
