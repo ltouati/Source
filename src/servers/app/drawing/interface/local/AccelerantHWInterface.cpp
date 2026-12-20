@@ -152,6 +152,12 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fDamageReportingRequested(false),
 	fHasBackBuffer(false),
 	fAccGetPresentFeedback(NULL),
+
+	fAccUpdateConnectedDisplays(NULL),
+	fDisplayThread(-1),
+	fDisplayQuitSem(-1),
+	fInternalPanelOn(true),
+	fModeSetPending(false),
 	// overlay hooks
 	fAccOverlayCount(NULL),
 	fAccOverlaySupportedSpaces(NULL),
@@ -247,6 +253,21 @@ AccelerantHWInterface::Initialize()
 
 			close(fCardFD);
 			// _OpenAccelerant() failed, try to open next graphics card
+		}
+
+		if (fCardFD >= 0 && fAccUpdateConnectedDisplays != NULL)
+			fDisplayQuitSem = create_sem(0, "display changes quit");
+		if (fDisplayQuitSem >= 0) {
+			fDisplayThread = spawn_thread(_DisplayThread, "display changes",
+				B_LOW_PRIORITY, this);
+			if (fDisplayThread < 0) {
+				delete_sem(fDisplayQuitSem);
+				fDisplayQuitSem = -1;
+			} else {
+				resume_thread(fDisplayThread);
+				syslog(LOG_INFO, "app_server: asks the accelerant for display "
+					"changes\n");
+			}
 		}
 
 		return fCardFD >= 0 ? B_OK : fCardFD;
@@ -487,6 +508,8 @@ AccelerantHWInterface::_SetupDefaultHooks()
 		B_ACCELERANT_SET_COLOR_TRANSFORM, NULL);
 	fAccSetHDRMetadata = (accelerant_set_hdr_metadata)fAccelerantHook(
 		B_ACCELERANT_SET_HDR_METADATA, NULL);
+	fAccUpdateConnectedDisplays = (update_connected_displays)fAccelerantHook(
+		B_UPDATE_CONNECTED_DISPLAYS, NULL);
 
 	return B_OK;
 }
@@ -551,6 +574,15 @@ status_t
 AccelerantHWInterface::Shutdown()
 {
 	_StopHotplugWatcher();
+
+	if (fDisplayThread >= 0) {
+		delete_sem(fDisplayQuitSem);
+			// wakes the thread at once and makes it stop
+		fDisplayQuitSem = -1;
+		status_t result;
+		wait_for_thread(fDisplayThread, &result);
+		fDisplayThread = -1;
+	}
 
 	if (fAccelerantHook != NULL) {
 		fAccGetLayerCapabilities = NULL;
@@ -682,8 +714,8 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 	bool hotplugRefresh = atomic_get_and_set(&fHotplugPending, 0) != 0;
 
 	// prevent from doing the unnecessary
-	if (!hotplugRefresh && fModeCount > 0 && fFrontBuffer.IsSet()
-		&& fDisplayMode == mode) {
+	if (!hotplugRefresh && !fModeSetPending && fModeCount > 0
+		&& fFrontBuffer.IsSet() && fDisplayMode == mode) {
 		// TODO: better comparison of display modes
 		return B_OK;
 	}
@@ -722,6 +754,8 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 			status = fAccSetDisplayMode(&newMode);
 		}
 	}
+	if (status == B_OK)
+		fModeSetPending = false;
 	if (status != B_OK)
 		secondPage = false;
 	if (status != B_OK) {
@@ -875,6 +909,47 @@ AccelerantHWInterface::GetMode(display_mode* mode)
 		*mode = fDisplayMode;
 		UnlockParallelAccess();
 	}
+}
+
+
+/*!	Asks the accelerant once a second whether a display was connected or
+	disconnected, and tells the screen's owner when one was.
+*/
+/*static*/ status_t
+AccelerantHWInterface::_DisplayThread(void* data)
+{
+	AccelerantHWInterface* interface = (AccelerantHWInterface*)data;
+	for (;;) {
+		status_t status = acquire_sem_etc(interface->fDisplayQuitSem, 1,
+			B_RELATIVE_TIMEOUT, 1000000);
+		// B_INTERRUPTED: a signal, for example from a debugger attaching
+		if (status != B_TIMED_OUT && status != B_INTERRUPTED)
+			break;
+
+		bool changed;
+		{
+			AutoWriteLocker _(interface);
+			bool panelOn = true;
+			changed = interface->fAccUpdateConnectedDisplays(&panelOn);
+			if (changed) {
+				interface->_UpdateModeList();
+				// The accelerant programs a new port only in a mode set,
+				// also when the new display gets the mode already set.
+				interface->fModeSetPending = true;
+			}
+			if (panelOn != interface->fInternalPanelOn) {
+				// also at boot, when a monitor shows the picture from the start
+				interface->fInternalPanelOn = panelOn;
+				changed = true;
+			}
+		}
+
+		if (changed) {
+			syslog(LOG_INFO, "app_server: the connected displays changed\n");
+			interface->_NotifyDisplaysChanged();
+		}
+	}
+	return B_OK;
 }
 
 

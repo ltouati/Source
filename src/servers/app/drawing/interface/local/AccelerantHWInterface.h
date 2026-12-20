@@ -34,6 +34,10 @@ public:
 	virtual	status_t			SetMode(const display_mode& mode);
 	virtual	void				GetMode(display_mode* mode);
 	virtual	status_t			SetRotation(int32 degrees);
+	virtual	bool				InternalPanelOn() const
+									{ return fInternalPanelOn; }
+	virtual	bool				ModeSetPending() const
+									{ return fModeSetPending; }
 
 	virtual status_t			GetDeviceInfo(accelerant_device_info* info);
 
@@ -158,6 +162,8 @@ private:
 	static	status_t			_HotplugWatcherEntry(void* data);
 			status_t			_HotplugWatcher();
 
+	static	status_t			_DisplayThread(void* data);
+
 private:
 			int					fCardFD;
 			image_id			fAccelerantImage;
@@ -212,6 +218,12 @@ private:
 			bool				fDamageReportingRequested;
 			bool				fHasBackBuffer;
 			accelerant_get_present_feedback fAccGetPresentFeedback;
+
+			update_connected_displays fAccUpdateConnectedDisplays;
+			thread_id			fDisplayThread;
+			sem_id				fDisplayQuitSem;
+			bool				fInternalPanelOn;
+			bool				fModeSetPending;
 			// overlay hooks
 			overlay_count				fAccOverlayCount;
 			overlay_supported_spaces	fAccOverlaySupportedSpaces;
