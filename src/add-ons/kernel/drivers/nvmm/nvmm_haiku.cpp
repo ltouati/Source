@@ -62,8 +62,11 @@ x86_get_cpuid2(uint32_t eax, uint32_t ecx, cpuid_desc_t *descriptors)
 extern "C" int
 haiku_get_xsave_mask()
 {
-	// NVMM doesn't support any registers beyond SSE (yet).
-	return IA32_XCR0_X87 | IA32_XCR0_SSE;
+	if (!x86_check_feature(IA32_FEATURE_EXT_OSXSAVE, FEATURE_EXT))
+		return 0;
+
+	uint64_t xcr0 = x86_get_xcr(0);
+	return (int)(xcr0 & (IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX));
 }
 
 
@@ -87,7 +90,11 @@ haiku_curthread_restore_fpu()
 {
 	// Haiku allows FPU usage in the kernel, so saving/restoring the overall
 	// FPU state isn't needed. However, on x86, MXCSR is callee-saved, so we
-	// have to reset it when "restoring" state.
+	// have to reset it when "restoring" state. When AVX is active, clear upper
+	// YMM lanes to avoid AVX-SSE transition penalties in host kernel SSE code.
+	if ((haiku_get_xsave_mask() & IA32_XCR0_AVX) != 0) {
+		asm volatile("vzeroupper" ::: "memory");
+	}
 	uint32 sseControl = 0x1F80;
 	asm volatile("ldmxcsr %0" : : "m" (sseControl));
 }
@@ -108,6 +115,17 @@ haiku_save_fpu(void* area, uint64_t xsave_features)
 			asm volatile("fxsaveq %0" : "=m" (*(char*)area));
 			break;
 
+		case IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX:
+		{
+			uint32_t low = (uint32_t)xsave_features;
+			uint32_t high = (uint32_t)(xsave_features >> 32);
+			asm volatile("xsave64 (%[area])"
+				:
+				: [area] "r" (area), "a" (low), "d" (high)
+				: "memory");
+			break;
+		}
+
 		default:
 			panic("nvmm save_fpu: unimplemented xsave_features state");
 	}
@@ -127,6 +145,17 @@ haiku_restore_fpu(const void* area, uint64_t xsave_features)
 		case IA32_XCR0_X87 | IA32_XCR0_SSE:
 			asm volatile("fxrstorq %0" :: "m" (*(const char*)area));
 			break;
+
+		case IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX:
+		{
+			uint32_t low = (uint32_t)xsave_features;
+			uint32_t high = (uint32_t)(xsave_features >> 32);
+			asm volatile("xrstor64 (%[area])"
+				:
+				: [area] "r" (area), "a" (low), "d" (high)
+				: "memory");
+			break;
+		}
 
 		default:
 			panic("nvmm restore_fpu: unimplemented xsave_features state");
@@ -480,14 +509,9 @@ os_vmspace_destroy(os_vmspace_t *vm)
 		map->Unlock();
 	}
 
-	// RemoveAndPut() deletes the areas, but Put() deletes only an address
-	// space that it finds in the table of team address spaces, and this one
-	// (ID -1) was never put there. Nobody else holds a reference any more,
-	// so delete it here; that also frees its translation map.
-	VMAddressSpace* addressSpace = vm->address_space;
-	addressSpace->RemoveAndPut();
-	ASSERT(addressSpace->RefCount() == 0);
-	delete addressSpace;
+	// RemoveAndPut() deletes all areas and calls Put(), which deletes this
+	// address space (fID == -1) once its refcount drops to 0.
+	vm->address_space->RemoveAndPut();
 	os_mem_free(vm, sizeof(os_vmspace_t));
 }
 
