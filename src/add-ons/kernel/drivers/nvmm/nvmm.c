@@ -110,8 +110,7 @@ nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
 		os_rwl_unlock(&mach->lock);
 		return ENOENT;
 	}
-	if (__predict_false(mach->owner != owner &&
-	    owner != &nvmm_root_owner)) {
+	if (__predict_false(mach->owner == NULL || mach->owner != owner)) {
 		os_rwl_unlock(&mach->lock);
 		return EPERM;
 	}
@@ -287,6 +286,7 @@ fail_comm:
 	os_vmspace_destroy(mach->vm);
 	mach->vm = NULL;
 fail_vm:
+	mach->owner = NULL;
 	nvmm_machine_free(mach);
 	nvmm_machine_put(mach);
 	return error;
@@ -457,6 +457,9 @@ nvmm_vcpu_create(struct nvmm_owner *owner, struct nvmm_ioc_vcpu_create *args)
 	error = (*nvmm_impl->vcpu_create)(mach, vcpu);
 	if (error) {
 		nvmm_vlapic_destroy(mach, vcpu);
+		os_vmobj_unmap(os_curproc_map, (vaddr_t)args->comm,
+		    (vaddr_t)args->comm + NVMM_COMM_PAGE_SIZE, false);
+		args->comm = NULL;
 		nvmm_vcpu_free(mach, vcpu);
 		nvmm_vcpu_put(vcpu);
 		goto out;
@@ -716,7 +719,7 @@ nvmm_hmapping_validate(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 	if ((hva % PAGE_SIZE) != 0 || (size % PAGE_SIZE) != 0) {
 		return EINVAL;
 	}
-	if (hva == 0) {
+	if (hva == 0 || size == 0 || size > NVMM_MAX_RAM) {
 		return EINVAL;
 	}
 
@@ -727,6 +730,10 @@ nvmm_hmapping_validate(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 	hva_end = hva + size;
 	if (hva_end <= hva)
 		return EINVAL;
+#ifdef __HAIKU__
+	if (!IS_USER_ADDRESS(hva) || !IS_USER_ADDRESS(hva_end - 1))
+		return EINVAL;
+#endif
 
 	/*
 	 * Overlap tests
@@ -740,7 +747,7 @@ nvmm_hmapping_validate(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 		hmap_end = hmapping->hva + hmapping->size;
 
 		if (hva >= hmapping->hva && hva_end <= hmap_end)
-			break;
+			return EEXIST;
 		if (hva >= hmapping->hva && hva < hmap_end)
 			return EEXIST;
 		if (hva_end > hmapping->hva && hva_end <= hmap_end)
@@ -833,6 +840,11 @@ nvmm_hva_map(struct nvmm_owner *owner, struct nvmm_ioc_hva_map *args)
 	hmapping->hva = args->hva;
 	hmapping->size = args->size;
 	hmapping->vmobj = os_vmobj_create(hmapping->size);
+	if (hmapping->vmobj == NULL) {
+		hmapping->present = false;
+		error = ENOMEM;
+		goto out;
+	}
 	uva = hmapping->hva;
 
 	/* Map the vmobj into the user address space, as pageable. */
@@ -1041,53 +1053,11 @@ out:
 /* -------------------------------------------------------------------------- */
 
 static int
-nvmm_ctl_mach_info(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
-{
-	struct nvmm_ctl_mach_info ctl;
-	struct nvmm_machine *mach;
-	int error;
-	size_t i;
-
-	if (args->size != sizeof(ctl))
-		return EINVAL;
-	error = os_copy_from_user(args->data, &ctl, sizeof(ctl));
-	if (error)
-		return error;
-
-	error = nvmm_machine_get(owner, ctl.machid, &mach, true);
-	if (error)
-		return error;
-
-	ctl.nvcpus = mach->ncpus;
-
-	ctl.nram = 0;
-	for (i = 0; i < NVMM_MAX_HMAPPINGS; i++) {
-		if (!mach->hmap[i].present)
-			continue;
-		ctl.nram += mach->hmap[i].size;
-	}
-
-	ctl.pid = mach->owner->pid;
-	ctl.time = mach->time;
-
-	nvmm_machine_put(mach);
-
-	error = os_copy_to_user(&ctl, args->data, sizeof(ctl));
-	if (error)
-		return error;
-
-	return 0;
-}
-
-static int
 nvmm_ctl(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
 {
-	switch (args->op) {
-	case NVMM_CTL_MACH_INFO:
-		return nvmm_ctl_mach_info(owner, args);
-	default:
-		return EINVAL;
-	}
+	(void)owner;
+	(void)args;
+	return EPERM;
 }
 
 /* -------------------------------------------------------------------------- */
