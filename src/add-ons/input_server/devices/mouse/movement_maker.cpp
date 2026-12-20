@@ -55,19 +55,6 @@
 #define SYN_WIDTH				(4100)
 #define SYN_HEIGHT				(3140)
 
-// The resolution of a Synaptics touchpad, in units per millimetre: the
-// Synaptics PS/2 TouchPad Interfacing Guide (511-000275-01 Rev. B), section
-// 3.2.4, gives 85 x 94 as typical. SYN_WIDTH is about the width of such a pad.
-static const float kSynapticsUnitsPerMM = 85;
-
-// Synaptics units per pointer unit, as in _GetRawMovement()
-static const float kTranslation = 12;
-
-// A resting finger wobbles. On a pad with a known size, the position follows
-// the finger only once it is more than this away from it (0.15 mm), so that
-// the pointer does not move back and forth by a unit.
-static const float kHysteresis = kSynapticsUnitsPerMM * 0.15f;
-
 // Click stabilization window and breakout threshold (in pixels^2) to absorb
 // fingertip roll when pressing/releasing a mechanical clickpad switch.
 static const bigtime_t kClickStabilizeWindow = 80000;
@@ -128,16 +115,6 @@ finger_count(const touchpad_movement* event)
 }
 
 
-//!	Returns \a position moved towards \a finger until it is kHysteresis away.
-static float
-follow(float position, float finger)
-{
-	if (finger > position + kHysteresis)
-		return finger - kHysteresis;
-	if (finger < position - kHysteresis)
-		return finger + kHysteresis;
-	return position;
-}
 static inline bool
 two_fingers(const touchpad_movement* event)
 {
