@@ -3540,6 +3540,30 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_SET_DISPLAY_SUSPENDED:
+		{
+			STRACE(("ServerApp %s: AS_SET_DISPLAY_SUSPENDED\n", Signature()));
+			bool suspended = false;
+			link.Read<bool>(&suspended);
+
+			team_info teamInfo;
+			status_t status = B_PERMISSION_DENIED;
+			if (get_team_info(fClientTeam, &teamInfo) == B_OK
+				&& teamInfo.uid == 0) {
+				if (suspended) {
+					status = fDesktop->HWInterface()->Suspend();
+				} else {
+					status = fDesktop->HWInterface()->Resume();
+					if (status == B_OK)
+						fDesktop->Redraw();
+				}
+			}
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_GET_DPMS_STATE:
 		{
 			STRACE(("ServerApp %s: AS_GET_DPMS_STATE\n", Signature()));
@@ -3647,9 +3671,10 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (bitmap != NULL) {
 				if (Compositor* compositor = fDesktop->GetCompositor())
 					compositor->Flush();
+				bool preferBackBuffer = !fDesktop->HasDirectFrontBufferAccess();
 				if (fDesktop->GetDrawingEngine()->LockExclusiveAccess()) {
 					success = fDesktop->GetDrawingEngine()->ReadBitmap(bitmap,
-						drawCursor, bounds) == B_OK;
+						drawCursor, bounds, preferBackBuffer) == B_OK;
 					fDesktop->GetDrawingEngine()->UnlockExclusiveAccess();
 				}
 			}
@@ -3679,7 +3704,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_SET_3D_OVERLAY:
 		{
-			// RenkuOS: Mode-B zero-readback 3D VRAM overlay registration.
+			// RenkuOS: hardware composition layer registration.
 			int32 clientToken = -1;
 			uint32 scanoutToken = 0;
 			uint32 srcWidth = 0;
@@ -3975,7 +4000,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				LockedDesktopSettings settings(fDesktop);
 				settings.SetCompositedRoundedCorners(rounded);
 			}
-			fDesktop->WindowShapesChanged();
+			fDesktop->RoundedCornersChanged();
 			break;
 		}
 		case AS_GET_COMPOSITED_ROUNDED_CORNERS:

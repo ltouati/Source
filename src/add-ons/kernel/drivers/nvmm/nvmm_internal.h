@@ -42,7 +42,7 @@ struct nvmm_vpit;
 
 #define NVMM_MAX_MACHINES	128
 #define NVMM_MAX_VCPUS		128
-#define NVMM_MAX_HMAPPINGS	32
+#define NVMM_MAX_HMAPPINGS	256
 
 #if defined(__NetBSD__)
 #define NVMM_MAX_RAM		(128ULL * (1 << 30))
@@ -86,8 +86,10 @@ struct nvmm_cpu {
 
 struct nvmm_hmapping {
 	bool present;
+	bool attached;
 	uintptr_t hva;
 	size_t size;
+	voff_t cache_offset;
 	os_vmobj_t *vmobj;
 };
 
@@ -137,7 +139,7 @@ struct nvmm_impl {
 
 	size_t state_size;
 
-	void (*machine_create)(struct nvmm_machine *);
+	int (*machine_create)(struct nvmm_machine *);
 	void (*machine_destroy)(struct nvmm_machine *);
 	int (*machine_configure)(struct nvmm_machine *, uint64_t, void *);
 

@@ -18,6 +18,7 @@
 #include <Debug.h>
 
 #include <accelerant_ext.h>
+#include <color_management.h>
 #include <create_display_modes.h>
 #include <ddc.h>
 #include <edid.h>
@@ -187,8 +188,10 @@ port_on_pipe(pipe_index pipe)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		Port* port = gInfo->ports[i];
-		if (port != NULL && port->GetPipe() != NULL && port->GetPipe()->Index() == pipe)
+		if (port != NULL && port->IsConnected() && port->GetPipe() != NULL
+			&& port->GetPipe()->Index() == pipe) {
 			return port;
+		}
 	}
 	return NULL;
 }
@@ -1041,8 +1044,13 @@ intel_lpt_ensure_pch_override()
 	if ((pchCtl1 & BLM_PCH_PWM_ENABLE) != 0
 		&& (pchCtl1 & BLM_PCH_OVERRIDE_ENABLE) == 0
 		&& (cpuCtl2 & BLM_CPU_PWM_ENABLE) != 0) {
-		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
 		uint32 pchCtl2 = read32(BLC_PWM_PCH_CTL2);
+		uint32 pchPeriod = pchCtl2 >> 16;
+		if (pchPeriod == 0)
+			return;
+		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
+		if (cpuDuty > pchPeriod)
+			cpuDuty = pchPeriod;
 		TRACE("LPT backlight in CPU mode (pchCtl1=%#" B_PRIx32
 			", pchCtl2=%#" B_PRIx32 ", cpuCtl2=%#" B_PRIx32
 			", cpuDuty=%#" B_PRIx32 "), switching to PCH override\n",
@@ -1054,6 +1062,121 @@ intel_lpt_ensure_pch_override()
 }
 
 
+static const bigtime_t kMonitorCommandInterval = 50000;
+	// DDC/CI: what a monitor needs between two commands
+static const bigtime_t kMonitorBrightnessLifetime = 2000000;
+	// how long the monitor's answer, or its silence, is taken for granted
+
+static i2c_bus sMonitorBus;
+static status_t sMonitorBusStatus = B_NO_INIT;
+static bigtime_t sMonitorCommandTime = 0;
+static status_t sMonitorBrightnessStatus = B_NO_INIT;
+static bigtime_t sMonitorBrightnessTime = 0;
+static uint16 sMonitorBrightness = 0;
+static uint16 sMonitorMaxBrightness = 0;
+
+
+/*!	Without a built-in panel, the brightness is the monitor's own, set over DDC/CI.
+	Sets up the channel to the first monitor that can have one.
+*/
+static status_t
+init_monitor_bus()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsInternalPanel())
+			return B_UNSUPPORTED;
+	}
+
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		Port* port = gInfo->ports[i];
+		// only the DDC pins of a TMDS sink (HDMI, DVI): DDC/CI over a DisplayPort AUX
+		// channel is untested
+		if (port == NULL || (port->Type() != INTEL_PORT_TYPE_DVI
+				&& port->Type() != INTEL_PORT_TYPE_HDMI)) {
+			continue;
+		}
+		if (port->SetupI2c(&sMonitorBus) == B_OK && sMonitorBus.send_receive == NULL)
+			return B_OK;
+	}
+	return B_UNSUPPORTED;
+}
+
+
+static void
+wait_for_monitor()
+{
+	bigtime_t wait = sMonitorCommandTime + kMonitorCommandInterval - system_time();
+	if (wait > 0)
+		snooze(wait);
+}
+
+
+/*!	Asks the monitor for its brightness, unless its last answer is recent.
+	The caller holds the accelerant lock.
+*/
+static status_t
+update_monitor_brightness()
+{
+	if (sMonitorBusStatus == B_NO_INIT)
+		sMonitorBusStatus = init_monitor_bus();
+	if (sMonitorBusStatus != B_OK)
+		return sMonitorBusStatus;
+
+	if (sMonitorBrightnessStatus != B_NO_INIT
+		&& system_time() - sMonitorBrightnessTime < kMonitorBrightnessLifetime) {
+		return sMonitorBrightnessStatus;
+	}
+
+	uint16 value = 0;
+	uint16 maximum = 0;
+	wait_for_monitor();
+	status_t status = ddc2_get_vcp_feature(&sMonitorBus, DDC_VCP_LUMINANCE, &value, &maximum);
+	sMonitorCommandTime = system_time();
+	if (status == B_OK && maximum == 0)
+		status = B_BAD_DATA;
+
+	if (status == B_OK) {
+		sMonitorBrightness = std::min(value, maximum);
+		sMonitorMaxBrightness = maximum;
+	} else if (sMonitorBrightnessStatus == B_OK) {
+		// a monitor that has answered keeps the brightness, at its last known value
+		status = B_OK;
+	}
+	if (status != sMonitorBrightnessStatus) {
+		if (status == B_OK) {
+			TRACE("%s: the monitor's brightness is %u of %u (DDC/CI)\n", __func__, value,
+				maximum);
+		} else {
+			TRACE("%s: the monitor gives no brightness over DDC/CI: %s\n", __func__,
+				strerror(status));
+		}
+	}
+	sMonitorBrightnessStatus = status;
+	sMonitorBrightnessTime = system_time();
+	return status;
+}
+
+
+//! The caller holds the accelerant lock, and update_monitor_brightness() succeeded.
+static status_t
+set_monitor_brightness(float brightness)
+{
+	uint16 value = (uint16)(brightness * sMonitorMaxBrightness + 0.5f);
+	if (value == sMonitorBrightness)
+		return B_OK;
+
+	wait_for_monitor();
+	status_t status = ddc2_set_vcp_feature(&sMonitorBus, DDC_VCP_LUMINANCE, value);
+	sMonitorCommandTime = system_time();
+	if (status != B_OK)
+		return status;
+
+	sMonitorBrightness = value;
+	sMonitorBrightnessTime = sMonitorCommandTime;
+	return B_OK;
+}
+
+
 status_t
 intel_set_brightness(float brightness)
 {
@@ -1061,6 +1184,12 @@ intel_set_brightness(float brightness)
 
 	if (brightness < 0 || brightness > 1)
 		return B_BAD_VALUE;
+
+	{
+		Autolock locker(gInfo->shared_info->accelerant_lock);
+		if (update_monitor_brightness() == B_OK)
+			return set_monitor_brightness(brightness);
+	}
 
 	intel_lpt_ensure_pch_override();
 
@@ -1139,6 +1268,14 @@ intel_get_brightness(float* brightness)
 
 	if (brightness == NULL)
 		return B_BAD_VALUE;
+
+	{
+		Autolock locker(gInfo->shared_info->accelerant_lock);
+		if (update_monitor_brightness() == B_OK) {
+			*brightness = (float)sMonitorBrightness / sMonitorMaxBrightness;
+			return B_OK;
+		}
+	}
 
 	intel_lpt_ensure_pch_override();
 
@@ -1271,4 +1408,47 @@ intel_set_indexed_colors(uint count, uint8 first, uint8* colors, uint32 flags)
 		write32(INTEL_DISPLAY_A_PALETTE + first * sizeof(uint32), color);
 		write32(INTEL_DISPLAY_B_PALETTE + first * sizeof(uint32), color);
 	}
+}
+
+
+status_t
+intel_get_color_capabilities(accelerant_color_capabilities* caps)
+{
+	if (caps == NULL || caps->size < sizeof(accelerant_color_capabilities))
+		return B_BAD_VALUE;
+
+	caps->flags = B_ACCELERANT_COLOR_GAMMA_LUT;
+	caps->gamma_lut_entries = 256;
+	return B_OK;
+}
+
+
+status_t
+intel_set_gamma_lut(const uint16* red, const uint16* green, const uint16* blue,
+	uint32 entries)
+{
+	uint32_t palette[256];
+	if (!color_build_palette_256(red, green, blue, entries, palette))
+		return B_BAD_VALUE;
+
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+
+	for (uint32 i = 0; i < 256; i++) {
+		write32(INTEL_DISPLAY_A_PALETTE + i * sizeof(uint32), palette[i]);
+		write32(INTEL_DISPLAY_B_PALETTE + i * sizeof(uint32), palette[i]);
+	}
+
+	const uint32 regs[2] = { INTEL_DISPLAY_A_CONTROL, INTEL_DISPLAY_B_CONTROL };
+	for (int i = 0; i < 2; i++) {
+		uint32 control = read32(regs[i]);
+		if ((control & DISPLAY_CONTROL_ENABLED) == 0)
+			continue;
+		if (entries == 0)
+			control &= ~DISPLAY_CONTROL_GAMMA;
+		else
+			control |= DISPLAY_CONTROL_GAMMA;
+		write32(regs[i], control);
+	}
+
+	return B_OK;
 }

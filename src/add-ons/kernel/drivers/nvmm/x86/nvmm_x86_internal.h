@@ -339,20 +339,15 @@
 
 #ifndef ASM_NVMM
 
-#define NVMM_X86_MACH_NCONF	0
+#define NVMM_X86_MACH_NCONF	1
 #define NVMM_X86_VCPU_NCONF	2
 
-/* KVM Para-virtualization Interface. */
+/* KVM Para-virtualization Interface (opt-in via NVMM_MACH_CONF_KVM_PV). */
 #define KVM_CPUID_SIGNATURE	0x40000000
 #define KVM_CPUID_FEATURES	0x40000001
 #define KVM_SIGNATURE_EBX	0x4b4d564b /* "KVMK" */
 #define KVM_SIGNATURE_ECX	0x564b4d56 /* "VMKV" */
 #define KVM_SIGNATURE_EDX	0x0000004d /* "M" */
-#define KVM_ENOSYS		1000
-
-#define KVM_HC_VAPIC_POLL_IRQ	1
-#define KVM_HC_FEATURES		3
-#define KVM_HC_CLOCK_PAIRING	9
 
 struct nvmm_x86_cpuid_mask {
 	uint32_t eax;
@@ -361,15 +356,16 @@ struct nvmm_x86_cpuid_mask {
 	uint32_t edx;
 };
 
-/* FPU area + XSAVE header. */
+/* FPU area + XSAVE header + AVX YMM_Hi128 state component. */
 struct nvmm_x86_xsave {
 	struct nvmm_x64_state_fpu fpu;
 	uint64_t xstate_bv;
 	uint64_t xcomp_bv;
 	uint8_t rsvd0[8];
 	uint8_t rsvd[40];
+	uint8_t ymm_hi[256];
 };
-CTASSERT(sizeof(struct nvmm_x86_xsave) == 512 + 64);
+CTASSERT(sizeof(struct nvmm_x86_xsave) == 512 + 64 + 256);
 
 extern const struct nvmm_x64_state nvmm_x86_reset_state;
 extern const struct nvmm_x86_cpuid_mask nvmm_cpuid_00000001;
@@ -380,7 +376,6 @@ extern const struct nvmm_x86_cpuid_mask nvmm_cpuid_80000008;
 
 bool nvmm_x86_pat_validate(uint64_t);
 uint32_t nvmm_x86_xsave_size(uint64_t);
-uint64_t nvmm_x86_handle_hypercall(uint64_t);
 
 /* -------------------------------------------------------------------------- */
 
@@ -499,11 +494,7 @@ x86_curthread_restore_dbregs(uint64_t *drs)
 #define x86_set_dr6(v)		load_dr6(v)
 #define x86_set_dr7(v)		load_dr7(v)
 
-static inline void
-x86_curthread_save_dbregs()
-{
-	/* not needed */
-}
+void x86_curthread_save_dbregs();
 void x86_curthread_restore_dbregs();
 #endif
 

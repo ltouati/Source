@@ -48,6 +48,8 @@ struct intel_info {
 	DeviceType		device_type;
 
 	enum pch_info	pch_info;
+
+	thread_id		hotplug_thread;
 };
 
 

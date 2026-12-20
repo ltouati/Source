@@ -20,6 +20,7 @@
 #include <new>
 
 #include <dirent.h>
+#include <common/color_management.h>
 #include <edid.h>
 #include <driver_settings.h>
 #include <fcntl.h>
@@ -45,8 +46,10 @@
 #include <StringList.h>
 
 #include "AccelerantBuffer.h"
+#include "CompositionLayers.h"
 #include "MallocBuffer.h"
 #include "Overlay.h"
+#include "PresentPacing.h"
 #include "RGBColor.h"
 #include "ServerConfig.h"
 #include "ServerCursor.h"
@@ -130,10 +133,31 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccDPMSMode(NULL),
 	fAccSetDPMSMode(NULL),
 
+	// power hooks
+	fAccSuspend(NULL),
+	fAccResume(NULL),
+
 	// brightness hooks
 	fAccSetBrightness(NULL),
 	fAccGetBrightness(NULL),
+	fAccGetColorCapabilities(NULL),
+	fAccSetGammaLUT(NULL),
+	fAccSetColorTransform(NULL),
+	fAccSetHDRMetadata(NULL),
 
+	// damage reporting hooks
+	fAccFlushRegion(NULL),
+	fAccSetDamageReporting(NULL),
+	fDamageReportingLock("damage reporting"),
+	fDamageReportingRequested(false),
+	fHasBackBuffer(false),
+	fAccGetPresentFeedback(NULL),
+
+	fAccUpdateConnectedDisplays(NULL),
+	fDisplayThread(-1),
+	fDisplayQuitSem(-1),
+	fInternalPanelOn(true),
+	fModeSetPending(false),
 	// overlay hooks
 	fAccOverlayCount(NULL),
 	fAccOverlaySupportedSpaces(NULL),
@@ -144,6 +168,13 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccAllocateOverlay(NULL),
 	fAccReleaseOverlay(NULL),
 	fAccConfigureOverlay(NULL),
+
+	// composition layer hooks
+	fAccGetLayerCapabilities(NULL),
+	fAccValidateLayerBuffer(NULL),
+	fAccCommitLayers(NULL),
+	fAccCaptureFrame(NULL),
+	fCommittedLayerCount(0),
 
 	fModeCount(0),
 	fModeList(NULL),
@@ -180,6 +211,9 @@ AccelerantHWInterface::AccelerantHWInterface()
 	//fSyncToken.counter = 0;
 	//fSyncToken.engine_id = 0;
 	memset(&fSyncToken, 0, sizeof(sync_token));
+	fPowerState.suspended = false;
+	fPowerState.had_mode = false;
+	memset(&fLayerCaps, 0, sizeof(fLayerCaps));
 }
 
 
@@ -219,6 +253,21 @@ AccelerantHWInterface::Initialize()
 
 			close(fCardFD);
 			// _OpenAccelerant() failed, try to open next graphics card
+		}
+
+		if (fCardFD >= 0 && fAccUpdateConnectedDisplays != NULL)
+			fDisplayQuitSem = create_sem(0, "display changes quit");
+		if (fDisplayQuitSem >= 0) {
+			fDisplayThread = spawn_thread(_DisplayThread, "display changes",
+				B_LOW_PRIORITY, this);
+			if (fDisplayThread < 0) {
+				delete_sem(fDisplayQuitSem);
+				fDisplayQuitSem = -1;
+			} else {
+				resume_thread(fDisplayThread);
+				syslog(LOG_INFO, "app_server: asks the accelerant for display "
+					"changes\n");
+			}
 		}
 
 		return fCardFD >= 0 ? B_OK : fCardFD;
@@ -427,9 +476,40 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	fAccDPMSMode = (dpms_mode)fAccelerantHook(B_DPMS_MODE, NULL);
 	fAccSetDPMSMode = (set_dpms_mode)fAccelerantHook(B_SET_DPMS_MODE, NULL);
 
+	// suspend / resume (require both hooks together)
+	fAccSuspend = (accelerant_suspend)fAccelerantHook(
+		B_ACCELERANT_SUSPEND, NULL);
+	fAccResume = (accelerant_resume)fAccelerantHook(
+		B_ACCELERANT_RESUME, NULL);
+	if (!display_power_hooks_usable(fAccSuspend != NULL, fAccResume != NULL)) {
+		fAccSuspend = NULL;
+		fAccResume = NULL;
+	}
+
 	// brightness
 	fAccGetBrightness = (get_brightness)fAccelerantHook(B_GET_BRIGHTNESS, NULL);
 	fAccSetBrightness = (set_brightness)fAccelerantHook(B_SET_BRIGHTNESS, NULL);
+	// damage reporting
+	fAccFlushRegion = (accelerant_flush_region)fAccelerantHook(
+		B_ACCELERANT_FLUSH_REGION, NULL);
+	fAccSetDamageReporting = (accelerant_set_damage_reporting)fAccelerantHook(
+		B_ACCELERANT_SET_DAMAGE_REPORTING, NULL);
+	if (fAccFlushRegion == NULL)
+		fAccSetDamageReporting = NULL;
+	fAccGetPresentFeedback
+		= (accelerant_get_present_feedback)fAccelerantHook(
+			B_ACCELERANT_GET_PRESENT_FEEDBACK, NULL);
+	fAccGetColorCapabilities
+		= (accelerant_get_color_capabilities)fAccelerantHook(
+			B_ACCELERANT_GET_COLOR_CAPABILITIES, NULL);
+	fAccSetGammaLUT = (accelerant_set_gamma_lut)fAccelerantHook(
+		B_ACCELERANT_SET_GAMMA_LUT, NULL);
+	fAccSetColorTransform = (accelerant_set_color_transform)fAccelerantHook(
+		B_ACCELERANT_SET_COLOR_TRANSFORM, NULL);
+	fAccSetHDRMetadata = (accelerant_set_hdr_metadata)fAccelerantHook(
+		B_ACCELERANT_SET_HDR_METADATA, NULL);
+	fAccUpdateConnectedDisplays = (update_connected_displays)fAccelerantHook(
+		B_UPDATE_CONNECTED_DISPLAYS, NULL);
 
 	return B_OK;
 }
@@ -456,6 +536,37 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
 		= (release_overlay)fAccelerantHook(B_RELEASE_OVERLAY, NULL);
 	fAccConfigureOverlay
 		= (configure_overlay)fAccelerantHook(B_CONFIGURE_OVERLAY, NULL);
+
+	// composition layers (require all three hooks and max_layers > 0)
+	fAccGetLayerCapabilities
+		= (accelerant_get_layer_capabilities)fAccelerantHook(
+			B_ACCELERANT_GET_LAYER_CAPABILITIES, NULL);
+	fAccValidateLayerBuffer
+		= (accelerant_validate_layer_buffer)fAccelerantHook(
+			B_ACCELERANT_VALIDATE_LAYER_BUFFER, NULL);
+	fAccCommitLayers = (accelerant_commit_layers)fAccelerantHook(
+		B_ACCELERANT_COMMIT_LAYERS, NULL);
+	fAccCaptureFrame = (accelerant_capture_frame)fAccelerantHook(
+		B_ACCELERANT_CAPTURE_FRAME, NULL);
+	atomic_set(&fCommittedLayerCount, 0);
+	memset(&fLayerCaps, 0, sizeof(fLayerCaps));
+	if (composition_layers_hooks_usable(fAccGetLayerCapabilities != NULL,
+			fAccValidateLayerBuffer != NULL, fAccCommitLayers != NULL)) {
+		accelerant_layer_capabilities caps;
+		memset(&caps, 0, sizeof(caps));
+		caps.size = sizeof(caps);
+		if (fAccGetLayerCapabilities(&caps) == B_OK && caps.max_layers > 0) {
+			fLayerCaps = caps;
+		} else {
+			fAccGetLayerCapabilities = NULL;
+			fAccValidateLayerBuffer = NULL;
+			fAccCommitLayers = NULL;
+		}
+	} else {
+		fAccGetLayerCapabilities = NULL;
+		fAccValidateLayerBuffer = NULL;
+		fAccCommitLayers = NULL;
+	}
 }
 
 
@@ -464,7 +575,23 @@ AccelerantHWInterface::Shutdown()
 {
 	_StopHotplugWatcher();
 
+	if (fDisplayThread >= 0) {
+		delete_sem(fDisplayQuitSem);
+			// wakes the thread at once and makes it stop
+		fDisplayQuitSem = -1;
+		status_t result;
+		wait_for_thread(fDisplayThread, &result);
+		fDisplayThread = -1;
+	}
+
 	if (fAccelerantHook != NULL) {
+		fAccGetLayerCapabilities = NULL;
+		fAccValidateLayerBuffer = NULL;
+		fAccCommitLayers = NULL;
+		fAccCaptureFrame = NULL;
+		atomic_set(&fCommittedLayerCount, 0);
+		memset(&fLayerCaps, 0, sizeof(fLayerCaps));
+
 		uninit_accelerant uninitAccelerant
 			= (uninit_accelerant)fAccelerantHook(B_UNINIT_ACCELERANT, NULL);
 		if (uninitAccelerant != NULL)
@@ -587,8 +714,8 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 	bool hotplugRefresh = atomic_get_and_set(&fHotplugPending, 0) != 0;
 
 	// prevent from doing the unnecessary
-	if (!hotplugRefresh && fModeCount > 0 && fFrontBuffer.IsSet()
-		&& fDisplayMode == mode) {
+	if (!hotplugRefresh && !fModeSetPending && fModeCount > 0
+		&& fFrontBuffer.IsSet() && fDisplayMode == mode) {
 		// TODO: better comparison of display modes
 		return B_OK;
 	}
@@ -627,6 +754,8 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 			status = fAccSetDisplayMode(&newMode);
 		}
 	}
+	if (status == B_OK)
+		fModeSetPending = false;
 	if (status != B_OK)
 		secondPage = false;
 	if (status != B_OK) {
@@ -783,6 +912,47 @@ AccelerantHWInterface::GetMode(display_mode* mode)
 }
 
 
+/*!	Asks the accelerant once a second whether a display was connected or
+	disconnected, and tells the screen's owner when one was.
+*/
+/*static*/ status_t
+AccelerantHWInterface::_DisplayThread(void* data)
+{
+	AccelerantHWInterface* interface = (AccelerantHWInterface*)data;
+	for (;;) {
+		status_t status = acquire_sem_etc(interface->fDisplayQuitSem, 1,
+			B_RELATIVE_TIMEOUT, 1000000);
+		// B_INTERRUPTED: a signal, for example from a debugger attaching
+		if (status != B_TIMED_OUT && status != B_INTERRUPTED)
+			break;
+
+		bool changed;
+		{
+			AutoWriteLocker _(interface);
+			bool panelOn = true;
+			changed = interface->fAccUpdateConnectedDisplays(&panelOn);
+			if (changed) {
+				interface->_UpdateModeList();
+				// The accelerant programs a new port only in a mode set,
+				// also when the new display gets the mode already set.
+				interface->fModeSetPending = true;
+			}
+			if (panelOn != interface->fInternalPanelOn) {
+				// also at boot, when a monitor shows the picture from the start
+				interface->fInternalPanelOn = panelOn;
+				changed = true;
+			}
+		}
+
+		if (changed) {
+			syslog(LOG_INFO, "app_server: the connected displays changed\n");
+			interface->_NotifyDisplaysChanged();
+		}
+	}
+	return B_OK;
+}
+
+
 status_t
 AccelerantHWInterface::_UpdateModeList()
 {
@@ -843,10 +1013,12 @@ AccelerantHWInterface::_UpdateBackBuffer()
 		? fBackBuffer->InitCheck() : B_NO_MEMORY;
 	if (status < B_OK) {
 		fBackBuffer.Unset();
+		_SetHasBackBuffer(false);
 		return status;
 	}
 	// clear out backbuffer, alpha is 255 this way
 	memset(fBackBuffer->Bits(), 255, fBackBuffer->BitsLength());
+	_SetHasBackBuffer(true);
 	return B_OK;
 }
 
@@ -1236,6 +1408,22 @@ AccelerantHWInterface::_HotplugWatcher()
 
 
 status_t
+AccelerantHWInterface::GetPresentFeedback(
+	accelerant_present_feedback* feedback)
+{
+	if (fAccGetPresentFeedback == NULL)
+		return B_NOT_SUPPORTED;
+	if (feedback == NULL
+		|| !present_feedback_size_valid(feedback->size,
+			sizeof(accelerant_present_feedback))) {
+		return B_BAD_VALUE;
+	}
+
+	return fAccGetPresentFeedback(feedback);
+}
+
+
+status_t
 AccelerantHWInterface::SetDPMSMode(uint32 state)
 {
 	AutoWriteLocker _(this);
@@ -1272,6 +1460,69 @@ AccelerantHWInterface::DPMSCapabilities()
 
 
 status_t
+AccelerantHWInterface::Suspend()
+{
+	AutoWriteLocker _(this);
+
+	if (!display_power_hooks_usable(fAccSuspend != NULL, fAccResume != NULL))
+		return B_NOT_SUPPORTED;
+	if (!display_power_should_suspend(&fPowerState))
+		return B_OK;
+
+	status_t status = fAccSuspend();
+	bool hasMode = fDisplayMode.virtual_width > 0
+		&& fDisplayMode.virtual_height > 0;
+	display_power_record_suspend(&fPowerState, status == B_OK, hasMode);
+	return status;
+}
+
+
+status_t
+AccelerantHWInterface::Resume()
+{
+	display_mode modeToRestore;
+	bool restoreMode = false;
+
+	{
+		AutoWriteLocker _(this);
+
+		if (!display_power_hooks_usable(fAccSuspend != NULL,
+				fAccResume != NULL)) {
+			return B_NOT_SUPPORTED;
+		}
+		if (!display_power_should_resume(&fPowerState))
+			return B_OK;
+
+		status_t status = fAccResume();
+		restoreMode = display_power_record_resume(&fPowerState,
+			status == B_OK);
+		if (status != B_OK)
+			return status;
+
+		if (restoreMode) {
+			modeToRestore = fDisplayMode;
+			// Force SetMode() to re-program hardware even for the same mode.
+			fDisplayMode.virtual_width = 0;
+			fDisplayMode.virtual_height = 0;
+		}
+	}
+
+	if (restoreMode) {
+		status_t modeStatus = SetMode(modeToRestore);
+		if (modeStatus != B_OK) {
+			AutoWriteLocker _(this);
+			if (fDisplayMode.virtual_width == 0
+				&& fDisplayMode.virtual_height == 0) {
+				fDisplayMode = modeToRestore;
+			}
+		}
+		return modeStatus;
+	}
+	return B_OK;
+}
+
+
+status_t
 AccelerantHWInterface::SetBrightness(float brightness)
 {
 	AutoReadLocker _(this);
@@ -1292,6 +1543,67 @@ AccelerantHWInterface::GetBrightness(float* brightness)
 		return B_UNSUPPORTED;
 
 	return fAccGetBrightness(brightness);
+}
+
+
+status_t
+AccelerantHWInterface::GetColorCapabilities(
+	accelerant_color_capabilities* caps)
+{
+	AutoReadLocker _(this);
+
+	if (fAccGetColorCapabilities == NULL)
+		return B_NOT_SUPPORTED;
+	if (caps == NULL || caps->size < sizeof(accelerant_color_capabilities))
+		return B_BAD_VALUE;
+
+	return fAccGetColorCapabilities(caps);
+}
+
+
+status_t
+AccelerantHWInterface::SetGammaLUT(const uint16* red, const uint16* green,
+	const uint16* blue, uint32 entries)
+{
+	AutoWriteLocker _(this);
+
+	if (fAccSetGammaLUT == NULL)
+		return B_NOT_SUPPORTED;
+	if (!color_gamma_lut_args_valid(red, green, blue, entries))
+		return B_BAD_VALUE;
+
+	return fAccSetGammaLUT(red, green, blue, entries);
+}
+
+
+status_t
+AccelerantHWInterface::SetColorTransform(const float* matrix)
+{
+	AutoWriteLocker _(this);
+
+	if (fAccSetColorTransform == NULL)
+		return B_NOT_SUPPORTED;
+	if (!color_transform_matrix_valid(matrix))
+		return B_BAD_VALUE;
+
+	return fAccSetColorTransform(matrix);
+}
+
+
+status_t
+AccelerantHWInterface::SetHDRMetadata(const accelerant_hdr_metadata* metadata)
+{
+	AutoWriteLocker _(this);
+
+	if (fAccSetHDRMetadata == NULL)
+		return B_NOT_SUPPORTED;
+	if (metadata != NULL
+		&& !color_hdr_metadata_valid(metadata->size,
+			sizeof(accelerant_hdr_metadata), metadata->transfer_function)) {
+		return B_BAD_VALUE;
+	}
+
+	return fAccSetHDRMetadata(metadata);
 }
 
 
@@ -1464,6 +1776,303 @@ AccelerantHWInterface::HideOverlay(Overlay* overlay)
 {
 	fAccConfigureOverlay(overlay->OverlayToken(), overlay->OverlayBuffer(),
 		NULL, NULL);
+}
+
+
+status_t
+AccelerantHWInterface::GetLayerCapabilities(
+	accelerant_layer_capabilities* caps)
+{
+	AutoReadLocker _(this);
+
+	if (fAccGetLayerCapabilities == NULL || fLayerCaps.max_layers == 0)
+		return B_NOT_SUPPORTED;
+	if (caps == NULL || caps->size < sizeof(accelerant_layer_capabilities))
+		return B_BAD_VALUE;
+
+	caps->max_layers = fLayerCaps.max_layers;
+	caps->flags = fLayerCaps.flags;
+	return B_OK;
+}
+
+
+status_t
+AccelerantHWInterface::ValidateLayerBuffer(accelerant_buffer_handle buffer,
+	team_id ownerTeam)
+{
+	AutoReadLocker _(this);
+
+	if (fAccValidateLayerBuffer == NULL || fLayerCaps.max_layers == 0)
+		return B_NOT_SUPPORTED;
+	if (buffer == 0 || ownerTeam < 0)
+		return B_BAD_VALUE;
+
+	return fAccValidateLayerBuffer(buffer, ownerTeam);
+}
+
+
+struct layer_commit_context {
+	accelerant_validate_layer_buffer	validateHook;
+	accelerant_commit_layers			commitHook;
+	accelerant_layer*					validatedLayers;
+	fill_rect_params*					validatedClips;
+	uint32								totalClips;
+};
+
+
+static int32_t
+validate_layer_adapter(uint64_t buffer, int32_t team, void* cookie)
+{
+	layer_commit_context* context = (layer_commit_context*)cookie;
+	if (team < 0)
+		return B_BAD_VALUE;
+	return context->validateHook((accelerant_buffer_handle)buffer,
+		(team_id)team);
+}
+
+
+static int32_t
+commit_layers_adapter(const composition_layer_desc* validatedDescs,
+	uint32_t count, uint64_t* sequence, void* cookie)
+{
+	layer_commit_context* context = (layer_commit_context*)cookie;
+	uint64 driverSeq = 0;
+	uint64* driverSeqPtr = sequence != NULL ? &driverSeq : NULL;
+
+	if (count == 0) {
+		status_t status = context->commitHook(NULL, 0, driverSeqPtr);
+		if (status == B_OK && sequence != NULL)
+			*sequence = driverSeq;
+		return status;
+	}
+
+	// Populate the driver-facing accelerant_layer array strictly from the
+	// already-validated local snapshot so caller memory cannot mutate between
+	// validation and commit (TOCTOU).
+	uint32 clipOffset = 0;
+	for (uint32 i = 0; i < count; i++) {
+		const composition_layer_desc& src = validatedDescs[i];
+		accelerant_layer& dst = context->validatedLayers[i];
+		memset(&dst, 0, sizeof(dst));
+		dst.size = sizeof(accelerant_layer);
+		dst.buffer = src.buffer;
+		dst.source.left = src.source.left;
+		dst.source.top = src.source.top;
+		dst.source.right = src.source.right;
+		dst.source.bottom = src.source.bottom;
+		dst.destination.left = src.destination.left;
+		dst.destination.top = src.destination.top;
+		dst.destination.right = src.destination.right;
+		dst.destination.bottom = src.destination.bottom;
+		dst.visible_count = src.visible_count;
+		dst.z_order = src.z_order;
+		dst.alpha = src.alpha;
+		dst.flags = src.flags;
+
+		if (src.visible_count > 0) {
+			if (clipOffset > context->totalClips
+				|| src.visible_count > context->totalClips - clipOffset) {
+				return B_BAD_VALUE;
+			}
+			fill_rect_params* clipDst = &context->validatedClips[clipOffset];
+			for (uint32 c = 0; c < src.visible_count; c++) {
+				clipDst[c].left = src.visible[c].left;
+				clipDst[c].top = src.visible[c].top;
+				clipDst[c].right = src.visible[c].right;
+				clipDst[c].bottom = src.visible[c].bottom;
+			}
+			dst.visible = clipDst;
+			clipOffset += src.visible_count;
+		}
+	}
+
+	status_t status = context->commitHook(context->validatedLayers, count,
+		driverSeqPtr);
+	if (status == B_OK && sequence != NULL)
+		*sequence = driverSeq;
+	return status;
+}
+
+
+status_t
+AccelerantHWInterface::CommitLayers(const accelerant_layer* layers,
+	const team_id* ownerTeams, uint32 count, uint64* _sequence)
+{
+	AutoWriteLocker _(this);
+
+	composition_layer_caps caps;
+	caps.max_layers = fLayerCaps.max_layers;
+	caps.flags = fLayerCaps.flags;
+
+	if (fAccCommitLayers == NULL || fAccValidateLayerBuffer == NULL
+		|| caps.max_layers == 0) {
+		return B_NOT_SUPPORTED;
+	}
+
+	layer_commit_context context;
+	context.validateHook = fAccValidateLayerBuffer;
+	context.commitHook = fAccCommitLayers;
+	context.validatedLayers = NULL;
+	context.validatedClips = NULL;
+	context.totalClips = 0;
+
+	uint64_t sequence = 0;
+	uint64_t* sequencePtr = _sequence != NULL ? &sequence : NULL;
+
+	if (count == 0 || count > caps.max_layers
+		|| layers == NULL || ownerTeams == NULL) {
+		status_t status = composition_layers_commit(&caps, 0, 0,
+			sizeof(accelerant_layer), NULL, NULL, count,
+			validate_layer_adapter, commit_layers_adapter, &context,
+			sequencePtr, B_NOT_SUPPORTED, B_BAD_VALUE, B_PERMISSION_DENIED);
+		if (status == B_OK) {
+			if (count == 0)
+				atomic_set(&fCommittedLayerCount, 0);
+			if (_sequence != NULL)
+				*_sequence = sequence;
+		}
+		return status;
+	}
+
+	RenderingBuffer* front = FrontBuffer();
+	if (front == NULL)
+		return B_NO_INIT;
+
+	// Snapshot caller descriptors, owner teams, and clip pointers once into
+	// private buffers before validating and committing (no double-fetch).
+	ArrayDeleter<composition_layer_desc> descs(
+		new(nothrow) composition_layer_desc[count]);
+	ArrayDeleter<int32_t> teams(new(nothrow) int32_t[count]);
+	ArrayDeleter<const fill_rect_params*> rawVisible(
+		new(nothrow) const fill_rect_params*[count]);
+	ArrayDeleter<accelerant_layer> validatedLayers(
+		new(nothrow) accelerant_layer[count]);
+	if (!descs.IsSet() || !teams.IsSet() || !rawVisible.IsSet()
+		|| !validatedLayers.IsSet()) {
+		return B_NO_MEMORY;
+	}
+
+	uint32 totalClips = 0;
+	for (uint32 i = 0; i < count; i++) {
+		const accelerant_layer& src = layers[i];
+		composition_layer_desc& dst = descs[i];
+		memset(&dst, 0, sizeof(dst));
+		dst.size = src.size;
+		dst.buffer = src.buffer;
+		dst.source.left = src.source.left;
+		dst.source.top = src.source.top;
+		dst.source.right = src.source.right;
+		dst.source.bottom = src.source.bottom;
+		dst.destination.left = src.destination.left;
+		dst.destination.top = src.destination.top;
+		dst.destination.right = src.destination.right;
+		dst.destination.bottom = src.destination.bottom;
+		dst.visible_count = src.visible_count;
+		dst.z_order = src.z_order;
+		dst.alpha = src.alpha;
+		dst.flags = src.flags;
+		teams[i] = (int32_t)ownerTeams[i];
+		rawVisible[i] = src.visible;
+
+		if (dst.visible_count > 0
+			&& dst.visible_count <= RENKU_LAYER_MAX_CLIP_RECTS
+			&& rawVisible[i] != NULL) {
+			if (dst.visible_count > (~(uint32)0) - totalClips)
+				return B_BAD_VALUE;
+			totalClips += dst.visible_count;
+		}
+	}
+
+	ArrayDeleter<composition_rect> snapClips;
+	ArrayDeleter<fill_rect_params> validatedClips;
+	if (totalClips > 0) {
+		snapClips.SetTo(new(nothrow) composition_rect[totalClips]);
+		validatedClips.SetTo(new(nothrow) fill_rect_params[totalClips]);
+		if (!snapClips.IsSet() || !validatedClips.IsSet())
+			return B_NO_MEMORY;
+	}
+
+	uint32 clipOffset = 0;
+	for (uint32 i = 0; i < count; i++) {
+		composition_layer_desc& dst = descs[i];
+		if (dst.visible_count > 0
+			&& dst.visible_count <= RENKU_LAYER_MAX_CLIP_RECTS
+			&& rawVisible[i] != NULL) {
+			composition_rect* clipDst = &snapClips[clipOffset];
+			for (uint32 c = 0; c < dst.visible_count; c++) {
+				clipDst[c].left = rawVisible[i][c].left;
+				clipDst[c].top = rawVisible[i][c].top;
+				clipDst[c].right = rawVisible[i][c].right;
+				clipDst[c].bottom = rawVisible[i][c].bottom;
+			}
+			dst.visible = clipDst;
+			clipOffset += dst.visible_count;
+		}
+	}
+
+	context.validatedLayers = validatedLayers.Get();
+	context.validatedClips = validatedClips.Get();
+	context.totalClips = totalClips;
+
+	status_t status = composition_layers_commit(&caps, front->Width(),
+		front->Height(), sizeof(accelerant_layer), descs.Get(), teams.Get(),
+		count, validate_layer_adapter, commit_layers_adapter, &context,
+		sequencePtr, B_NOT_SUPPORTED, B_BAD_VALUE, B_PERMISSION_DENIED);
+	if (status == B_OK) {
+		atomic_set(&fCommittedLayerCount, (int32)count);
+		if (_sequence != NULL)
+			*_sequence = sequence;
+	}
+	return status;
+}
+
+
+bool
+AccelerantHWInterface::SupportsCompositionLayers() const
+{
+	return fAccCommitLayers != NULL && fAccValidateLayerBuffer != NULL
+		&& fLayerCaps.max_layers > 0;
+}
+
+
+bool
+AccelerantHWInterface::SupportsUnderlayLayers() const
+{
+	return SupportsCompositionLayers()
+		&& (fLayerCaps.flags & B_ACCELERANT_LAYER_CAP_UNDERLAY) != 0;
+}
+
+
+bool
+AccelerantHWInterface::HasActiveCompositionLayers() const
+{
+	return atomic_get(&fCommittedLayerCount) > 0;
+}
+
+
+status_t
+AccelerantHWInterface::CaptureFrame(void* buffer, uint32 bytesPerRow,
+	uint32 width, uint32 height, color_space space)
+{
+	if (fAccCaptureFrame == NULL)
+		return B_NOT_SUPPORTED;
+
+	bool supportedSpace = (space == B_RGB32 || space == B_RGBA32);
+	if (!composition_capture_request_valid(sizeof(accelerant_capture_request),
+			sizeof(accelerant_capture_request), buffer, bytesPerRow, width,
+			height, supportedSpace)) {
+		return B_BAD_VALUE;
+	}
+
+	accelerant_capture_request request;
+	memset(&request, 0, sizeof(request));
+	request.size = sizeof(request);
+	request.buffer = buffer;
+	request.bytes_per_row = bytesPerRow;
+	request.width = width;
+	request.height = height;
+	request.space = space;
+	return fAccCaptureFrame(&request);
 }
 
 
@@ -1745,6 +2354,61 @@ void
 AccelerantHWInterface::_CopyBackToFront(/*const*/ BRegion& region)
 {
 	return HWInterface::_CopyBackToFront(region);
+}
+
+
+void
+AccelerantHWInterface::SetDamageReporting(bool complete)
+{
+	BAutolock _(fDamageReportingLock);
+	fDamageReportingRequested = complete;
+	_ApplyDamageReportingLocked();
+}
+
+
+void
+AccelerantHWInterface::_SetHasBackBuffer(bool hasBackBuffer)
+{
+	BAutolock _(fDamageReportingLock);
+	if (fHasBackBuffer == hasBackBuffer)
+		return;
+
+	fHasBackBuffer = hasBackBuffer;
+	_ApplyDamageReportingLocked();
+}
+
+
+void
+AccelerantHWInterface::_ApplyDamageReportingLocked()
+{
+	// Without a back buffer, drawing writes the front buffer directly and
+	// _CopyToFront() never runs.
+	if (fAccSetDamageReporting != NULL)
+		fAccSetDamageReporting(fDamageReportingRequested && fHasBackBuffer);
+}
+
+
+void
+AccelerantHWInterface::_FrontBufferChanged(int32 left, int32 top,
+	int32 right, int32 bottom) const
+{
+	if (fAccFlushRegion == NULL)
+		return;
+
+	// fill_rect_params are 16 bit and constrained to the virtual screen
+	RenderingBuffer* front = FrontBuffer();
+	int32 maxX = std::min((int32)front->Width() - 1, (int32)UINT16_MAX);
+	int32 maxY = std::min((int32)front->Height() - 1, (int32)UINT16_MAX);
+	left = std::max(left, (int32)0);
+	top = std::max(top, (int32)0);
+	right = std::min(right, maxX);
+	bottom = std::min(bottom, maxY);
+	if (left > right || top > bottom)
+		return;
+
+	fill_rect_params rect = { (uint16)left, (uint16)top, (uint16)right,
+		(uint16)bottom };
+	fAccFlushRegion(&rect, 1);
 }
 
 

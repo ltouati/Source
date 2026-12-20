@@ -72,6 +72,9 @@ __area_isvalid(struct nvmm_machine *mach, gpaddr_t gpa, size_t size)
 	area_list_t *areas = mach->areas;
 	area_t *ent;
 
+	if (size == 0 || gpa + size < gpa)
+		return false;
+
 	LIST_FOREACH(ent, areas, list) {
 		/* Collision on GPA */
 		if (gpa >= ent->gpa && gpa < ent->gpa + ent->size) {
@@ -476,6 +479,7 @@ nvmm_gpa_map(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
 	if (ret == -1)
 		return -1;
 
+	memset(&args, 0, sizeof(args));
 	args.machid = mach->machid;
 	args.hva = hva;
 	args.gpa = gpa;
@@ -502,6 +506,7 @@ nvmm_gpa_unmap(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
 	if (ret == -1)
 		return -1;
 
+	memset(&args, 0, sizeof(args));
 	args.machid = mach->machid;
 	args.gpa = gpa;
 	args.size = size;
@@ -521,6 +526,7 @@ nvmm_hva_map(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 	struct nvmm_ioc_hva_map args;
 	int ret;
 
+	memset(&args, 0, sizeof(args));
 	args.machid = mach->machid;
 	args.hva = hva;
 	args.size = size;
@@ -533,11 +539,29 @@ nvmm_hva_map(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 }
 
 int
+nvmm_hva_attach(struct nvmm_machine *mach, uintptr_t hva, size_t size)
+{
+	struct nvmm_ioc_hva_map args;
+	int ret;
+
+	args.machid = mach->machid;
+	args.hva = hva;
+	args.size = size;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_HVA_ATTACH, &args);
+	if (ret == -1)
+		return -1;
+
+	return 0;
+}
+
+int
 nvmm_hva_unmap(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 {
 	struct nvmm_ioc_hva_unmap args;
 	int ret;
 
+	memset(&args, 0, sizeof(args));
 	args.machid = mach->machid;
 	args.hva = hva;
 	args.size = size;

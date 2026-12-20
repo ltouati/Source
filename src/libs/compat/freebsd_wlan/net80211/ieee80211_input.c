@@ -696,7 +696,10 @@ ieee80211_parse_beacon(struct ieee80211_node *ni, struct mbuf *m,
 	}
 	IEEE80211_VERIFY_ELEMENT(scan->ssid, IEEE80211_NWID_LEN,
 	    scan->status |= IEEE80211_BPARSE_SSID_INVALID);
-	/* 5 GHz beacons omit DSPARMS; use HT Operation primary channel for off-channel detection */
+	/*
+	 * 5 GHz beacons omit DSPARMS; use the HT Operation primary channel
+	 * for off-channel detection.
+	 */
 	if (rxchan != NULL && IEEE80211_IS_CHAN_5GHZ(rxchan) &&
 	    scan->chan == scan->bchan && scan->htinfo != NULL &&
 	    scan->htinfo[1] >= sizeof(struct ieee80211_ie_htinfo) - 2 &&

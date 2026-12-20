@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All Rights Reserved.
+ * Copyright 2026, Lionel Touati. All Rights Reserved.
  * SPDX-License-Identifier: MIT
  */
 #ifndef AUTOCONFIG_POLICY_H
@@ -15,6 +15,7 @@ struct InterfaceAutoconfigInput {
 	bool explicitAutoIPv4;
 	bool explicitAutoIPv6;
 	bool isWireless;
+	bool isEthernetOrWireless;
 	bool isLoopback;
 	bool fromSettings;
 };
@@ -38,10 +39,12 @@ resolve_interface_autoconfig(const InterfaceAutoconfigInput& input)
 		if (!input.sawIPv6)
 			decision.autoIPv6 = true;
 
-		// Settings entries that only configure IPv6 (or interface options
-		// without any IPv4 address block) leave IPv4 unspecified rather than
-		// disabled; keep default IPv4 auto-configuration active.
-		if (input.fromSettings && !input.sawIPv4)
+		// Settings entries for Ethernet/wireless interfaces that only
+		// configure IPv6 (or interface options without any IPv4 address
+		// block) leave IPv4 unspecified rather than disabled; keep default
+		// IPv4 auto-configuration active without affecting tunnels or other
+		// manually configured non-LAN interfaces.
+		if (input.fromSettings && !input.sawIPv4 && input.isEthernetOrWireless)
 			decision.autoIPv4 = true;
 	}
 

@@ -90,7 +90,7 @@ Screen::Shutdown()
 status_t
 Screen::SetMode(const display_mode& mode, bool force)
 {
-	if (!force) {
+	if (!force && !fHWInterface->ModeSetPending()) {
 		display_mode current;
 		GetMode(current);
 		if (!memcmp(&mode, &current, sizeof(display_mode)))

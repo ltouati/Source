@@ -24,6 +24,7 @@ extern "C" {
 #include <kernel/elf.h>
 #include <kernel/heap.h>
 #include <kernel/smp.h>
+#include <kernel/team.h>
 #include <kernel/thread.h>
 
 #include <sys/ioccom.h>
@@ -61,39 +62,40 @@ x86_get_cpuid2(uint32_t eax, uint32_t ecx, cpuid_desc_t *descriptors)
 }
 
 
+static uint8 sHostFpuState[SMP_MAX_CPUS][512] __attribute__((aligned(64)));
+static uint64 sHostDbRegs[SMP_MAX_CPUS][8] __attribute__((aligned(64)));
+
+
 extern "C" int
 haiku_get_xsave_mask()
 {
-	if (x86_check_feature(IA32_FEATURE_EXT_XSAVE, FEATURE_EXT))
-		return IA32_XCR0_X87 | IA32_XCR0_SSE;
+	if (!x86_check_feature(IA32_FEATURE_EXT_OSXSAVE, FEATURE_EXT))
+		return 0;
+	if ((x86_get_cr4() & CR4_OSXSAVE) == 0)
+		return 0;
 
-	return 0;
+	uint64_t xcr0 = x86_get_xcr(0);
+	return (int)(xcr0 & (IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX));
 }
 
 
 extern "C" void
 haiku_curthread_save_fpu()
 {
-#if KDEBUG
-	uint32 sseControl;
-	asm volatile("stmxcsr %0" : "=m" (sseControl));
-	if ((sseControl & ~0x3F) != 0x1F80) {
-		cpu_status status = disable_interrupts();
-		dprintf("nvmm: curthread_save_fpu: non-default MXCSR\n");
-		restore_interrupts(status);
-	}
-#endif
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	asm volatile("fxsaveq %0" : "=m" (sHostFpuState[cpu][0]) :: "memory");
 }
 
 
 extern "C" void
 haiku_curthread_restore_fpu()
 {
-	// Haiku allows FPU usage in the kernel, so saving/restoring the overall
-	// FPU state isn't needed. However, on x86, MXCSR is callee-saved, so we
-	// have to reset it when "restoring" state.
-	uint32 sseControl = 0x1F80;
-	asm volatile("ldmxcsr %0" : : "m" (sseControl));
+	if ((haiku_get_xsave_mask() & IA32_XCR0_AVX) != 0)
+		asm volatile("vzeroupper" ::: "memory");
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	asm volatile("fxrstorq %0" :: "m" (sHostFpuState[cpu][0]) : "memory");
 }
 
 
@@ -111,6 +113,17 @@ haiku_save_fpu(void* area, uint64_t xsave_features)
 		case IA32_XCR0_X87 | IA32_XCR0_SSE:
 			asm volatile("fxsaveq %0" : "=m" (*(char*)area));
 			break;
+
+		case IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX:
+		{
+			uint32_t low = (uint32_t)xsave_features;
+			uint32_t high = (uint32_t)(xsave_features >> 32);
+			asm volatile("xsave64 (%[area])"
+				:
+				: [area] "r" (area), "a" (low), "d" (high)
+				: "memory");
+			break;
+		}
 
 		default:
 			panic("nvmm save_fpu: unimplemented xsave_features state");
@@ -131,6 +144,17 @@ haiku_restore_fpu(const void* area, uint64_t xsave_features)
 		case IA32_XCR0_X87 | IA32_XCR0_SSE:
 			asm volatile("fxrstorq %0" :: "m" (*(const char*)area));
 			break;
+
+		case IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX:
+		{
+			uint32_t low = (uint32_t)xsave_features;
+			uint32_t high = (uint32_t)(xsave_features >> 32);
+			asm volatile("xrstor64 (%[area])"
+				:
+				: [area] "r" (area), "a" (low), "d" (high)
+				: "memory");
+			break;
+		}
 
 		default:
 			panic("nvmm restore_fpu: unimplemented xsave_features state");
@@ -340,9 +364,31 @@ os_mtx_lock(os_mtx_t *lock)
 
 
 extern "C" void
+x86_curthread_save_dbregs()
+{
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	sHostDbRegs[cpu][0] = x86_get_dr0();
+	sHostDbRegs[cpu][1] = x86_get_dr1();
+	sHostDbRegs[cpu][2] = x86_get_dr2();
+	sHostDbRegs[cpu][3] = x86_get_dr3();
+	sHostDbRegs[cpu][4] = x86_get_dr6();
+	sHostDbRegs[cpu][5] = x86_get_dr7();
+}
+
+
+extern "C" void
 x86_curthread_restore_dbregs()
 {
-	// TODO: If necessary, restore kernel debug registers from arch_team_debug_info
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	x86_set_dr7(0);
+	x86_set_dr0(sHostDbRegs[cpu][0]);
+	x86_set_dr1(sHostDbRegs[cpu][1]);
+	x86_set_dr2(sHostDbRegs[cpu][2]);
+	x86_set_dr3(sHostDbRegs[cpu][3]);
+	x86_set_dr6(sHostDbRegs[cpu][4]);
+	x86_set_dr7(sHostDbRegs[cpu][5]);
 }
 
 
@@ -401,6 +447,7 @@ os_curcpu_tss_sel()
 struct haiku_vmobj {
 	VMCache *cache;
 	int32	ref_count;
+	bool	borrowed;
 };
 
 
@@ -545,14 +592,9 @@ os_vmspace_destroy(os_vmspace_t *vm)
 		map->Unlock();
 	}
 
-	// RemoveAndPut() deletes the areas, but Put() deletes only an address
-	// space that it finds in the table of team address spaces, and this one
-	// (ID -1) was never put there. Nobody else holds a reference any more,
-	// so delete it here; that also frees its translation map.
-	VMAddressSpace* addressSpace = vm->address_space;
-	addressSpace->RemoveAndPut();
-	ASSERT(addressSpace->RefCount() == 0);
-	delete addressSpace;
+	// RemoveAndPut() deletes all areas and calls Put(), which deletes this
+	// address space (fID == -1) once its refcount drops to 0.
+	vm->address_space->RemoveAndPut();
 	os_mem_free(vm, sizeof(os_vmspace_t));
 }
 
@@ -650,13 +692,18 @@ os_vmspace_get_vmmap(os_vmspace_t *vm)
 extern "C" os_vmobj_t *
 os_vmobj_create(voff_t size)
 {
+	if (size <= 0)
+		return NULL;
+
+	uint64 pages = ((uint64)size + PAGE_SIZE - 1) / PAGE_SIZE;
+	if (pages == 0 || pages > (uint64)INT32_MAX)
+		return NULL;
+
 	os_vmobj_t *ret = (os_vmobj_t *)os_mem_alloc(sizeof(os_vmobj_t));
 	if (ret == NULL)
 		return NULL;
 
-	int32 numPages = size / PAGE_SIZE;
-	if (size % PAGE_SIZE != 0)
-		numPages++;
+	int32 numPages = (int32)pages;
 
 	// TODO: We can't enable swapping unless we know A/D bits are supported.
 	status_t status = VMCacheFactory::CreateAnonymousCache(ret->cache, false,
@@ -666,6 +713,7 @@ os_vmobj_create(voff_t size)
 		return NULL;
 	}
 	ret->ref_count = 0;
+	ret->borrowed = false;
 	ret->cache->temporary = 1;
 	ret->cache->virtual_base = 0;
 	ret->cache->virtual_end = size;
@@ -688,31 +736,33 @@ os_vmobj_rel(os_vmobj_t *vmobj)
 	if (previous != 0)
 		return;
 
-	while (true) {
-		vmobj->cache->Lock();
-		VMArea *area = vmobj->cache->areas.First();
-		if (area == NULL) {
+	if (!vmobj->borrowed) {
+		while (true) {
+			vmobj->cache->Lock();
+			VMArea *area = vmobj->cache->areas.First();
+			if (area == NULL) {
+				vmobj->cache->Unlock();
+				break;
+			}
+			vaddr_t start = area->Base();
+			VMAddressSpace *address_space = area->address_space;
+			address_space->Get();
 			vmobj->cache->Unlock();
-			break;
-		}
-		vaddr_t start = area->Base();
-		VMAddressSpace *address_space = area->address_space;
-		address_space->Get();
-		vmobj->cache->Unlock();
-		
-		address_space->WriteLock();
-		if (address_space->LookupArea(start) != area
-				|| area->cache != vmobj->cache) {
-			// Something changed; restart.
+
+			address_space->WriteLock();
+			if (address_space->LookupArea(start) != area
+					|| area->cache != vmobj->cache) {
+				// Something changed; restart.
+				address_space->WriteUnlock();
+				address_space->Put();
+				continue;
+			}
+
+			vm_unmap_address_range(address_space, start, area->Size(), true);
+
 			address_space->WriteUnlock();
 			address_space->Put();
-			continue;
 		}
-
-		vm_unmap_address_range(address_space, start, area->Size(), true);
-
-		address_space->WriteUnlock();
-		address_space->Put();
 	}
 
 	vmobj->cache->ReleaseRef();
@@ -733,11 +783,85 @@ address_space_for(os_vmmap_t *map)
 }
 
 
+extern "C" os_vmobj_t *
+os_vmobj_attach_user(os_vmmap_t *map, vaddr_t addr, vsize_t size,
+	voff_t *offset_out)
+{
+	if (map != &sDummyCurrentProcessMap || size == 0 || offset_out == NULL)
+		return NULL;
+
+	VMAddressSpace *addressSpace = address_space_for(map);
+	if (addressSpace == NULL || addressSpace == VMAddressSpace::GetKernel())
+		return NULL;
+
+	if (addressSpace->ReadLock() != B_OK)
+		return NULL;
+
+	VMArea *area = addressSpace->LookupArea(addr);
+	if (area == NULL
+			|| addr < area->Base()
+			|| size > area->Size()
+			|| (addr - area->Base()) > area->Size() - size
+			|| (area->protection & (B_READ_AREA | B_WRITE_AREA))
+				!= (B_READ_AREA | B_WRITE_AREA)
+			|| area->cache == NULL) {
+		addressSpace->ReadUnlock();
+		return NULL;
+	}
+
+	VMCache *cache = area->cache;
+	if (!cache->Lock()) {
+		addressSpace->ReadUnlock();
+		return NULL;
+	}
+	if (cache->type != CACHE_TYPE_RAM
+			|| cache->source != NULL
+			|| area->page_protections != NULL
+			|| area->cache_offset < cache->virtual_base) {
+		cache->Unlock();
+		addressSpace->ReadUnlock();
+		return NULL;
+	}
+
+	voff_t delta = (voff_t)(addr - area->Base());
+	voff_t relBase = area->cache_offset - cache->virtual_base;
+	voff_t cacheOff = relBase + delta;
+	voff_t span = (voff_t)size;
+	if (delta < 0 || relBase < 0 || cacheOff < relBase
+			|| span <= 0
+			|| cache->virtual_end < cache->virtual_base
+			|| span > (cache->virtual_end - cache->virtual_base)
+			|| cacheOff > (cache->virtual_end - cache->virtual_base) - span) {
+		cache->Unlock();
+		addressSpace->ReadUnlock();
+		return NULL;
+	}
+
+	cache->AcquireRefLocked();
+	cache->Unlock();
+	addressSpace->ReadUnlock();
+
+	os_vmobj_t *ret = (os_vmobj_t *)os_mem_alloc(sizeof(os_vmobj_t));
+	if (ret == NULL) {
+		cache->ReleaseRef();
+		return NULL;
+	}
+	ret->cache = cache;
+	ret->ref_count = 0;
+	ret->borrowed = true;
+	*offset_out = cacheOff;
+	return ret;
+}
+
+
 //! shared indicates whether the mapping is inherit on fork calls or not
 static int
 os_vmobj_map(os_vmmap_t *map, vaddr_t *addr, vsize_t size, os_vmobj_t *vmobj,
 	voff_t offset, bool wired, bool fixed, bool shared __unused, int prot, int maxprot)
 {
+	if (vmobj == NULL || vmobj->cache == NULL)
+		return B_BAD_VALUE;
+
 	// The address space first, then the cache, like the rest of the VM: a
 	// fault (vm_soft_fault()) holds the address space and waits for the
 	// cache, so the other way round a guest or host fault on this cache
@@ -1041,23 +1165,28 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 static const char *sDevices[] = { "misc/nvmm", NULL };
 
 
+static bool
+haiku_is_privileged(void)
+{
+	return geteuid() == 0 && !team_current_is_jailed();
+}
+
+
 static status_t
 nvmm_open_hook(const char *name, uint32 flags, void **cookie)
 {
 	if (!(flags & O_CLOEXEC))
 		return B_BAD_VALUE;
-
-	struct nvmm_owner *owner;
+	if (!haiku_is_privileged())
+		return B_NOT_ALLOWED;
 	if ((flags & O_ACCMODE) == O_WRONLY)
-		owner = &nvmm_root_owner;
-	else {
-		owner = (struct nvmm_owner *)os_mem_alloc(sizeof(*owner));
-		if (owner == NULL)
-			return B_NO_MEMORY;
+		return B_NOT_ALLOWED;
 
-		owner->pid = getpid();
-	}
+	struct nvmm_owner *owner = (struct nvmm_owner *)os_mem_alloc(sizeof(*owner));
+	if (owner == NULL)
+		return B_NO_MEMORY;
 
+	owner->pid = getpid();
 	*cookie = owner;
 	return B_OK;
 }
@@ -1070,7 +1199,8 @@ nvmm_close_hook(void *cookie)
 		return B_NO_INIT;
 
 	struct nvmm_owner *owner = (struct nvmm_owner *)cookie;
-	nvmm_kill_machines(owner);
+	if (owner != &nvmm_root_owner)
+		nvmm_kill_machines(owner);
 	return B_OK;
 }
 
@@ -1098,7 +1228,7 @@ nvmm_control_hook(void *cookie, uint32 op, void *data, size_t len)
 
 	if (len > 0) {
 		if ((op & IOC_IN) != 0) {
-			status_t status = user_memcpy(kernel_data, data, len);
+			status_t status = os_copy_from_user(data, kernel_data, len);
 			if (status < 0)
 				return status;
 		} else {
@@ -1110,7 +1240,7 @@ nvmm_control_hook(void *cookie, uint32 op, void *data, size_t len)
 		kernel_data);
 
 	if (len > 0 && (op & IOC_OUT) != 0) {
-		status_t status = user_memcpy(data, kernel_data, len);
+		status_t status = os_copy_to_user(kernel_data, data, len);
 		if (status < 0)
 			return status;
 	}

@@ -143,12 +143,64 @@ hsw_ddi_buf_ctl(uint32 preservedBits, bool enable)
 	return value;
 }
 
-uint32
-hsw_select_wrpll(uint32 wrpll1Ctl, uint32 wrpll2Ctl)
+static bool
+hsw_wrpll_used_by_other_port(const hsw_mmio_ops* ops, uint32 ddi,
+	uint32 wrpllSel)
 {
-	if ((wrpll1Ctl & HSW_WRPLL_ENABLE) == 0)
-		return 0;
-	return (wrpll2Ctl & HSW_WRPLL_ENABLE) == 0 ? 1 : 0;
+	for (uint32 other = 1; other <= 4; other++) {
+		if (other == ddi)
+			continue;
+		uint32 sel = ops->read32(ops->ctx, hsw_port_clk_sel_reg(other))
+			& HSW_PORT_CLK_SEL_MASK;
+		if (sel == wrpllSel)
+			return true;
+	}
+	return false;
+}
+
+status_t
+hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi, uint32* _wrpllIndex)
+{
+	if (ops == NULL || ops->read32 == NULL || ddi < 1 || ddi > 3
+		|| _wrpllIndex == NULL) {
+		return B_BAD_VALUE;
+	}
+
+	bool usedByOther[2];
+	usedByOther[0] = hsw_wrpll_used_by_other_port(ops, ddi,
+		HSW_PORT_CLK_SEL_WRPLL1);
+	usedByOther[1] = hsw_wrpll_used_by_other_port(ops, ddi,
+		HSW_PORT_CLK_SEL_WRPLL2);
+
+	uint32 ownSel = ops->read32(ops->ctx, hsw_port_clk_sel_reg(ddi))
+		& HSW_PORT_CLK_SEL_MASK;
+	if (ownSel == HSW_PORT_CLK_SEL_WRPLL1 && !usedByOther[0]) {
+		*_wrpllIndex = 0;
+		return B_OK;
+	}
+	if (ownSel == HSW_PORT_CLK_SEL_WRPLL2 && !usedByOther[1]) {
+		*_wrpllIndex = 1;
+		return B_OK;
+	}
+
+	for (uint32 i = 0; i < 2; i++) {
+		if (usedByOther[i])
+			continue;
+		addr_t reg = i == 0 ? HSW_WRPLL_CTL1_REG : HSW_WRPLL_CTL2_REG;
+		if ((ops->read32(ops->ctx, reg) & HSW_WRPLL_ENABLE) == 0) {
+			*_wrpllIndex = i;
+			return B_OK;
+		}
+	}
+
+	return B_BUSY;
+}
+
+bool
+hsw_edp_uses_pipe_a(uint32 currentFuncCtl)
+{
+	uint32 input = currentFuncCtl & HSW_EDP_INPUT_MASK;
+	return input == HSW_EDP_INPUT_A_ON || input == HSW_EDP_INPUT_A_ONOFF;
 }
 
 uint32
@@ -228,23 +280,27 @@ hsw_hpd_live_bit(uint32 ddi)
 	}
 }
 
-bool
-hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi)
+hsw_hpd_state
+hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi)
 {
 	if (ops == NULL || ops->read32 == NULL || ops->write32 == NULL)
-		return false;
+		return HSW_HPD_UNKNOWN;
 
 	uint32 enableBit = hsw_hpd_enable_bit(ddi);
 	uint32 liveBit = hsw_hpd_live_bit(ddi);
 	if (enableBit == 0 || liveBit == 0)
-		return false;
+		return HSW_HPD_UNKNOWN;
 
 	uint32 ctl = ops->read32(ops->ctx, HSW_SHOTPLUG_CTL_REG);
 	if ((ctl & enableBit) == 0) {
 		hsw_write_posted(ops, HSW_SHOTPLUG_CTL_REG,
 			(ctl & ~HSW_SHOTPLUG_STATUS_MASK) | enableBit);
+		// Live state in SDEISR may not have settled immediately after
+		// enabling HPD detection; let the caller fall back on this probe.
+		return HSW_HPD_UNKNOWN;
 	}
-	return (ops->read32(ops->ctx, HSW_SDEISR_REG) & liveBit) != 0;
+	return (ops->read32(ops->ctx, HSW_SDEISR_REG) & liveBit) != 0
+		? HSW_HPD_CONNECTED : HSW_HPD_DISCONNECTED;
 }
 
 bool
@@ -386,8 +442,11 @@ hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 		return B_BAD_VALUE;
 	}
 
-	uint32 linetime = hsw_wm_linetime_value(panelHTotal, panelPixelClockKHz);
 	uint32 currentFunc = ops->read32(ops->ctx, HSW_TRANS_DDI_FUNC_CTL_EDP);
+	if (!hsw_edp_uses_pipe_a(currentFunc))
+		return B_NOT_SUPPORTED;
+
+	uint32 linetime = hsw_wm_linetime_value(panelHTotal, panelPixelClockKHz);
 	uint32 desiredFunc = hsw_edp_func_ctl_input(currentFunc, usePanelFitter);
 	uint32 desiredPipeSrc = ((srcWidth - 1) << 16) | (srcHeight - 1);
 	uint32 desiredPfCtl = usePanelFitter

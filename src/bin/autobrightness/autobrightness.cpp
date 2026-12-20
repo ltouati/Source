@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, The RenkuOS authors.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -41,21 +41,24 @@ handle_signal(int /*sig*/)
 }
 
 
-static bool
+static status_t
 read_als_lux(const char* path, uint32_t* outLux)
 {
 	int fd = open(path, O_RDONLY);
 	if (fd < 0)
-		return false;
+		return errno != 0 ? errno : B_ERROR;
 
 	char buffer[32];
 	ssize_t bytesRead = read(fd, buffer, sizeof(buffer) - 1);
+	int readError = errno;
 	close(fd);
-	if (bytesRead <= 0)
-		return false;
+	if (bytesRead < 0)
+		return readError != 0 ? readError : B_IO_ERROR;
+	if (bytesRead == 0)
+		return B_BAD_DATA;
 
 	buffer[bytesRead] = '\0';
-	return als_parse_lux(buffer, outLux);
+	return als_parse_lux(buffer, outLux) ? B_OK : B_BAD_DATA;
 }
 
 
@@ -138,6 +141,122 @@ usage(const char* prog)
 }
 
 
+struct AutoBrightnessRunner {
+	const char*		alsPath;
+	const char*		kbdPath;
+	bool			daemonMode;
+	bool			dryRun;
+	bool			controlScreen;
+	bool			controlKbd;
+	bool			verbose;
+	bool			hasApp;
+	bool			hasKbd;
+	uint8_t			observedKbd;
+	als_controller	controller;
+
+	bool PollOnce()
+	{
+		uint32_t lux = 0;
+		if (read_als_lux(alsPath, &lux) != B_OK)
+			return false;
+
+		float observedScreen = 0.5f;
+		bool hasScreen = false;
+		if (hasApp) {
+			BScreen screen;
+			hasScreen = screen.GetBrightness(&observedScreen) == B_OK;
+		}
+
+		if (hasKbd)
+			read_kbd_backlight(kbdPath, &observedKbd);
+
+		float targetScreen = observedScreen;
+		uint8_t targetKbd = observedKbd;
+		bool screenChanged = false;
+		bool kbdChanged = false;
+		als_controller_update(&controller, lux, hasScreen, observedScreen,
+			hasKbd, observedKbd, &targetScreen, &targetKbd,
+			&screenChanged, &kbdChanged);
+
+		if (dryRun || verbose || !daemonMode) {
+			printf("ALS: %u lux -> screen %.0f%%%s",
+				(unsigned)lux, (double)(targetScreen * 100.0f),
+				dryRun ? " (dry-run)" : "");
+			if (controlKbd)
+				printf(", kbd %u/255%s", (unsigned)targetKbd,
+					hasKbd ? "" : " (unavailable)");
+			if (fabsf(controller.user_bias) >= 0.005f)
+				printf(" [bias %+.0f%%]",
+					(double)(controller.user_bias * 100.0f));
+			if (hasKbd && controller.kbd_bias != 0)
+				printf(" [kbd bias %+d]", (int)controller.kbd_bias);
+			printf("\n");
+			fflush(stdout);
+		}
+
+		if (!dryRun) {
+			if (screenChanged && hasScreen && hasApp) {
+				BScreen screen;
+				ramp_screen_brightness(screen, observedScreen, targetScreen);
+			}
+			if (kbdChanged && hasKbd)
+				write_kbd_backlight(kbdPath, targetKbd);
+		}
+
+		return true;
+	}
+};
+
+
+class AutoBrightnessApp : public BApplication {
+public:
+	AutoBrightnessApp(AutoBrightnessRunner* runner, long intervalMs)
+		:
+		BApplication("application/x-vnd.Haiku-autobrightness"),
+		fRunner(runner),
+		fIntervalUs((bigtime_t)intervalMs * 1000),
+		fLastPoll(0)
+	{
+	}
+
+	virtual void ReadyToRun()
+	{
+		if (sStopRequested) {
+			PostMessage(B_QUIT_REQUESTED);
+			return;
+		}
+		fRunner->PollOnce();
+		fLastPoll = system_time();
+		bigtime_t tickUs = fIntervalUs < 200000 ? fIntervalUs : 200000;
+		SetPulseRate(tickUs);
+	}
+
+	virtual void Pulse()
+	{
+		if (sStopRequested) {
+			PostMessage(B_QUIT_REQUESTED);
+			return;
+		}
+		bigtime_t now = system_time();
+		if (now - fLastPoll >= fIntervalUs) {
+			fRunner->PollOnce();
+			fLastPoll = system_time();
+		}
+	}
+
+	virtual bool QuitRequested()
+	{
+		sStopRequested = 1;
+		return true;
+	}
+
+private:
+	AutoBrightnessRunner*	fRunner;
+	bigtime_t				fIntervalUs;
+	bigtime_t				fLastPoll;
+};
+
+
 int
 main(int argc, char** argv)
 {
@@ -172,7 +291,16 @@ main(int argc, char** argv)
 			verbose = true;
 		} else if ((strcmp(argv[i], "-i") == 0
 				|| strcmp(argv[i], "--interval") == 0) && i + 1 < argc) {
-			intervalMs = strtol(argv[++i], NULL, 10);
+			const char* arg = argv[++i];
+			errno = 0;
+			char* end = NULL;
+			long parsed = strtol(arg, &end, 10);
+			if (end == arg || *end != '\0' || errno == ERANGE || parsed <= 0) {
+				fprintf(stderr, "%s: invalid interval '%s'\n", argv[0], arg);
+				usage(argv[0]);
+				return 1;
+			}
+			intervalMs = parsed;
 			if (intervalMs < 200)
 				intervalMs = 200;
 			else if (intervalMs > 60000)
@@ -189,72 +317,50 @@ main(int argc, char** argv)
 	}
 
 	uint32_t initialLux = 0;
-	if (!read_als_lux(alsPath, &initialLux)) {
+	status_t alsStatus = read_als_lux(alsPath, &initialLux);
+	if (alsStatus != B_OK) {
 		fprintf(stderr, "%s: cannot read ambient light sensor at %s: %s\n",
-			argv[0], alsPath, strerror(errno));
+			argv[0], alsPath, strerror(alsStatus));
 		return 1;
 	}
-
-	BApplication* app = NULL;
-	if (controlScreen && !dryRun)
-		app = new BApplication("application/x-vnd.Haiku-autobrightness");
 
 	signal(SIGINT, handle_signal);
 	signal(SIGTERM, handle_signal);
 
-	uint8_t observedKbd = 0;
-	bool hasKbd = controlKbd && read_kbd_backlight(kbdPath, &observedKbd);
+	AutoBrightnessRunner runner;
+	runner.alsPath = alsPath;
+	runner.kbdPath = kbdPath;
+	runner.daemonMode = daemonMode;
+	runner.dryRun = dryRun;
+	runner.controlScreen = controlScreen;
+	runner.controlKbd = controlKbd;
+	runner.verbose = verbose;
+	runner.hasApp = controlScreen && !dryRun;
+	runner.observedKbd = 0;
+	runner.hasKbd = controlKbd && read_kbd_backlight(kbdPath,
+		&runner.observedKbd);
+	als_controller_init(&runner.controller);
 
-	als_controller controller;
-	als_controller_init(&controller);
+	if (daemonMode && runner.hasApp) {
+		AutoBrightnessApp app(&runner, intervalMs);
+		if (app.InitCheck() != B_OK)
+			return 1;
+		app.Run();
+		return 0;
+	}
+
+	BApplication* app = NULL;
+	if (runner.hasApp)
+		app = new BApplication("application/x-vnd.Haiku-autobrightness");
 
 	do {
-		uint32_t lux = 0;
-		if (!read_als_lux(alsPath, &lux)) {
+		if (!runner.PollOnce()) {
 			if (!daemonMode) {
 				delete app;
 				return 1;
 			}
 			snooze((bigtime_t)intervalMs * 1000);
 			continue;
-		}
-
-		float observedScreen = 0.5f;
-		bool hasScreen = false;
-		if (app != NULL) {
-			BScreen screen;
-			hasScreen = screen.GetBrightness(&observedScreen) == B_OK;
-		}
-
-		if (hasKbd)
-			read_kbd_backlight(kbdPath, &observedKbd);
-
-		float targetScreen = observedScreen;
-		uint8_t targetKbd = observedKbd;
-		bool changed = als_controller_update(&controller, lux, observedScreen,
-			observedKbd, &targetScreen, &targetKbd);
-
-		if (dryRun || verbose || !daemonMode) {
-			printf("ALS: %u lux -> screen %.0f%%%s",
-				(unsigned)lux, (double)(targetScreen * 100.0f),
-				dryRun ? " (dry-run)" : "");
-			if (controlKbd)
-				printf(", kbd %u/255%s", (unsigned)targetKbd,
-					hasKbd ? "" : " (unavailable)");
-			if (fabsf(controller.user_bias) >= 0.005f)
-				printf(" [bias %+.0f%%]",
-					(double)(controller.user_bias * 100.0f));
-			printf("\n");
-			fflush(stdout);
-		}
-
-		if (!dryRun && changed) {
-			if (hasScreen && app != NULL) {
-				BScreen screen;
-				ramp_screen_brightness(screen, observedScreen, targetScreen);
-			}
-			if (hasKbd)
-				write_kbd_backlight(kbdPath, targetKbd);
 		}
 
 		if (daemonMode && !sStopRequested) {

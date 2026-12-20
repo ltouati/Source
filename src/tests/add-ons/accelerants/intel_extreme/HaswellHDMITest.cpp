@@ -175,9 +175,18 @@ test_register_addresses_and_bitfields()
 	CHECK((func & PIPE_DDI_PHSYNC) != 0 && (func & PIPE_DDI_PVSYNC) != 0);
 	CHECK(hsw_ddi_buf_ctl(DDI_BUF_PORT_REVERSAL | 0xdead, true)
 		== ((uint32)DDI_BUF_CTL_ENABLE | DDI_BUF_TRANS_SELECT(9) | DDI_BUF_PORT_REVERSAL));
-	CHECK(hsw_select_wrpll(0, 0) == 0
-		&& hsw_select_wrpll(HSW_WRPLL_ENABLE, 0) == 1
-		&& hsw_select_wrpll(HSW_WRPLL_ENABLE, HSW_WRPLL_ENABLE) == 0);
+
+	mock_mmio wrpllMmio;
+	hsw_mmio_ops wrpllOps;
+	init_mock_mmio(wrpllMmio, wrpllOps);
+	uint32 pll = 99;
+	CHECK(hsw_select_wrpll(&wrpllOps, 3, &pll) == B_OK && pll == 0);
+	reg_slot(wrpllMmio, HSW_WRPLL_CTL1_REG) = HSW_WRPLL_ENABLE;
+	CHECK(hsw_select_wrpll(&wrpllOps, 3, &pll) == B_OK && pll == 1);
+	reg_slot(wrpllMmio, HSW_WRPLL_CTL2_REG) = HSW_WRPLL_ENABLE;
+	CHECK(hsw_select_wrpll(&wrpllOps, 3, &pll) == B_BUSY);
+	reg_slot(wrpllMmio, hsw_port_clk_sel_reg(3)) = HSW_PORT_CLK_SEL_WRPLL2;
+	CHECK(hsw_select_wrpll(&wrpllOps, 3, &pll) == B_OK && pll == 1);
 }
 
 static void
@@ -240,6 +249,10 @@ test_full_hdmi_bringup_and_teardown_sequence()
 static void
 test_edp_panel_fitter_input_routing()
 {
+	CHECK(hsw_edp_uses_pipe_a(0x82010006u)
+		&& hsw_edp_uses_pipe_a(0x82014006u)
+		&& !hsw_edp_uses_pipe_a(0x82015006u)
+		&& !hsw_edp_uses_pipe_a(0x82016006u));
 	CHECK(hsw_edp_func_ctl_input(0x82010006u, true) == 0x82014006u
 		&& hsw_edp_func_ctl_input(0x82014006u, false) == 0x82010006u);
 
@@ -317,6 +330,29 @@ test_edp_panel_fitter_input_routing()
 	mmio.writeCount = 0;
 	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800, 3040, 337750) == B_OK);
 	CHECK((reg_slot(mmio, HSW_DSP_CNTR_A_REG) & (uint32)DISPLAY_CONTROL_ENABLED) == 0);
+
+	// When Transcoder eDP is fed by Pipe B or Pipe C (input select 5 or 6),
+	// refuse to touch Pipe A / Panel Fitter A registers and return B_NOT_SUPPORTED.
+	init_mock_mmio(mmio, ops);
+	reg_slot(mmio, HSW_TRANS_DDI_FUNC_CTL_EDP) = 0x82015006u;
+	reg_slot(mmio, HSW_TRANS_EDP_CONF_REG) = 0xc0000008u;
+	reg_slot(mmio, HSW_DSP_CNTR_A_REG) = 0x98000000u;
+	reg_slot(mmio, HSW_DSP_SURF_A_REG) = 0x00010000u;
+	reg_slot(mmio, HSW_PIPE_SRC_A_REG) = 0x077f0437u;
+	mmio.writeCount = 0;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_NOT_SUPPORTED);
+	CHECK(hsw_configure_edp_panel_fitter(&ops, false, 2880, 1800, 2880, 1800,
+		3040, 337750) == B_NOT_SUPPORTED);
+	CHECK(mmio.writeCount == 0
+		&& reg_slot(mmio, HSW_TRANS_DDI_FUNC_CTL_EDP) == 0x82015006u
+		&& reg_slot(mmio, HSW_PIPE_SRC_A_REG) == 0x077f0437u
+		&& reg_slot(mmio, HSW_PF_CTL_A_REG) == 0);
+
+	reg_slot(mmio, HSW_TRANS_DDI_FUNC_CTL_EDP) = 0x82016006u;
+	CHECK(hsw_configure_edp_panel_fitter(&ops, true, 1920, 1080, 2880, 1800,
+		3040, 337750) == B_NOT_SUPPORTED);
+	CHECK(mmio.writeCount == 0);
 }
 
 static void
@@ -336,21 +372,26 @@ test_hdmi_hpd_live_detection()
 	reg_slot(mmio, HSW_SHOTPLUG_CTL_REG) = (1u << 4) | 0x00010101u;
 	reg_slot(mmio, HSW_SDEISR_REG) = (1u << 23);
 
-	CHECK(hsw_hdmi_hpd_connected(NULL, 3) == false);
-	CHECK(hsw_hdmi_hpd_connected(&ops, 0) == false);
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	CHECK(hsw_hdmi_hpd_state(NULL, 3) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 0) == HSW_HPD_UNKNOWN);
+	// First call enables DDI D HPD and reports UNKNOWN so caller falls back
+	// rather than reading an unsettled SDEISR bit
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_UNKNOWN);
 	// Must enable DDI D (1<<20), preserve DDI B (1<<4), and NOT write W1C status bits
 	CHECK(reg_slot(mmio, HSW_SHOTPLUG_CTL_REG) == ((1u << 20) | (1u << 4)));
-	CHECK(hsw_hdmi_hpd_connected(&ops, 2) == false);
 
 	// Steady-state poll when enable bit is already set performs 0 MMIO writes
 	mmio.writeCount = 0;
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == true);
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_CONNECTED);
 	CHECK(mmio.writeCount == 0);
 
-	// Unplug clears live bit -> returns false
+	// DDI C first call also enables HPD and returns UNKNOWN; next call sees DISCONNECTED
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_UNKNOWN);
+	CHECK(hsw_hdmi_hpd_state(&ops, 2) == HSW_HPD_DISCONNECTED);
+
+	// Unplug clears live bit -> returns DISCONNECTED
 	reg_slot(mmio, HSW_SDEISR_REG) = 0;
-	CHECK(hsw_hdmi_hpd_connected(&ops, 3) == false);
+	CHECK(hsw_hdmi_hpd_state(&ops, 3) == HSW_HPD_DISCONNECTED);
 }
 
 static uint32

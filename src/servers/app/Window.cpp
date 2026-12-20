@@ -29,6 +29,7 @@
 #include <WindowPrivate.h>
 
 #include "ClickTarget.h"
+#include "CompositionLayers.h"
 #include "Compositor.h"
 #include "Decorator.h"
 #include "DecorManager.h"
@@ -145,10 +146,9 @@ Window::Window(const BRect& frame, const char *name,
 	fDecoratorGeneration(0),
 	fUpdatingLock("window updating"),
 	fUpdatingSince(0),
-	fUpdatingHeldCount(0),
 	fDeferredUpdate(kNoUpdateDeferred),
 	fUpdateFrame(0),
-	fOverlay3DLock("window 3d overlay"),
+	fOverlay3DLock("window hardware layer"),
 	fHardwareOverlay3DImageId(0),
 	fHardwareOverlay3DWidth(0),
 	fHardwareOverlay3DHeight(0),
@@ -280,15 +280,9 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 		std::vector< ::Decorator::ShapeRect> shape;
 		bool hasRoundedCorners = false;
 		if (::Decorator* decorator = Decorator()) {
-			DefaultDecorator* standard = dynamic_cast<DefaultDecorator*>(decorator);
-			RoundedDecorator* rounded = dynamic_cast<RoundedDecorator*>(decorator);
-			if (standard != NULL && standard->HasRoundedCorners()) {
-				hasRoundedCorners = true;
-				standard->GetRoundedShape(shape);
-			} else if (rounded != NULL && RoundedDecorator::IsActive(fDesktop)) {
-				hasRoundedCorners = true;
-				rounded->GetRoundedShape(shape);
-			} else
+			hasRoundedCorners
+				= RoundedDecorator::RoundsCorners(decorator, &shape);
+			if (!hasRoundedCorners)
 				decorator->GetShape(shape);
 		}
 		if (shape.empty()) {
@@ -455,14 +449,10 @@ Window::GetUpdatingRegion(BRegion* region)
 {
 	BAutolock _(fUpdatingLock);
 	if (fUpdatingRegion.CountRects() == 0
-		|| fUpdatingHeldCount >= 1
 		|| system_time() - fUpdatingSince > kMaxUpdatingTime) {
-		fUpdatingHeldCount = 0;
 		region->MakeEmpty();
-	} else {
-		fUpdatingHeldCount++;
+	} else
 		*region = fUpdatingRegion;
-	}
 }
 
 
@@ -2059,6 +2049,7 @@ Window::ValidWindowFlags()
 		| B_AUTO_UPDATE_SIZE_LIMITS
 		| B_CLOSE_ON_ESCAPE
 		| B_TRANSPARENT_WINDOW
+		| B_ROUNDED_WINDOW
 		| B_NO_SERVER_SIDE_WINDOW_MODIFIERS
 		| kWindowScreenFlag
 		| kAcceptKeyboardFocusFlag;
@@ -2775,8 +2766,18 @@ void
 Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight,
 	uint32 flags, const BRect& viewFrame)
 {
+	bool unchanged = false;
+	bool syncOnly = false;
 	{
 		BAutolock _(fOverlay3DLock);
+		bool sameGeometry = (fHardwareOverlay3DWidth == srcWidth
+			&& fHardwareOverlay3DHeight == srcHeight
+			&& fHardwareOverlay3DFlags == flags
+			&& fHardwareOverlay3DFrame == viewFrame);
+		unchanged = (fHardwareOverlay3DImageId == imageId && sameGeometry);
+		syncOnly = composition_overlay_sync_only(
+			fHardwareOverlay3DImageId, imageId, sameGeometry,
+			IsHardwareOverlay3DActive());
 		fHardwareOverlay3DImageId = imageId;
 		fHardwareOverlay3DWidth = srcWidth;
 		fHardwareOverlay3DHeight = srcHeight;
@@ -2785,8 +2786,14 @@ Window::SetHardwareOverlay3D(uint32 imageId, uint32 srcWidth, uint32 srcHeight,
 		if (imageId == 0)
 			atomic_set(&fHardwareOverlay3DActive, 0);
 	}
+	if (IsHidden() || (unchanged && imageId == 0))
+		return;
 	if (fDesktop != NULL) {
 		if (Compositor* compositor = fDesktop->GetCompositor()) {
+			if (syncOnly) {
+				compositor->SyncOverlaysOnly();
+				return;
+			}
 			BRect dirty = fCompositeContentRegion.Frame();
 			if (viewFrame.IsValid()) {
 				BRect sub = viewFrame;

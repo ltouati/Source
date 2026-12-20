@@ -392,9 +392,16 @@ UdpDomainSupport::ConnectEndpoint(UdpEndpoint *endpoint,
 		if (routeToDestination) {
 			// stay bound to current local port, if any.
 			uint16 port = endpoint->LocalAddress().Port();
-			status = endpoint->LocalAddress().SetTo(
-				routeToDestination->interface_address->local);
+			net_interface_address* sourceAddress
+				= gDatalinkModule->select_source_address(routeToDestination,
+					address);
+			const sockaddr* source = sourceAddress != NULL
+				? sourceAddress->local
+				: routeToDestination->interface_address->local;
+			status = endpoint->LocalAddress().SetTo(source);
 			endpoint->LocalAddress().SetPort(port);
+			if (sourceAddress != NULL)
+				gDatalinkModule->put_interface_address(sourceAddress);
 			gDatalinkModule->put_route(fDomain, routeToDestination);
 			if (status < B_OK)
 				return status;
@@ -839,7 +846,12 @@ UdpEndpointManager::ReceiveError(status_t error, net_buffer* buffer)
 		return B_BAD_VALUE;
 	}
 
-	net_domain* domain = buffer->interface_address->domain;
+	// The interface address may be NULL here (for example for errors
+	// caused by broadcast or multicast packets), so use the domain we
+	// already found the domain support for.
+	net_domain* domain = domainSupport->Domain();
+	if (domain == NULL)
+		return B_ERROR;
 	net_address_module_info* addressModule = domain->address_module;
 
 	SocketAddress source(addressModule, buffer->source);
@@ -908,10 +920,8 @@ UdpEndpointManager::Deframe(net_buffer* buffer)
 		}
 	}
 
-	bufferHeader.Remove();
-		// remove UDP-header from buffer before passing it on
-
-	return B_OK;
+	// remove UDP-header from buffer before passing it on
+	return gBufferModule->remove_header(buffer, sizeof(udp_header));
 }
 
 
@@ -1082,6 +1092,7 @@ status_t
 UdpEndpoint::Close()
 {
 	TRACE_EP("Close()");
+	MutexLocker _(fLock);
 	fSocket->error = EBADF;
 	WakeAll();
 	return B_OK;

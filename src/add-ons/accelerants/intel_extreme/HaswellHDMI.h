@@ -59,6 +59,8 @@ enum {
 #define HSW_EDP_INPUT_MASK			(7u << 12)
 #define HSW_EDP_INPUT_A_ON			(0u << 12)
 #define HSW_EDP_INPUT_A_ONOFF		(4u << 12)
+#define HSW_EDP_INPUT_B_ONOFF		(5u << 12)
+#define HSW_EDP_INPUT_C_ONOFF		(6u << 12)
 #define HSW_PF_ENABLE				(1u << 31)
 #define HSW_PF_FILTER_MED_3x3		(1u << 23)
 
@@ -70,6 +72,7 @@ enum {
 #define HSW_WRPLL_FEEDBACK(n2)		(((uint32)(n2) & 0xffu) << 16)
 #define HSW_WRPLL_POST(p)			(((uint32)(p) & 0xffu) << 8)
 #define HSW_WRPLL_REFERENCE(r2)		((uint32)(r2) & 0xffu)
+#define HSW_PORT_CLK_SEL_MASK		(7u << 29)
 #define HSW_PORT_CLK_SEL_WRPLL1		(4u << 29)
 #define HSW_PORT_CLK_SEL_WRPLL2		(5u << 29)
 #define HSW_PORT_CLK_SEL_NONE		(7u << 29)
@@ -107,14 +110,22 @@ addr_t		hsw_wm_linetime_reg(uint32 transcoder);
 uint32		hsw_wm_linetime_value(uint32 hTotal, uint32 pixelClockKHz);
 uint32		hsw_trans_ddi_func_ctl(uint32 ddi, uint32 timingFlags, bool enable);
 uint32		hsw_ddi_buf_ctl(uint32 preservedBits, bool enable);
-uint32		hsw_select_wrpll(uint32 wrpll1Ctl, uint32 wrpll2Ctl);
+status_t	hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi,
+				uint32* _wrpllIndex);
+bool		hsw_edp_uses_pipe_a(uint32 currentFuncCtl);
 uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
 void		hsw_panel_fitter_window(uint32 srcWidth, uint32 srcHeight,
 				uint32 panelWidth, uint32 panelHeight, uint32* outX,
 				uint32* outY, uint32* outWidth, uint32* outHeight);
+enum hsw_hpd_state {
+	HSW_HPD_DISCONNECTED = 0,
+	HSW_HPD_CONNECTED = 1,
+	HSW_HPD_UNKNOWN = 2,
+};
+
 uint32		hsw_hpd_enable_bit(uint32 ddi);
 uint32		hsw_hpd_live_bit(uint32 ddi);
-bool		hsw_hdmi_hpd_connected(const hsw_mmio_ops* ops, uint32 ddi);
+hsw_hpd_state hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi);
 bool		hsw_mode_from_edid_timing(const edid1_detailed_timing* timing,
 				uint32 space, display_mode* outMode);
 bool		hsw_select_preferred_mode(const display_mode* modes,

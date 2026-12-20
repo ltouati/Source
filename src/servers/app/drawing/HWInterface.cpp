@@ -88,6 +88,7 @@ HWInterface::HWInterface()
 	fRotation(0),
 	fListeners(20),
 	fListenerLock("hw interface listener lock"),
+	fDisplaysListener(NULL),
 	fScreenObserverLock("screen observer lock"),
 	fScreenObserverCount(0),
 	fCursorGeneration(0)
@@ -644,6 +645,17 @@ HWInterface::RemoveListener(HWInterfaceListener* listener)
 }
 
 
+/*!	Sets the one listener that hears about displays that are connected or
+	disconnected. It has to live as long as this interface.
+*/
+void
+HWInterface::SetDisplaysListener(HWInterfaceListener* listener)
+{
+	BAutolock _(fListenerLock);
+	fDisplaysListener = listener;
+}
+
+
 // #pragma mark -
 
 
@@ -776,9 +788,15 @@ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 	int32 right, int32 bottom) const
 {
 	if (fRotation != 0) {
+		// the rotation moves the rectangle on the way to the front buffer
 		_CopyToFrontRotated(src, srcBPR, x, y, right, bottom);
+		RenderingBuffer* front = FrontBuffer();
+		_FrontBufferChanged(0, 0, front->Width() - 1, front->Height() - 1);
 		return;
 	}
+
+	int32 origLeft = x;
+	int32 origTop = y;
 
 	RenderingBuffer* frontBuffer = FrontBuffer();
 
@@ -1005,8 +1023,11 @@ HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 		default:
 			fprintf(stderr, "HWInterface::CopyBackToFront() - unsupported "
 				"front buffer format! (0x%x)\n", frontBuffer->ColorSpace());
-			break;
+			return;
 	}
+
+	// report after writing so a reader sees finished pixels
+	_FrontBufferChanged(origLeft, origTop, right, bottom);
 }
 
 
@@ -1313,6 +1334,22 @@ HWInterface::_NotifyScreenChanged()
 			= (HWInterfaceListener*)listeners.ItemAtFast(i);
 		listener->ScreenChanged(this);
 	}
+}
+
+
+void
+HWInterface::_NotifyDisplaysChanged()
+{
+	// Not the listener list: this runs on the display thread without the
+	// interface lock, and window threads delete the drawing engines in that
+	// list at any time.
+	HWInterfaceListener* listener;
+	{
+		BAutolock _(fListenerLock);
+		listener = fDisplaysListener;
+	}
+	if (listener != NULL)
+		listener->DisplaysChanged(this);
 }
 
 

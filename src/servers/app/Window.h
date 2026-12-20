@@ -143,7 +143,7 @@ public:
 			const BRegion&		CompositeContentRegion() const
 									{ return fCompositeContentRegion; }
 
-			// Optional GPU VRAM 3D swapchain overlay (Mode-B Reverse Venus)
+			// Optional hardware composition layer overlay (external buffer)
 			void				SetHardwareOverlay3D(uint32 imageId,
 									uint32 srcWidth, uint32 srcHeight,
 									uint32 flags = 0,
@@ -563,7 +563,6 @@ private:
 			BLocker				fUpdatingLock;
 			BRegion				fUpdatingRegion;
 			bigtime_t			fUpdatingSince;
-			uint32				fUpdatingHeldCount;
 			// The background drawn to newly exposed parts, which has to
 			// reach the screen at once.
 			BRegion				fExposedRegion;
@@ -574,7 +573,7 @@ private:
 			// See CompositeContentRegion().
 			BRegion				fCompositeContentRegion;
 
-			// Optional GPU VRAM 3D overlay metadata (kept last for ABI).
+			// Optional hardware composition layer metadata (kept last for ABI).
 			mutable BLocker		fOverlay3DLock;
 			uint32				fHardwareOverlay3DImageId;
 			uint32				fHardwareOverlay3DWidth;

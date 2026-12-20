@@ -18,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 
+#include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
 
@@ -49,6 +50,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 
 AutoconfigLooper::~AutoconfigLooper()
 {
+	stop_watching_network(this);
 	_RemoveClient();
 	_RemoveSLAAC();
 	_RemoveDHCPv6();
@@ -178,6 +180,22 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 
 
 void
+AutoconfigLooper::_RequestAutoJoin()
+{
+	uint32_t sequence = 0;
+	if (!fAutoJoin.OnScan(system_time(),
+			(fLastMediaStatus & IFM_ACTIVE) != 0, sequence)) {
+		return;
+	}
+
+	BMessage message(kMsgAutoJoinNetwork);
+	message.AddString("device", fDevice);
+	message.AddUInt32("sequence", (uint32)sequence);
+	fTarget.SendMessage(&message, this);
+}
+
+
+void
 AutoconfigLooper::_ReadyToRun()
 {
 	start_watching_network(
@@ -189,10 +207,25 @@ AutoconfigLooper::_ReadyToRun()
 			_ConfigureIPv4();
 		if (fAutoIPv6)
 			_ConfigureIPv6();
+		if (!fAutoIPv4 && !fAutoIPv6)
+			fAutoJoin.OnInterfaceConfigured();
 
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
 		fLastMediaStatus |= IFM_ACTIVE;
+	} else {
+		// If an initial fast scan already completed before we began watching
+		// WLAN events, kick off auto-join from the cached scan results now.
+		BNetworkDevice device(fDevice.String());
+		if (device.IsWireless()) {
+			wireless_network* networks = NULL;
+			uint32 count = 0;
+			if (device.GetNetworks(networks, count) == B_OK) {
+				delete[] networks;
+				if (count > 0)
+					_RequestAutoJoin();
+			}
+		}
 	}
 }
 
@@ -236,6 +269,12 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 					_ConfigureIPv4();
 				if (fAutoIPv6)
 					_ConfigureIPv6();
+				if (!fAutoIPv4 && !fAutoIPv6) {
+					// Static addressing needs no DHCP/SLAAC completion; mark
+					// configured on link-up so OnLinkDown() clears the join
+					// lockout cleanly.
+					fAutoJoin.OnInterfaceConfigured();
+				}
 			} else if ((media & IFM_ACTIVE) == 0) {
 				_RemoveClient();
 				_RemoveSLAAC();
@@ -252,17 +291,7 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 
 		case B_NETWORK_WLAN_SCANNED:
 		{
-			uint32 sequence = 0;
-			if (!fAutoJoin.OnScan(system_time(),
-					(fLastMediaStatus & IFM_ACTIVE) != 0, sequence)) {
-				// We already have a link or are already joining.
-				break;
-			}
-
-			BMessage message(kMsgAutoJoinNetwork);
-			message.AddString("device", fDevice);
-			message.AddUInt32("sequence", sequence);
-			fTarget.SendMessage(&message);
+			_RequestAutoJoin();
 			break;
 		}
 	}

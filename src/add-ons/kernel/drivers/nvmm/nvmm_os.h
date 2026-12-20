@@ -59,6 +59,7 @@
 #include <sys/cdefs.h>
 #include <Drivers.h>
 #include <interrupts.h>
+#include <kernel.h>
 #include <kernel/lock.h>
 #include <SupportDefs.h>
 #include <stdlib.h>
@@ -407,10 +408,32 @@ bool os_preempt_disabled();
 #define os_copy_from_user	copyin
 #define os_copy_to_user		copyout
 #elif defined(__HAIKU__)
-#define os_copy_from_user(uaddr, kaddr, len)	\
-	user_memcpy((kaddr), (uaddr), (len))
-#define os_copy_to_user(kaddr, uaddr, len)	\
-	user_memcpy((uaddr), (kaddr), (len))
+/*
+ * copyin() and copyout() take the source first, user_memcpy() takes the
+ * destination first. user_memcpy() also accepts kernel addresses, so check
+ * that the caller's address is a user address, as copyin() and copyout() do.
+ */
+static inline int
+os_copy_from_user(const void *uaddr, void *kaddr, size_t len)
+{
+	if (len == 0)
+		return 0;
+	if (!IS_USER_ADDRESS(uaddr) || (addr_t)uaddr + len < (addr_t)uaddr
+	    || !IS_USER_ADDRESS((const char *)uaddr + len - 1))
+		return B_BAD_ADDRESS;
+	return user_memcpy(kaddr, uaddr, len);
+}
+
+static inline int
+os_copy_to_user(const void *kaddr, void *uaddr, size_t len)
+{
+	if (len == 0)
+		return 0;
+	if (!IS_USER_ADDRESS(uaddr) || (addr_t)uaddr + len < (addr_t)uaddr
+	    || !IS_USER_ADDRESS((const char *)uaddr + len - 1))
+		return B_BAD_ADDRESS;
+	return user_memcpy(uaddr, kaddr, len);
+}
 #endif
 
 /* Vmspace. */
@@ -435,6 +458,9 @@ void		os_vmspace_destroy(os_vmspace_t *);
 int		os_vmspace_fault(os_vmspace_t *, vaddr_t, vm_prot_t);
 
 os_vmobj_t *	os_vmobj_create(voff_t);
+#if defined(__HAIKU__)
+os_vmobj_t *	os_vmobj_attach_user(os_vmmap_t *, vaddr_t, vsize_t, voff_t *);
+#endif
 void		os_vmobj_ref(os_vmobj_t *);
 void		os_vmobj_rel(os_vmobj_t *);
 

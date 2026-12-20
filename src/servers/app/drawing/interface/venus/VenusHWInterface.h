@@ -78,6 +78,11 @@ public:
 	virtual	void				SetPageFlipping(bool enable);
 
 	// Mode-B zero-readback 3D VRAM swapchain overlay registration
+	virtual	bool				SupportsCompositionLayers() const;
+	virtual	bool				HasActiveCompositionLayers() const;
+	virtual	status_t			CommitLayers(const accelerant_layer* layers,
+									const team_id* ownerTeams, uint32 count,
+									uint64* _sequence = NULL);
 	virtual	bool				SupportsHardware3DOverlays() const;
 	virtual	void				SyncHardware3DOverlays(
 									const HardwareOverlay3D* overlays,
@@ -125,7 +130,7 @@ private:
 			int32				fClientDead;
 			bigtime_t			fRefreshIntervalUs;
 			bigtime_t			fLastPresentTime;
-			BLocker				fOverlayLock;
+			mutable BLocker		fOverlayLock;
 
 	inline	bool				_IsClientDead() const
 								{

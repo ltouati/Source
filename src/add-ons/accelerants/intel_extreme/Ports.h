@@ -49,6 +49,8 @@ virtual	uint32						Type() const = 0;
 										{ return fPortIndex; }
 
 virtual	bool						IsConnected() = 0;
+								// a panel built into the machine
+virtual	bool						IsInternalPanel() { return false; }
 
 virtual	status_t					SetPipe(Pipe* pipe);
 		::Pipe*						GetPipe()
@@ -75,7 +77,6 @@ virtual	uint32						MaxPixelClock() { return 0; }
 virtual	bool						SupportsPixelClock(uint32 pixelClock) { return true; }
 virtual	bool						KeepWhenDisconnected() { return false; }
 virtual	bool						RefreshConnection() { return false; }
-virtual	bool						IsInternalPanel() { return false; }
 
 protected:
 		void						_SetName(const char* name);
@@ -205,6 +206,7 @@ virtual	status_t					SetPipe(Pipe* pipe);
 virtual	status_t					SetupI2c(i2c_bus *bus);
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel();
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
@@ -276,9 +278,9 @@ private:
 		uint32						fLaneCount;
 		uint8						fTrainSet[4];
 		bool						fUsedDdcI2c;
-		uint8						fHaswellWrpll;
 		bool						fHaswellConnected;
 		bool						fHaswellStateValid;
+		bool						fHaswellBiosFallback;
 
 		status_t					_SetPortLinkGen8(const display_timing& timing,
 										uint32 pllSel);
@@ -286,6 +288,7 @@ private:
 
 		bool						_IsComboPhyPort();
 		bool						_IsHaswellHdmiPort();
+		bool						_HasEnabledTranscoder();
 		bool						_CanLightPort();
 		bool						_IsPortLit(uint32 transcoder);
 		void						_ProbeSink();

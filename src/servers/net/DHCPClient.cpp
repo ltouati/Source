@@ -763,10 +763,10 @@ DHCPClient::_Negotiate()
 	status = Target().SendMessage(&fConfiguration, this);
 
 	// configure resolver
-	fResolverConfiguration.AddString("device", Device());
-	fResolverConfiguration.AddString(kResolverFieldSource,
+	fResolverConfiguration.SetString("device", Device());
+	fResolverConfiguration.SetString(kResolverFieldSource,
 		kResolverSourceDHCPv4);
-	fResolverConfiguration.AddBool(kResolverFieldActive, true);
+	fResolverConfiguration.SetBool(kResolverFieldActive, true);
 	if (status == B_OK)
 		status = Target().SendMessage(&fResolverConfiguration, this);
 	return status;
@@ -818,20 +818,69 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message,
 
 				fAssignedAddress = message->your_address;
 
-				// Always rebuild fConfiguration from the authoritative DHCP_ACK
-				// (essential in REBOOTING, which bypasses SELECTING, and also
-				// restores gateway/subnet routes after link down/up).
-				fConfiguration.MakeEmpty();
-				fConfiguration.AddString("device", Device());
-				fConfiguration.AddBool("auto_configured", true);
+				if (state == REBOOTING || state == REQUESTING) {
+					// Rebuild fConfiguration from the authoritative DHCP_ACK
+					// (essential in REBOOTING, which bypasses SELECTING, and
+					// restores gateway/subnet routes after link down/up).
+					fConfiguration.MakeEmpty();
+					fConfiguration.AddString("device", Device());
+					fConfiguration.AddBool("auto_configured", true);
 
-				BMessage address;
-				address.AddString("family", "inet");
-				address.AddString("address", _AddressToString(fAssignedAddress));
-				fResolverConfiguration.MakeEmpty();
-				_ParseOptions(*message, address, fResolverConfiguration,
-					receivedSize);
-				fConfiguration.AddMessage("address", &address);
+					BMessage address;
+					address.AddString("family", "inet");
+					address.AddString("address",
+						_AddressToString(fAssignedAddress));
+					fResolverConfiguration.MakeEmpty();
+					_ParseOptions(*message, address, fResolverConfiguration,
+						receivedSize);
+					fConfiguration.AddMessage("address", &address);
+				} else {
+					// On RENEWING/REBINDING, merge options from the renewal
+					// ACK into the existing configuration so servers that omit
+					// unchanged options (mask, gateway, DNS) do not wipe them.
+					BMessage renewalAddress;
+					BMessage renewalResolver;
+					_ParseOptions(*message, renewalAddress, renewalResolver,
+						receivedSize);
+
+					BMessage existingAddress;
+					if (fConfiguration.FindMessage("address",
+							&existingAddress) != B_OK) {
+						fConfiguration.MakeEmpty();
+						fConfiguration.AddString("device", Device());
+						fConfiguration.AddBool("auto_configured", true);
+						existingAddress.AddString("family", "inet");
+					}
+					existingAddress.SetString("address",
+						_AddressToString(fAssignedAddress));
+					const char* value;
+					if (renewalAddress.FindString("mask", &value) == B_OK)
+						existingAddress.SetString("mask", value);
+					if (renewalAddress.FindString("gateway", &value) == B_OK)
+						existingAddress.SetString("gateway", value);
+					if (renewalAddress.FindString("broadcast", &value) == B_OK)
+						existingAddress.SetString("broadcast", value);
+					fConfiguration.RemoveName("address");
+					fConfiguration.AddMessage("address", &existingAddress);
+
+					int32 nameserverCount;
+					if (renewalResolver.FindInt32("nameserver_count",
+							&nameserverCount) == B_OK && nameserverCount > 0) {
+						fResolverConfiguration.RemoveName("nameserver");
+						fResolverConfiguration.RemoveName("nameserver_count");
+						const char* nameserver;
+						for (int32 i = 0; renewalResolver.FindString(
+								"nameserver", i, &nameserver) == B_OK; i++) {
+							fResolverConfiguration.AddString("nameserver",
+								nameserver);
+						}
+						fResolverConfiguration.AddInt32("nameserver_count",
+							nameserverCount);
+					}
+					const char* domain;
+					if (renewalResolver.FindString("domain", &domain) == B_OK)
+						fResolverConfiguration.SetString("domain", domain);
+				}
 
 				// our address request has been acknowledged
 				state = BOUND;

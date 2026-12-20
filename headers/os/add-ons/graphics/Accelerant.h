@@ -55,6 +55,8 @@ enum {
 	B_GET_EDID_INFO,					/* optional */
 	B_SET_BRIGHTNESS,                   /* optional */
 	B_GET_BRIGHTNESS,                   /* optional */
+	B_UPDATE_CONNECTED_DISPLAYS = 0x1f0,
+		/* optional; RenkuOS, kept apart from the sequential values above */
 
 	/* cursor managment */
 	B_MOVE_CURSOR = 0x200,				/* optional */
@@ -80,6 +82,22 @@ enum {
 		NOTE: source and dest may NOT overlap */
 
 	/* 3D acceleration */
+
+	/* RenkuOS extensions, kept apart from Haiku's sequential groups */
+	B_ACCELERANT_FLUSH_REGION = 0x10000000,	/* optional */
+	B_ACCELERANT_SET_DAMAGE_REPORTING,		/* optional */
+	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
+	B_ACCELERANT_GET_COLOR_CAPABILITIES = 0x10000100,	/* optional */
+	B_ACCELERANT_SET_GAMMA_LUT,							/* optional */
+	B_ACCELERANT_SET_COLOR_TRANSFORM,					/* optional */
+	B_ACCELERANT_SET_HDR_METADATA,						/* optional */
+	B_ACCELERANT_SUSPEND = 0x10000200,		/* optional */
+	B_ACCELERANT_RESUME,					/* optional */
+	B_ACCELERANT_GET_LAYER_CAPABILITIES = 0x10000300,	/* optional */
+	B_ACCELERANT_VALIDATE_LAYER_BUFFER,					/* optional */
+	B_ACCELERANT_COMMIT_LAYERS,							/* optional */
+	B_ACCELERANT_CAPTURE_FRAME,							/* optional */
+
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000
 };
 
@@ -311,9 +329,132 @@ typedef status_t (*get_monitor_info)(monitor_info* info);
 typedef status_t (*get_edid_info)(void* info, uint32 size, uint32* _version);
 typedef status_t (*set_brightness)(float brightness);
 typedef status_t (*get_brightness)(float* brightness);
+typedef bool (*update_connected_displays)(bool* internalPanelOn);
+	/* Returns true when a display was connected or disconnected since the
+	   last call; the mode list, preferred mode and EDID are new then.
+	   Sets internalPanelOn to whether the built-in panel shows the picture
+	   (its touch screen is ignored when it does not). */
 
 typedef sem_id (*accelerant_retrace_semaphore)(void);
 typedef sem_id (*accelerant_hotplug_semaphore)(void);
+
+typedef void (*accelerant_flush_region)(const fill_rect_params* rects,
+	uint32 count);
+	/* The pixels in rects changed, in coordinates relative to the current
+	   write page (0..virtual_width - 1, 0..virtual_height - 1). */
+typedef void (*accelerant_set_damage_reporting)(bool complete);
+	/* While complete, every change to the frame buffer is passed to
+	   flush_region() and nothing else writes it, so a driver that copies the
+	   frame buffer elsewhere may skip copies when nothing was reported.
+	   Until it is called with true, the driver must assume unreported
+	   writes; B_INIT_ACCELERANT starts out that way again. */
+
+typedef struct {
+	uint32		size;				/* sizeof(accelerant_present_feedback) */
+	uint64		sequence;			/* increments per completed flip */
+	bigtime_t	flip_time;			/* system_time() of last flip */
+	bigtime_t	refresh_interval;	/* nominal frame period in microseconds */
+} accelerant_present_feedback;
+
+typedef status_t (*accelerant_get_present_feedback)(
+	accelerant_present_feedback* feedback);
+
+enum {
+	B_ACCELERANT_COLOR_GAMMA_LUT	= 0x01,
+	B_ACCELERANT_COLOR_TRANSFORM	= 0x02,
+	B_ACCELERANT_COLOR_HDR_METADATA	= 0x04
+};
+
+typedef struct {
+	uint32	size;					/* sizeof(accelerant_color_capabilities) */
+	uint32	flags;					/* B_ACCELERANT_COLOR_* */
+	uint32	gamma_lut_entries;
+} accelerant_color_capabilities;
+
+typedef struct {
+	uint32	size;					/* sizeof(accelerant_hdr_metadata) */
+	uint32	transfer_function;		/* 0 = SDR, 1 = PQ, 2 = HLG */
+	uint16	max_luminance;			/* cd/m^2 */
+	uint16	max_frame_average_luminance;
+} accelerant_hdr_metadata;
+
+typedef status_t (*accelerant_get_color_capabilities)(
+	accelerant_color_capabilities* caps);
+typedef status_t (*accelerant_set_gamma_lut)(const uint16* red,
+	const uint16* green, const uint16* blue, uint32 entries);
+	/* entries == 0 restores the identity ramp. */
+typedef status_t (*accelerant_set_color_transform)(const float* matrix);
+	/* 9-element row-major 3x3 matrix in linear light; NULL restores identity. */
+typedef status_t (*accelerant_set_hdr_metadata)(
+	const accelerant_hdr_metadata* metadata);
+	/* NULL restores SDR output. */
+
+typedef status_t (*accelerant_suspend)(void);
+typedef status_t (*accelerant_resume)(void);
+	/* app_server calls suspend before system sleep and resume after wake-up,
+	   then re-applies the active display mode. Both hooks must be provided
+	   together. */
+
+typedef uint64 accelerant_buffer_handle;
+	/* Opaque handle issued by the driver's client library; 0 is invalid. */
+
+enum {
+	B_ACCELERANT_LAYER_CAP_ALPHA		= 0x01,	/* per-layer alpha */
+	B_ACCELERANT_LAYER_CAP_SCALING		= 0x02,	/* source != dest size */
+	B_ACCELERANT_LAYER_CAP_CLIP_REGION	= 0x04,	/* visible clip rects */
+	B_ACCELERANT_LAYER_CAP_UNDERLAY		= 0x08	/* 2D desktop blended over layer */
+};
+
+enum {
+	B_ACCELERANT_LAYER_FLAG_UNDERLAY	= 0x10	/* layer sits under 2D desktop */
+};
+
+typedef struct {
+	uint32	size;					/* sizeof(accelerant_layer_capabilities) */
+	uint32	max_layers;
+	uint32	flags;					/* B_ACCELERANT_LAYER_CAP_* */
+} accelerant_layer_capabilities;
+	/* Versioned by size: callers set size = sizeof(*caps); drivers must check
+	   size before reading or writing fields added in future revisions. */
+
+typedef struct {
+	uint32						size;		/* sizeof(accelerant_layer) */
+	accelerant_buffer_handle	buffer;
+	fill_rect_params			source;		/* inclusive, in buffer pixels */
+	fill_rect_params			destination;/* inclusive, in screen pixels */
+	const fill_rect_params*		visible;	/* optional clip rects */
+	uint32						visible_count;
+	uint32						z_order;	/* above the frame buffer */
+	uint8						alpha;		/* 255 = opaque */
+	uint32						flags;
+} accelerant_layer;
+	/* Versioned by size (no reserved fields): callers set size = sizeof(*layer);
+	   drivers must check size before accessing fields from newer revisions and
+	   ignore trailing bytes beyond the revision they understand. */
+
+typedef status_t (*accelerant_get_layer_capabilities)(
+	accelerant_layer_capabilities* caps);
+typedef status_t (*accelerant_validate_layer_buffer)(
+	accelerant_buffer_handle buffer, team_id team);
+	/* Returns B_OK only if the driver issued this handle to team. */
+typedef status_t (*accelerant_commit_layers)(const accelerant_layer* layers,
+	uint32 count, uint64* _sequence);
+	/* Atomically replaces the active layer set; count == 0 clears all. */
+
+typedef struct {
+	uint32		size;				/* sizeof(accelerant_capture_request) */
+	void*		buffer;				/* caller pixel buffer (B_RGB32/B_RGBA32) */
+	uint32		bytes_per_row;
+	uint32		width;
+	uint32		height;
+	color_space	space;
+} accelerant_capture_request;
+	/* Versioned by size: callers set size = sizeof(*request); drivers must
+	   check size before reading fields added in future revisions. */
+
+typedef status_t (*accelerant_capture_frame)(
+	const accelerant_capture_request* request);
+	/* On-demand readback of the fully composited scanout (including layers). */
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);

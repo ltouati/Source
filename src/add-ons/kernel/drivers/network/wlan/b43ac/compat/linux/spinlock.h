@@ -6,6 +6,7 @@
 
 typedef struct {
 	volatile int32_t lock;
+	unsigned long irq_flags;
 } spinlock_t;
 
 typedef struct {
@@ -18,9 +19,9 @@ struct mutex {
 	volatile int32_t init_state;
 };
 
-#define __SPIN_LOCK_UNLOCKED(name) { .lock = 0 }
+#define __SPIN_LOCK_UNLOCKED(name) { .lock = 0, .irq_flags = 0 }
 #define DEFINE_SPINLOCK(x) spinlock_t x = __SPIN_LOCK_UNLOCKED(x)
-#define spin_lock_init(lockp) do { (lockp)->lock = 0; } while (0)
+#define spin_lock_init(lockp) do { (lockp)->lock = 0; (lockp)->irq_flags = 0; } while (0)
 
 #define DEFINE_MUTEX(x) struct mutex x = { .impl = NULL, .init_state = 0 }
 

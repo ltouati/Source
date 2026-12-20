@@ -103,6 +103,7 @@ extern "C" {
 typedef void (*kernel_shutdown_hook)(bool reboot, void* cookie);
 
 status_t register_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie);
+/* Must not be called from a shutdown hook or with interrupts disabled. */
 status_t unregister_kernel_shutdown_hook(kernel_shutdown_hook hook,
 	void* cookie);
 status_t system_shutdown(bool reboot);

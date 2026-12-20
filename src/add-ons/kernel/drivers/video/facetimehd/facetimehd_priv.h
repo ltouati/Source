@@ -55,6 +55,14 @@ void		fthd_clamp_format(uint32_t sensorWidth, uint32_t sensorHeight,
 				uint32_t* width, uint32_t* height, uint32_t* bytesPerLine,
 				uint32_t* frameSize);
 uint32_t	fthd_ae_min_fps(uint32_t targetFpsQ8, bool autoPriority);
+uint32_t	fthd_iommu_map_entry_count(uint32_t pageCount);
+uint32_t	fthd_iommu_isp_address(uint32_t slot);
+bool		fthd_iommu_phys_to_pfn(uint64_t physAddr, uint32_t* outPfn);
+bool		fthd_channel_ring_valid(size_t s2MemSize, uint32_t offset,
+				uint32_t size);
+bool		fthd_acpi_is_cmpe_path(const char* path);
+int32_t		fthd_clamp_control_value(int32_t value);
+uint32_t	fthd_clamp_fps(uint32_t fps);
 
 
 #ifdef _KERNEL_MODE
@@ -63,9 +71,22 @@ uint32_t	fthd_ae_min_fps(uint32_t targetFpsQ8, bool autoPriority);
 #include <PCI.h>
 #include <bus/PCI.h>
 #include <device_manager.h>
+#include <kernel.h>
 #include <lock.h>
 #include <condition_variable.h>
 #include <facetimehd.h>
+
+
+static inline bool
+fthd_is_user_range(const void* ptr, size_t size)
+{
+	if (ptr == NULL || size == 0)
+		return false;
+	addr_t start = (addr_t)ptr;
+	if (start + size - 1 < start)
+		return false;
+	return IS_USER_ADDRESS(start) && IS_USER_ADDRESS(start + size - 1);
+}
 
 
 #define FTHD_DRIVER_NAME		"facetimehd"
@@ -130,7 +151,9 @@ struct FthdDevice {
 	uint32					irq;
 	bool					msiEnabled;
 	bool					irqInstalled;
+	int32					irqEnabled;
 	spinlock				ioLock;
+	mutex					irqWorkerLock;
 	sem_id					irqWorkSem;
 	thread_id				irqWorkerThread;
 	volatile bool			stopWorker;
@@ -139,6 +162,7 @@ struct FthdDevice {
 	mutex					lock;
 	mutex					cmdLock;
 	int32					openCount;
+	void*					streamOwner;
 	bool					hwInitialized;
 	bool					fwLoaded;
 	bool					streaming;

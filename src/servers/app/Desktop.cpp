@@ -27,6 +27,8 @@
 #include <strings.h>
 #include <syslog.h>
 
+#include <vector>
+
 #include <Debug.h>
 #include <debugger.h>
 #include <DirectWindow.h>
@@ -47,7 +49,6 @@
 #include <WindowInfo.h>
 #include <driver_settings.h>
 #include <syscalls.h>
-#include <venus/venus_kms_wire.h>
 
 #include "AppServer.h"
 #include "ClickTarget.h"
@@ -439,6 +440,8 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fScreenLock("screen lock"),
 	fDirectScreenLock("direct screen lock"),
 	fDirectScreenTeam(-1),
+	fFrontBufferWriters(0),
+	fDamageReportingLock("damage reporting"),
 	fCurrentWorkspace(0),
 	fPreviousWorkspace(0),
 	fAllWindows(kAllWindowList),
@@ -581,6 +584,8 @@ Desktop::Init()
 	debug_printf("app_server: desktop is %scomposited\n",
 		fCompositor.IsSet() ? "" : "not ");
 
+	_UpdateDamageReporting();
+
 	// Restore brightness
 	{
 		Screen* screen = fVirtualScreen.ScreenAt(0);
@@ -703,11 +708,21 @@ Desktop::SendMessageToAllClients(BMessage* message)
 void
 Desktop::BroadcastToAllWindows(int32 code)
 {
-	AutoReadLocker _(fWindowLock);
+	// Post without holding the lock: a window thread waiting for it cannot
+	// drain its port, and a full port would block us forever.
+	std::vector<port_id> ports;
+	{
+		AutoReadLocker _(fWindowLock);
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			ports.push_back(window->ServerWindow()->MessagePort());
+		}
+	}
 
-	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
-			window = window->NextWindow(kAllWindowList)) {
-		window->ServerWindow()->PostMessage(code);
+	for (size_t i = 0; i < ports.size(); i++) {
+		BPrivate::LinkSender link(ports[i]);
+		link.StartMessage(code);
+		link.Flush();
 	}
 }
 
@@ -1152,6 +1167,7 @@ Desktop::LockDirectScreen(team_id team)
 	status_t status = fDirectScreenLock.LockWithTimeout(1000000L);
 	if (status == B_OK) {
 		fDirectScreenTeam = team;
+		_UpdateDamageReporting();
 		if (fCompositor.IsSet())
 			fCompositor->ScreenTaken();
 	}
@@ -1166,12 +1182,62 @@ Desktop::UnlockDirectScreen(team_id team)
 	if (fDirectScreenTeam == team) {
 		fDirectScreenLock.Unlock();
 		fDirectScreenTeam = -1;
+		_UpdateDamageReporting();
 		if (fCompositor.IsSet())
 			fCompositor->ScreenReleased();
 		return B_OK;
 	}
 
 	return B_PERMISSION_DENIED;
+}
+
+
+bool
+Desktop::HasDirectFrontBufferAccess()
+{
+	if (IsDirectScreenLocked())
+		return true;
+
+	if (!LockSingleWindow())
+		return true;
+
+	bool direct = false;
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		// Composited direct windows draw into their own WindowBuffer, which
+		// the compositor composites into DrawingBuffer(). Only non-composited
+		// direct windows write straight to HWInterface::FrontBuffer().
+		if (window->ServerWindow()->IsDirectlyAccessing()
+			&& window->BufferInterface() == NULL) {
+			direct = true;
+			break;
+		}
+	}
+
+	UnlockSingleWindow();
+	return direct;
+}
+
+
+void
+Desktop::FrontBufferWritersChanged(int32 delta)
+{
+	atomic_add(&fFrontBufferWriters, delta);
+	_UpdateDamageReporting();
+}
+
+
+/*!	Tells the driver whether app_server reports every change to the front
+	buffer: it does unless an application draws to it itself. Serialized, so
+	that the last state set is the current one.
+*/
+void
+Desktop::_UpdateDamageReporting()
+{
+	BAutolock _(fDamageReportingLock);
+	bool complete = atomic_get(&fFrontBufferWriters) == 0
+		&& !IsDirectScreenLocked();
+	HWInterface()->SetDamageReporting(complete);
 }
 
 
@@ -2314,10 +2380,12 @@ Desktop::SetWindowHardwareOverlay3D(int32 clientToken, team_id team,
 		return B_BAD_VALUE;
 	}
 
-	// Sanitize client overlay flags: unprivileged apps may only register
-	// scanout-token overlays (never raw VRAM_VK handles or unknown bits).
-	uint32 safeFlags = VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN
-		| (flags & VENUS_KMS_OVERLAY_FMT_RGBA8888);
+	// Sanitize client layer flags: unprivileged apps may only pass approved
+	// external-buffer handle and pixel-format bits.
+	static const uint32 kOverlayFlagScanoutToken = (1U << 2);
+	static const uint32 kOverlayFlagFormatRGBA8888 = (1U << 3);
+	uint32 safeFlags = kOverlayFlagScanoutToken
+		| (flags & kOverlayFlagFormatRGBA8888);
 
 	window->SetHardwareOverlay3D(scanoutToken, srcWidth, srcHeight, safeFlags,
 		viewFrameInWindow);
@@ -2583,6 +2651,27 @@ Desktop::WindowShapesChanged()
 	// can't see that anything has changed.
 	BRegion dirty(fVirtualScreen.Frame());
 	fCompositor->Composite(dirty);
+}
+
+
+/*!	Rounded corners have been switched on or off. A rounded panel
+	(B_ROUNDED_WINDOW) has no frame while they are on, so the decorators lay
+	out their windows again before the shapes are updated.
+*/
+void
+Desktop::RoundedCornersChanged()
+{
+	AutoWriteLocker _(fWindowLock);
+
+	if (fCompositor.IsSet()) {
+		// FontsChanged() is what lays a decorator out again.
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			window->FontsChanged(NULL);
+		}
+	}
+
+	WindowShapesChanged();
 }
 
 
@@ -4346,6 +4435,46 @@ Desktop::ScreenChanged(Screen* screen)
 }
 
 
+/*!	A display was connected or disconnected. The screen gets what is stored
+	for the monitor connected now, as at boot: its mode and rotation, or the
+	preferred mode without rotation for a monitor that has nothing stored.
+*/
+void
+Desktop::DisplaysChanged(Screen* screen)
+{
+	AutoWriteLocker windowLocker(fWindowLock);
+
+	_SuspendDirectFrameBufferAccess();
+
+	// The rotation belongs to the screen, not to a workspace: it is stored in
+	// the first workspace only (see SetScreenRotation()).
+	monitor_info info;
+	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+	screen_configuration* stored = fWorkspaces[0].StoredScreenConfiguration()
+		.BestFit(screen->ID(), hasInfo ? &info : NULL);
+	int32 rotation = stored != NULL ? stored->rotation : 0;
+
+	if (screen->Rotation() != rotation) {
+		AutoWriteLocker screenLocker(fScreenLock);
+		screen->SetRotation(rotation);
+	}
+
+	// A new mode already went through _ScreenChanged(); otherwise the
+	// rotation or the panel state may still have changed, which the input
+	// server also needs to know (it ignores a dark panel's touch screen).
+	uint32 changedScreens = _SetCurrentWorkspaceConfiguration();
+	int32 index = 0;
+	while (index < fVirtualScreen.CountScreens()
+		&& fVirtualScreen.ScreenAt(index) != screen) {
+		index++;
+	}
+	if ((changedScreens & (1 << index)) == 0)
+		_ScreenChanged(screen);
+
+	_ResumeDirectFrameBufferAccess();
+}
+
+
 void
 Desktop::_ScreenChanged(Screen* screen)
 {
@@ -4357,7 +4486,8 @@ Desktop::_ScreenChanged(Screen* screen)
 
 	// update our cached screen region
 	fScreenRegion.Set(screen->Frame());
-	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation());
+	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation(),
+		screen->HWInterface()->InternalPanelOn());
 
 	BRegion background;
 	_RebuildClippingForAllWindows(background);
@@ -4425,7 +4555,10 @@ Desktop::_ActivateApp(team_id team)
 }
 
 
-void
+/*!	Returns a mask of the screens whose mode changed, by their index in the
+	virtual screen.
+*/
+uint32
 Desktop::_SetCurrentWorkspaceConfiguration()
 {
 	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
@@ -4450,10 +4583,12 @@ Desktop::_SetCurrentWorkspaceConfiguration()
 		fWorkspaces[fCurrentWorkspace].CurrentScreenConfiguration(),
 		&changedScreens);
 
-	for (int32 i = 0; changedScreens != 0; i++, changedScreens /= 2) {
-		if ((changedScreens & (1 << i)) != 0)
+	uint32 changed = changedScreens;
+	for (int32 i = 0; changed != 0; i++, changed /= 2) {
+		if ((changed & (1 << i)) != 0)
 			_ScreenChanged(fVirtualScreen.ScreenAt(i));
 	}
+	return changedScreens;
 }
 
 

@@ -821,6 +821,77 @@ VenusHWInterface::SetPageFlipping(bool enable)
 
 
 bool
+VenusHWInterface::SupportsCompositionLayers() const
+{
+	return SupportsHardware3DOverlays();
+}
+
+
+bool
+VenusHWInterface::HasActiveCompositionLayers() const
+{
+	BAutolock locker(fOverlayLock);
+	for (uint32 i = 0; i < VENUS_KMS_MAX_OVERLAYS; i++) {
+		if (fOverlayActive[i])
+			return true;
+	}
+	return false;
+}
+
+
+status_t
+VenusHWInterface::CommitLayers(const accelerant_layer* layers,
+	const team_id* ownerTeams, uint32 count, uint64* _sequence)
+{
+	(void)ownerTeams;
+	if (!SupportsCompositionLayers())
+		return B_NOT_SUPPORTED;
+
+	if (layers == NULL || count == 0) {
+		SyncHardware3DOverlays(NULL, 0);
+	} else {
+		HardwareOverlay3D converted[VENUS_KMS_MAX_OVERLAYS];
+		uint32 n = count < VENUS_KMS_MAX_OVERLAYS ? count
+			: VENUS_KMS_MAX_OVERLAYS;
+		uint32 outCount = 0;
+		for (uint32 i = 0; i < n; i++) {
+			if (layers[i].buffer == 0
+				|| layers[i].destination.right < layers[i].destination.left
+				|| layers[i].destination.bottom < layers[i].destination.top
+				|| layers[i].source.right < layers[i].source.left
+				|| layers[i].source.bottom < layers[i].source.top) {
+				continue;
+			}
+			HardwareOverlay3D& dst = converted[outCount++];
+			dst.imageId = (uint32)layers[i].buffer;
+			dst.dstX = layers[i].destination.left;
+			dst.dstY = layers[i].destination.top;
+			dst.dstW = (uint32)(layers[i].destination.right
+				- layers[i].destination.left) + 1;
+			dst.dstH = (uint32)(layers[i].destination.bottom
+				- layers[i].destination.top) + 1;
+			dst.srcW = (uint32)(layers[i].source.right
+				- layers[i].source.left) + 1;
+			dst.srcH = (uint32)(layers[i].source.bottom
+				- layers[i].source.top) + 1;
+			dst.zOrder = layers[i].z_order;
+			dst.flags = layers[i].flags;
+		}
+		SyncHardware3DOverlays(converted, outCount);
+	}
+
+	status_t status = B_OK;
+	if (LockParallelAccess()) {
+		status = _PresentDirtyRect(0, 0, 1, 1, false);
+		if (_sequence != NULL)
+			*_sequence = fFrameSeq;
+		UnlockParallelAccess();
+	}
+	return status;
+}
+
+
+bool
 VenusHWInterface::SupportsHardware3DOverlays() const
 {
 	return fRotation == 0 && fClient != NULL

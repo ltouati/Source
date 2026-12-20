@@ -12,6 +12,7 @@
 
 
 #include "HWInterface.h"
+#include "DisplayPowerState.h"
 
 #include <AutoDeleter.h>
 #include <image.h>
@@ -33,6 +34,10 @@ public:
 	virtual	status_t			SetMode(const display_mode& mode);
 	virtual	void				GetMode(display_mode* mode);
 	virtual	status_t			SetRotation(int32 degrees);
+	virtual	bool				InternalPanelOn() const
+									{ return fInternalPanelOn; }
+	virtual	bool				ModeSetPending() const
+									{ return fModeSetPending; }
 
 	virtual status_t			GetDeviceInfo(accelerant_device_info* info);
 
@@ -51,13 +56,27 @@ public:
 	virtual sem_id				RetraceSemaphore();
 	virtual status_t			WaitForRetrace(
 									bigtime_t timeout = B_INFINITE_TIMEOUT);
+	virtual status_t			GetPresentFeedback(
+									accelerant_present_feedback* feedback);
 
 	virtual status_t			SetDPMSMode(uint32 state);
 	virtual uint32				DPMSMode();
 	virtual uint32				DPMSCapabilities();
 
+	virtual status_t			Suspend();
+	virtual status_t			Resume();
+
 	virtual status_t			SetBrightness(float);
 	virtual status_t			GetBrightness(float*);
+
+	virtual status_t			GetColorCapabilities(
+									accelerant_color_capabilities* caps);
+	virtual status_t			SetGammaLUT(const uint16* red,
+									const uint16* green, const uint16* blue,
+									uint32 entries);
+	virtual status_t			SetColorTransform(const float* matrix);
+	virtual status_t			SetHDRMetadata(
+									const accelerant_hdr_metadata* metadata);
 
 	virtual status_t			GetAccelerantPath(BString& path);
 	virtual status_t			GetDriverPath(BString& path);
@@ -77,6 +96,22 @@ public:
 	virtual void				ConfigureOverlay(Overlay* overlay);
 	virtual void				HideOverlay(Overlay* overlay);
 
+	// composition layers
+	virtual status_t			GetLayerCapabilities(
+									accelerant_layer_capabilities* caps);
+	virtual status_t			ValidateLayerBuffer(
+									accelerant_buffer_handle buffer,
+									team_id ownerTeam);
+	virtual status_t			CommitLayers(const accelerant_layer* layers,
+									const team_id* ownerTeams, uint32 count,
+									uint64* _sequence = NULL);
+	virtual bool				SupportsCompositionLayers() const;
+	virtual bool				SupportsUnderlayLayers() const;
+	virtual bool				HasActiveCompositionLayers() const;
+	virtual status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
+									uint32 width, uint32 height,
+									color_space space);
+
 	// cursor handling
 	virtual	void				SetCursor(ServerCursor* cursor);
 	virtual	void				SetCursorVisible(bool visible);
@@ -90,11 +125,14 @@ public:
 	virtual	status_t			CopyBackToFront(const BRect& frame);
 	virtual	status_t			PresentRegion(const BRegion& region);
 	virtual	void				SetPageFlipping(bool enable);
+	virtual	void				SetDamageReporting(bool complete);
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
 
 	virtual	void				_DrawCursor(IntRect area) const;
+	virtual	void				_FrontBufferChanged(int32 left, int32 top,
+									int32 right, int32 bottom) const;
 
 private:
 			int					_OpenGraphicsDevice(int deviceNumber);
@@ -106,6 +144,8 @@ private:
 			status_t			_UpdateModeList();
 			status_t			_UpdateFrameBufferConfig();
 			status_t			_UpdateBackBuffer();
+			void				_SetHasBackBuffer(bool hasBackBuffer);
+			void				_ApplyDamageReportingLocked();
 			BRect				_DrawingBounds() const;
 			void				_RegionToRectParams(/*const*/ BRegion* region,
 									uint32* count) const;
@@ -121,6 +161,8 @@ private:
 			void				_StopHotplugWatcher();
 	static	status_t			_HotplugWatcherEntry(void* data);
 			status_t			_HotplugWatcher();
+
+	static	status_t			_DisplayThread(void* data);
 
 private:
 			int					fCardFD;
@@ -154,10 +196,34 @@ private:
 			dpms_mode			fAccDPMSMode;
 			set_dpms_mode		fAccSetDPMSMode;
 
+			// power hooks
+			accelerant_suspend	fAccSuspend;
+			accelerant_resume	fAccResume;
+			display_power_state	fPowerState;
+
 			// brightness hooks
 			set_brightness		fAccSetBrightness;
 			get_brightness		fAccGetBrightness;
 
+			// colour management hooks
+			accelerant_get_color_capabilities fAccGetColorCapabilities;
+			accelerant_set_gamma_lut fAccSetGammaLUT;
+			accelerant_set_color_transform fAccSetColorTransform;
+			accelerant_set_hdr_metadata fAccSetHDRMetadata;
+
+			// damage reporting hooks
+			accelerant_flush_region	fAccFlushRegion;
+			accelerant_set_damage_reporting fAccSetDamageReporting;
+			BLocker				fDamageReportingLock;
+			bool				fDamageReportingRequested;
+			bool				fHasBackBuffer;
+			accelerant_get_present_feedback fAccGetPresentFeedback;
+
+			update_connected_displays fAccUpdateConnectedDisplays;
+			thread_id			fDisplayThread;
+			sem_id				fDisplayQuitSem;
+			bool				fInternalPanelOn;
+			bool				fModeSetPending;
 			// overlay hooks
 			overlay_count				fAccOverlayCount;
 			overlay_supported_spaces	fAccOverlaySupportedSpaces;
@@ -168,6 +234,14 @@ private:
 			allocate_overlay			fAccAllocateOverlay;
 			release_overlay				fAccReleaseOverlay;
 			configure_overlay			fAccConfigureOverlay;
+
+			// composition layer hooks
+			accelerant_get_layer_capabilities fAccGetLayerCapabilities;
+			accelerant_validate_layer_buffer fAccValidateLayerBuffer;
+			accelerant_commit_layers	fAccCommitLayers;
+			accelerant_capture_frame	fAccCaptureFrame;
+			accelerant_layer_capabilities fLayerCaps;
+	mutable	int32						fCommittedLayerCount;
 
 			frame_buffer_config	fFrameBufferConfig;
 			int					fModeCount;

@@ -447,14 +447,17 @@ X86VMTranslationMapEPT::Protect(addr_t start, addr_t end, uint32 attributes,
 	TRACE("X86VMTranslationMapEPT::Protect(%#" B_PRIxADDR ", %#" B_PRIxADDR
 		", %#" B_PRIx32 ")\n", start, end, attributes);
 
-	uint64 newProtectionFlags = 0;
+	// vm_soft_fault() calls this when another vCPU has just mapped the same
+	// page, so the common case changes nothing and must not flush.
+	uint64 newProtectionFlags = EPT_PTE_PRESENT
+		| X86PagingMethodEPT::MemoryTypeToPageTableEntryFlags(memoryType);
 	if ((attributes & B_WRITE_AREA) != 0)
 		newProtectionFlags |= EPT_PTE_WRITABLE;
 	if ((attributes & B_EXECUTE_AREA) != 0)
 		newProtectionFlags |= EPT_PTE_EXECUTABLE;
 
-	uint64 newMemoryTypeFlags =
-		X86PagingMethodEPT::MemoryTypeToPageTableEntryFlags(memoryType);
+	const uint64 protectionMask = EPT_PTE_PRESENT | EPT_PTE_WRITABLE
+		| EPT_PTE_EXECUTABLE | EPT_PTE_MEMORY_TYPE_MASK;
 
 	ThreadCPUPinner pinner(thread_get_current_thread());
 
@@ -475,29 +478,29 @@ X86VMTranslationMapEPT::Protect(addr_t start, addr_t end, uint32 attributes,
 			if ((entry & EPT_PTE_PRESENT) == 0)
 				continue;
 
-			TRACE("X86VMTranslationMapEPT::Protect(): protect page %#"
-				B_PRIxADDR "\n", start);
-
-			// Update protection and memory type atomically while preserving
-			// the physical address, accessed, and dirty bits.
+			// Set the new protection atomically, keeping the accessed and
+			// dirty flags.
 			uint64 oldEntry;
 			uint64 newEntry;
+			bool changed = false;
 			while (true) {
-				newEntry = (entry & ~(EPT_PTE_PROTECTION_MASK
-						| EPT_PTE_MEMORY_TYPE_MASK))
-					| newProtectionFlags | newMemoryTypeFlags;
+				newEntry = (entry & ~protectionMask) | newProtectionFlags;
+				if (newEntry == entry)
+					break;
 				oldEntry = X86PagingMethodEPT::TestAndSetTableEntry(
 					&pageTable[index], newEntry, entry);
-				if (oldEntry == entry)
+				if (oldEntry == entry) {
+					changed = true;
 					break;
+				}
 				entry = oldEntry;
 				if ((entry & EPT_PTE_PRESENT) == 0)
 					break;
 			}
 
-			if ((oldEntry & EPT_PTE_PRESENT) != 0
-				&& ((oldEntry & EPT_PTE_ACCESSED) != 0
-					|| newEntry != oldEntry)) {
+			if (changed) {
+				// A changed entry may still be cached by a CPU running the
+				// guest.
 				InvalidatePage(start);
 			}
 		}

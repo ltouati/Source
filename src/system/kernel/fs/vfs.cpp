@@ -50,6 +50,7 @@
 #include <StackOrHeapArray.h>
 #include <syscalls.h>
 #include <syscall_restart.h>
+#include <team.h>
 #include <tracing.h>
 #include <usergroup.h>
 #include <util/atomic.h>
@@ -244,7 +245,10 @@ static recursive_lock sMountOpLock;
 	well as the busy, removed, unused flags, and the vnode's type can also be
 	write accessed when holding a read lock to sVnodeLock *and* having the vnode
 	locked. Write access to covered_by and covers requires to write lock
-	sVnodeLock.
+	sVnodeLock. The exception: a ref_count above 0 may be changed atomically
+	without either lock, as long as it does not drop to 0 that way (see
+	get_vnode() and dec_vnode_ref_count()). A write lock on sVnodeLock does
+	not keep it still, then; it only keeps it from reaching or leaving 0.
 
 	The thread trying to acquire the lock must not hold sMountLock.
 	You must not hold this lock when calling create_sem(), as this might call
@@ -743,7 +747,7 @@ get_mount(dev_t id, struct fs_mount** _mount)
 
 	struct vnode* rootNode = mount->root_vnode;
 	if (mount->unmounting || rootNode == NULL || rootNode->IsBusy()
-			|| rootNode->ref_count == 0) {
+			|| atomic_get(&rootNode->ref_count) == 0) {
 		// might have been called during a mount/unmount operation
 		return B_BUSY;
 	}
@@ -997,8 +1001,29 @@ free_vnode(struct vnode* vnode, bool reenter)
 	// if the vnode won't be deleted, in which case the changes
 	// will be discarded
 
-	if (!vnode->IsRemoved() && HAS_FS_CALL(vnode, fsync))
+	if (!vnode->IsRemoved() && HAS_FS_CALL(vnode, fsync)) {
+		// Writing back the cache can make the file system take references to
+		// the node (bfs_io() holds one per I/O request), which
+		// acquire_vnode() refuses for a node that has none. Lend it one
+		// meanwhile. With sVnodeLock write locked, no get_vnode() can be
+		// between its busy check and its increment, so nobody else gets a
+		// reference on top of the loan.
+		const bool lendReference = vnode->cache != NULL;
+		if (lendReference) {
+			rw_lock_write_lock(&sVnodeLock);
+			atomic_set(&vnode->ref_count, 1);
+			rw_lock_write_unlock(&sVnodeLock);
+		}
+
 		FS_CALL(vnode, fsync, false);
+
+		if (lendReference) {
+			// An I/O request can drop its reference only after the fsync()
+			// has seen it complete.
+			while (atomic_get(&vnode->ref_count) > 1)
+				snooze(1000);
+		}
+	}
 
 	// Note: If this vnode has a cache attached, there will still be two
 	// references to that cache at this point. The last one belongs to the vnode
@@ -1062,6 +1087,19 @@ free_vnode(struct vnode* vnode, bool reenter)
 static status_t
 dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 {
+	// As long as another reference remains, dropping ours changes nothing
+	// but the counter, so it needs neither lock. Only the last reference
+	// (1 -> 0) has to be dropped under them, like get_vnode() takes the
+	// first one (0 -> 1) under them.
+	int32 refCount = atomic_get(&vnode->ref_count);
+	while (refCount > 1) {
+		const int32 previous = atomic_test_and_set(&vnode->ref_count,
+			refCount - 1, refCount);
+		if (previous == refCount)
+			return B_OK;
+		refCount = previous;
+	}
+
 	ReadLocker locker(sVnodeLock);
 	// Not AutoLocker(vnode): its NULL check makes GCC warn about a NULL vnode
 	// in the atomic_add() below when KDEBUG is off.
@@ -7980,7 +8018,7 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 			// check the vnode's ref count -- subtract additional references for
 			// covering
-			int32 refCount = vnode->ref_count;
+			int32 refCount = atomic_get(&vnode->ref_count);
 			if (vnode->covers != NULL)
 				refCount--;
 			if (vnode->covered_by != NULL)
@@ -8043,7 +8081,7 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				// from the chain.
 				coveredNode->covered_by = coveringNode;
 				coveringNode->covers = coveredNode;
-				vnode->ref_count -= 2;
+				atomic_add(&vnode->ref_count, -2);
 
 				vnode->covered_by = NULL;
 				vnode->covers = NULL;
@@ -8053,28 +8091,28 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				// We only have a covered vnode. Remove its link to us.
 				coveredNode->covered_by = NULL;
 				coveredNode->SetCovered(false);
-				vnode->ref_count--;
+				atomic_add(&vnode->ref_count, -1);
 
 				// If the other node is an external vnode, we keep its link
 				// link around so we can put the reference later on. Otherwise
 				// we get rid of it right now.
 				if (coveredNode->mount == mount) {
 					vnode->covers = NULL;
-					coveredNode->ref_count--;
+					atomic_add(&coveredNode->ref_count, -1);
 				}
 			}
 		} else if (Vnode* coveringNode = vnode->covered_by) {
 			// We only have a covering vnode. Remove its link to us.
 			coveringNode->covers = NULL;
 			coveringNode->SetCovering(false);
-			vnode->ref_count--;
+			atomic_add(&vnode->ref_count, -1);
 
 			// If the other node is an external vnode, we keep its link
 			// link around so we can put the reference later on. Otherwise
 			// we get rid of it right now.
 			if (coveringNode->mount == mount) {
 				vnode->covered_by = NULL;
-				coveringNode->ref_count--;
+				atomic_add(&coveringNode->ref_count, -1);
 			}
 		}
 
@@ -8484,6 +8522,9 @@ _kern_get_next_fd_info(team_id teamID, uint32* _cookie, fd_info* info,
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
+
+	if (!team_is_visible(team))
+		return B_BAD_TEAM_ID;
 
 	// now that we have a team reference, its I/O context won't go away
 	const io_context* context = team->io_context;
@@ -9033,7 +9074,7 @@ _user_mount(const char* userPath, const char* userDevice,
 	const char* userFileSystem, uint32 flags, const char* userArgs,
 	size_t argsLength)
 {
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	char fileSystem[B_FILE_NAME_LENGTH];
@@ -9104,7 +9145,7 @@ _user_mount(const char* userPath, const char* userDevice,
 status_t
 _user_unmount(const char* userPath, uint32 flags)
 {
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	if (!IS_USER_ADDRESS(userPath))
@@ -9150,6 +9191,9 @@ _user_read_fs_info(dev_t device, struct fs_info* userInfo)
 status_t
 _user_write_fs_info(dev_t device, const struct fs_info* userInfo, int mask)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	struct fs_info info;
 
 	if (userInfo == NULL)
@@ -9614,10 +9658,12 @@ _user_read_link(int fd, const char* userPath, char* userBuffer,
 		status_t status = user_copy_name(path, userPath, B_PATH_NAME_LENGTH);
 		if (status != B_OK)
 			return status;
-
-		if (bufferSize > B_PATH_NAME_LENGTH)
-			bufferSize = B_PATH_NAME_LENGTH;
 	}
+
+	// The file system writes into our kernel buffer, so the size must never
+	// exceed it, no matter how the symlink is specified.
+	if (bufferSize > linkBuffer.BufferSize())
+		bufferSize = linkBuffer.BufferSize();
 
 	size_t newBufferSize = bufferSize;
 	status_t status = common_read_link(fd, userPath ? path : NULL, buffer,
@@ -10180,6 +10226,9 @@ status_t
 _user_create_index(dev_t device, const char* userName, uint32 type,
 	uint32 flags)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	char name[B_FILE_NAME_LENGTH];
 
 	if (!IS_USER_ADDRESS(userName))
@@ -10218,6 +10267,9 @@ _user_read_index_stat(dev_t device, const char* userName, struct stat* userStat)
 status_t
 _user_remove_index(dev_t device, const char* userName)
 {
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+
 	char name[B_FILE_NAME_LENGTH];
 
 	if (!IS_USER_ADDRESS(userName))
@@ -10287,8 +10339,8 @@ _user_setcwd(int fd, const char* userPath)
 status_t
 _user_change_root(const char* userPath)
 {
-	// only root is allowed to chroot()
-	if (geteuid() != 0)
+	// only root is allowed to chroot(), and not from within a jail
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	// alloc path buffer

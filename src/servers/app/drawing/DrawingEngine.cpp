@@ -1372,15 +1372,18 @@ DrawingEngine::DumpToBitmap()
 
 
 status_t
-DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
+DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds,
+	bool preferBackBuffer)
 {
 	ASSERT_EXCLUSIVE_LOCKED();
 
-	// Prefer the cached DrawingBuffer (back buffer) when double-buffered or
-	// rotated: it holds the same composited/drawn contents in system RAM
-	// instead of uncached write-combining VRAM, avoiding ~100x slower reads.
+	// When rotated, the front buffer is turned while the drawing buffer has
+	// the contents the right way round. When double-buffered and no client
+	// writes directly to the front buffer (BWindowScreen or non-composited
+	// BDirectWindow), prefer the cached system-RAM DrawingBuffer over uncached
+	// write-combining VRAM to avoid stalling app_server during reads.
 	RenderingBuffer* buffer = (fGraphicsCard->Rotation() != 0
-			|| fGraphicsCard->IsDoubleBuffered())
+			|| (preferBackBuffer && fGraphicsCard->IsDoubleBuffered()))
 		? fGraphicsCard->DrawingBuffer() : fGraphicsCard->FrontBuffer();
 	if (buffer == NULL)
 		return B_ERROR;
@@ -1389,10 +1392,33 @@ DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
 	bounds = bounds & clip;
 	AutoFloatingOverlaysHider _(fGraphicsCard, bounds);
 
-	status_t result = bitmap->ImportBits(buffer->Bits(), buffer->BitsLength(),
-		buffer->BytesPerRow(), buffer->ColorSpace(),
-		bounds.LeftTop(), BPoint(0, 0),
-		bounds.IntegerWidth() + 1, bounds.IntegerHeight() + 1);
+	status_t result = B_ERROR;
+	if (fGraphicsCard->HasActiveCompositionLayers()
+		&& fGraphicsCard->Rotation() == 0) {
+		uint32 fullW = buffer->Width();
+		uint32 fullH = buffer->Height();
+		if (fullW > 0 && fullH > 0 && fullW <= 7680 && fullH <= 4320) {
+			uint32 fullRowBytes = fullW * 4U;
+			size_t totalBytes = (size_t)fullRowBytes * (size_t)fullH;
+			uint8* captured = new(std::nothrow) uint8[totalBytes];
+			if (captured != NULL) {
+				if (fGraphicsCard->CaptureFrame(captured, fullRowBytes, fullW,
+						fullH, B_RGB32) == B_OK) {
+					result = bitmap->ImportBits(captured, totalBytes,
+						fullRowBytes, B_RGB32, bounds.LeftTop(), BPoint(0, 0),
+						bounds.IntegerWidth() + 1, bounds.IntegerHeight() + 1);
+				}
+				delete[] captured;
+			}
+		}
+	}
+
+	if (result != B_OK) {
+		result = bitmap->ImportBits(buffer->Bits(), buffer->BitsLength(),
+			buffer->BytesPerRow(), buffer->ColorSpace(),
+			bounds.LeftTop(), BPoint(0, 0),
+			bounds.IntegerWidth() + 1, bounds.IntegerHeight() + 1);
+	}
 
 	if (drawCursor) {
 		ServerCursorReference cursorRef = fGraphicsCard->Cursor();
