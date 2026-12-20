@@ -2344,7 +2344,7 @@ debug_get_next_demangled_argument(uint32* _cookie, const char* symbol,
 struct arch_debug_registers*
 debug_get_debug_registers(int32 cpu)
 {
-	if (cpu < 0 || cpu > smp_get_num_cpus())
+	if (cpu < 0 || cpu >= smp_get_num_cpus())
 		return NULL;
 
 	return &sDebugRegisters[cpu];
@@ -2443,6 +2443,10 @@ _user_debug_output(const char* userString)
 	if (!IS_USER_ADDRESS(userString))
 		return;
 
+	const bool sanitizeEscape = (geteuid() != 0 || team_current_is_jailed());
+	const int32 kMaxUserDebugBytes = 4096;
+	int32 totalWritten = 0;
+
 	char string[512];
 	int32 length;
 	int32 toWrite;
@@ -2451,9 +2455,20 @@ _user_debug_output(const char* userString)
 		if (length <= 0)
 			break;
 		toWrite = std::min(length, (int32)sizeof(string) - 1);
+		if (toWrite > kMaxUserDebugBytes - totalWritten)
+			toWrite = kMaxUserDebugBytes - totalWritten;
+		if (toWrite <= 0)
+			break;
+		if (sanitizeEscape) {
+			for (int32 i = 0; i < toWrite; i++) {
+				if ((uint8)string[i] == 0x1b)
+					string[i] = '?';
+			}
+		}
 		debug_puts(string, toWrite);
+		totalWritten += toWrite;
 		userString += toWrite;
-	} while (length > toWrite);
+	} while (length > toWrite && totalWritten < kMaxUserDebugBytes);
 }
 
 

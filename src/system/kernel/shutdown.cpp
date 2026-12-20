@@ -117,6 +117,7 @@ system_shutdown(bool reboot)
 	team_info info;
 
 	gKernelShutdown = true;
+	memory_write_barrier();
 	
 	// Now shutdown all system services!
 	// TODO: Once we are sure we can shutdown the system on all hardware

@@ -608,8 +608,6 @@ nvmm_amdvi_get_info(struct nvmm_ioc_iommu_info *info)
 	for (uint32_t i = 0; i < AMDVI_IVRS_MAX_IVHD; i++) {
 		if (!sUnits[i].present)
 			continue;
-		if (!sUnits[i].faulted)
-			amdvi_drain_events(&sUnits[i]);
 		if (sUnits[i].translation_enabled)
 			info->enabled = 1U;
 	}
@@ -894,6 +892,7 @@ nvmm_amdvi_detach_device(struct nvmm_amdvi_domain *dom, uint16_t segment,
 		mutex_unlock(&sAmdviLock);
 		return EIO;
 	}
+	amdvi_drain_events(u);
 
 	// Revoke and confirm the VM context before publishing host passthrough.
 	uint16_t orig_devid = amdvi_make_devid(bus, dev, func);

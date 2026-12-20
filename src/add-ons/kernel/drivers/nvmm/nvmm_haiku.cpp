@@ -64,9 +64,21 @@ x86_get_cpuid2(uint32_t eax, uint32_t ecx, cpuid_desc_t *descriptors)
 }
 
 
+static uint8 sHostFpuState[SMP_MAX_CPUS][512] __attribute__((aligned(64)));
+static uint64 sHostDbRegs[SMP_MAX_CPUS][6];
+
+
 extern "C" int
 haiku_get_xsave_mask()
 {
+	cpuid_info info;
+	if (get_current_cpuid(&info, 1, 0) != B_OK)
+		return 0;
+	if ((info.regs.ecx & IA32_FEATURE_EXT_OSXSAVE) == 0)
+		return 0;
+	if ((x86_get_cr4() & CR4_OSXSAVE) == 0)
+		return 0;
+
 	// NVMM doesn't support any registers beyond SSE (yet).
 	return IA32_XCR0_X87 | IA32_XCR0_SSE;
 }
@@ -75,26 +87,18 @@ haiku_get_xsave_mask()
 extern "C" void
 haiku_curthread_save_fpu()
 {
-#if KDEBUG
-	uint32 sseControl;
-	asm volatile("stmxcsr %0" : "=m" (sseControl));
-	if ((sseControl & ~0x3F) != 0x1F80) {
-		cpu_status status = disable_interrupts();
-		dprintf("nvmm: curthread_save_fpu: non-default MXCSR\n");
-		restore_interrupts(status);
-	}
-#endif
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	asm volatile("fxsaveq %0" : "=m" (sHostFpuState[cpu][0]) :: "memory");
 }
 
 
 extern "C" void
 haiku_curthread_restore_fpu()
 {
-	// Haiku allows FPU usage in the kernel, so saving/restoring the overall
-	// FPU state isn't needed. However, on x86, MXCSR is callee-saved, so we
-	// have to reset it when "restoring" state.
-	uint32 sseControl = 0x1F80;
-	asm volatile("ldmxcsr %0" : : "m" (sseControl));
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	asm volatile("fxrstorq %0" :: "m" (sHostFpuState[cpu][0]) : "memory");
 }
 
 
@@ -357,9 +361,31 @@ os_mtx_lock(os_mtx_t *lock)
 
 
 extern "C" void
+x86_curthread_save_dbregs()
+{
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	sHostDbRegs[cpu][0] = x86_get_dr0();
+	sHostDbRegs[cpu][1] = x86_get_dr1();
+	sHostDbRegs[cpu][2] = x86_get_dr2();
+	sHostDbRegs[cpu][3] = x86_get_dr3();
+	sHostDbRegs[cpu][4] = x86_get_dr6();
+	sHostDbRegs[cpu][5] = x86_get_dr7();
+}
+
+
+extern "C" void
 x86_curthread_restore_dbregs()
 {
-	// TODO: If necessary, restore kernel debug registers from arch_team_debug_info
+	int32 cpu = smp_get_current_cpu();
+	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
+	x86_set_dr7(0);
+	x86_set_dr0(sHostDbRegs[cpu][0]);
+	x86_set_dr1(sHostDbRegs[cpu][1]);
+	x86_set_dr2(sHostDbRegs[cpu][2]);
+	x86_set_dr3(sHostDbRegs[cpu][3]);
+	x86_set_dr6(sHostDbRegs[cpu][4]);
+	x86_set_dr7(sHostDbRegs[cpu][5]);
 }
 
 
@@ -954,11 +980,39 @@ os_vmspace_unpin_pages(void **pages, size_t page_count)
 }
 
 
+extern "C" bool
+os_vmspace_verify_gpa_backing(os_vmspace_t *vm, gpaddr_t gpa, size_t size,
+	os_vmobj_t *vmobj, size_t expected_off)
+{
+	if (vm == NULL || vm->address_space == NULL || vmobj == NULL
+		|| vmobj->cache == NULL || size == 0 || gpa + size < gpa)
+		return false;
+
+	VMAddressSpace *space = vm->address_space;
+	space->ReadLock();
+	VMArea *area = space->LookupArea(gpa);
+	bool ok = false;
+	if (area != NULL
+		&& area->cache == vmobj->cache
+		&& area->cache_type != CACHE_TYPE_DEVICE
+		&& gpa >= area->Base()
+		&& (gpa - area->Base()) <= area->Size()
+		&& size <= area->Size() - (gpa - area->Base())
+		&& (uint64)area->cache_offset + (gpa - area->Base())
+			== (uint64)vmobj->cache->virtual_base + expected_off) {
+		ok = true;
+	}
+	space->ReadUnlock();
+	return ok;
+}
+
+
 extern "C" int
 os_vmspace_pin_pages(os_vmspace_t *vm, gpaddr_t gpa, size_t size,
 	bool write_ok, void ***pages_out, paddr_t **hpas_out, size_t *count_out)
 {
 	if (vm == NULL || vm->address_space == NULL || size == 0 ||
+	    gpa + size < gpa ||
 	    (gpa % B_PAGE_SIZE) != 0 || (size % B_PAGE_SIZE) != 0)
 		return EINVAL;
 

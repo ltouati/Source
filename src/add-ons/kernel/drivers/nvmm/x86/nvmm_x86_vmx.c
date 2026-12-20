@@ -1754,7 +1754,13 @@ vmx_exit_rdtscp(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	uint8_t cpl;
 
 	cr4 = vmx_vmread(VMCS_GUEST_CR4);
-	cpl = (uint8_t)(vmx_vmread(VMCS_GUEST_CS_SELECTOR) & 3ULL);
+	if ((vmx_vmread(VMCS_GUEST_CR0) & CR0_PE) == 0) {
+		cpl = 0;
+	} else if ((vmx_vmread(VMCS_GUEST_RFLAGS) & (1ULL << 17)) != 0) {
+		cpl = 3;
+	} else {
+		cpl = (uint8_t)((vmx_vmread(VMCS_GUEST_SS_ACCESS_RIGHTS) >> 5) & 3ULL);
+	}
 	if (!nvmm_rdtscp_allowed((cr4 & CR4_TSD) != 0, cpl)) {
 		vmx_inject_gp(vcpu);
 		exit->reason = NVMM_VCPU_EXIT_NONE;
@@ -1996,7 +2002,16 @@ vmx_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.io.in = (qual & VMX_QUAL_IO_IN) != 0;
 	exit->u.io.port = __SHIFTOUT(qual, VMX_QUAL_IO_PORT);
 
-	if (!(qual & (VMX_QUAL_IO_STR | VMX_QUAL_IO_REP))) {
+	if (__SHIFTOUT(qual, VMX_QUAL_IO_SIZE) == IO_SIZE_32) {
+		exit->u.io.operand_size = 4;
+	} else if (__SHIFTOUT(qual, VMX_QUAL_IO_SIZE) == IO_SIZE_16) {
+		exit->u.io.operand_size = 2;
+	} else if (__SHIFTOUT(qual, VMX_QUAL_IO_SIZE) == IO_SIZE_8) {
+		exit->u.io.operand_size = 1;
+	}
+
+	if (!(qual & (VMX_QUAL_IO_STR | VMX_QUAL_IO_REP)) &&
+	    exit->u.io.operand_size == 1) {
 		struct vmx_cpudata *cpudata = vcpu->cpudata;
 		uint8_t val;
 		int handled = 0;
@@ -2032,14 +2047,6 @@ vmx_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		exit->u.io.address_size = 4;
 	} else if (__SHIFTOUT(info, VMX_INFO_IO_ADRSIZE) == IO_ADRSIZE_16) {
 		exit->u.io.address_size = 2;
-	}
-
-	if (__SHIFTOUT(qual, VMX_QUAL_IO_SIZE) == IO_SIZE_32) {
-		exit->u.io.operand_size = 4;
-	} else if (__SHIFTOUT(qual, VMX_QUAL_IO_SIZE) == IO_SIZE_16) {
-		exit->u.io.operand_size = 2;
-	} else if (__SHIFTOUT(qual, VMX_QUAL_IO_SIZE) == IO_SIZE_8) {
-		exit->u.io.operand_size = 1;
 	}
 
 	exit->u.io.rep = (qual & VMX_QUAL_IO_REP) != 0;

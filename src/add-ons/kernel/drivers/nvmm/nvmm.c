@@ -79,6 +79,15 @@ nvmm_machine_alloc(struct nvmm_owner *owner, struct nvmm_machine **ret)
 {
 	struct nvmm_machine *mach;
 	size_t i;
+	unsigned int owned = 0;
+
+	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
+		if (__atomic_load_n(&machines[i].present, __ATOMIC_ACQUIRE) &&
+		    __atomic_load_n(&machines[i].owner, __ATOMIC_ACQUIRE) == owner)
+			owned++;
+	}
+	if (owned >= 32U)
+		return ENOBUFS;
 
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		mach = &machines[i];
@@ -522,6 +531,9 @@ nvmm_vcpu_create(struct nvmm_owner *owner, struct nvmm_ioc_vcpu_create *args)
 	/* Allocate and attach vLAPIC */
 	error = nvmm_vlapic_create(mach, vcpu);
 	if (error) {
+		os_vmobj_unmap(os_curproc_map, (vaddr_t)args->comm,
+		    (vaddr_t)args->comm + NVMM_COMM_PAGE_SIZE, false);
+		args->comm = NULL;
 		nvmm_vcpu_free(mach, vcpu);
 		nvmm_vcpu_put(vcpu);
 		goto out;
@@ -530,6 +542,9 @@ nvmm_vcpu_create(struct nvmm_owner *owner, struct nvmm_ioc_vcpu_create *args)
 	error = (*nvmm_impl->vcpu_create)(mach, vcpu);
 	if (error) {
 		nvmm_vlapic_destroy(mach, vcpu);
+		os_vmobj_unmap(os_curproc_map, (vaddr_t)args->comm,
+		    (vaddr_t)args->comm + NVMM_COMM_PAGE_SIZE, false);
+		args->comm = NULL;
 		nvmm_vcpu_free(mach, vcpu);
 		nvmm_vcpu_put(vcpu);
 		goto out;
@@ -999,7 +1014,8 @@ nvmm_gpa_map(struct nvmm_owner *owner, struct nvmm_ioc_gpa_map *args)
 		goto out;
 	}
 
-	if (nvmm_pt_gpa_is_pinned(mach, gpa, args->size)) {
+	if (nvmm_pt_gpa_is_pinned(mach, gpa, args->size) ||
+	    nvmm_pt_gpa_is_mmio(mach, gpa, args->size)) {
 		error = EBUSY;
 		goto out;
 	}
@@ -1057,7 +1073,8 @@ nvmm_gpa_unmap(struct nvmm_owner *owner, struct nvmm_ioc_gpa_unmap *args)
 		error = EINVAL;
 		goto out;
 	}
-	if (nvmm_pt_gpa_is_pinned(mach, gpa, args->size)) {
+	if (nvmm_pt_gpa_is_pinned(mach, gpa, args->size) ||
+	    nvmm_pt_gpa_is_mmio(mach, gpa, args->size)) {
 		error = EBUSY;
 		goto out;
 	}
@@ -1285,6 +1302,10 @@ nvmm_vlapic_msi_ioctl(struct nvmm_owner *owner,
 static int
 nvmm_iommu_info_ioctl(struct nvmm_ioc_iommu_info *args)
 {
+#ifdef __HAIKU__
+	if (!haiku_is_privileged())
+		return EPERM;
+#endif
 	nvmm_vtd_get_info(args);
 	return 0;
 }
@@ -1485,10 +1506,13 @@ nvmm_shutdown_quiesce(void)
 #ifdef __HAIKU__
 	size_t i;
 
+	nvmm_pt_begin_shutdown();
+
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		struct nvmm_machine *mach = &machines[i];
 		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE)
-		    || rw_lock_read_lock_with_timeout(&mach->lock, B_RELATIVE_TIMEOUT, 0) != B_OK) {
+		    || rw_lock_read_lock_with_timeout(&mach->lock,
+		        B_RELATIVE_TIMEOUT, 200000) != B_OK) {
 			continue;
 		}
 		if (mach->present)

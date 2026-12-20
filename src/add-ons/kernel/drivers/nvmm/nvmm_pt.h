@@ -83,10 +83,13 @@ void os_vmspace_unmap_mmio(os_vmspace_t *vm, gpaddr_t gpa, size_t size);
 int os_vmspace_pin_pages(os_vmspace_t *vm, gpaddr_t gpa, size_t size,
 	bool write_ok, void ***pages_out, paddr_t **hpas_out, size_t *count_out);
 void os_vmspace_unpin_pages(void **pages, size_t page_count);
+bool os_vmspace_verify_gpa_backing(os_vmspace_t *vm, gpaddr_t gpa, size_t size,
+	os_vmobj_t *vmobj, size_t expected_off);
 
 /* VFIO-lite PCIe passthrough hooks (nvmm_vfio.cpp) */
 void nvmm_pt_machine_init(struct nvmm_machine *mach);
 int nvmm_pt_machine_destroy(struct nvmm_machine *mach);
+void nvmm_pt_begin_shutdown(void);
 void nvmm_pt_machine_quiesce(struct nvmm_machine *mach);
 bool nvmm_pt_machine_is_quarantined(struct nvmm_machine *mach);
 bool nvmm_pt_dma_uncertain(void);
@@ -94,6 +97,7 @@ int os_nvmm_hold_driver(void);
 void os_nvmm_release_driver(int fd);
 bool nvmm_pt_hva_is_pinned(struct nvmm_machine *mach, uintptr_t hva, size_t size);
 bool nvmm_pt_gpa_is_pinned(struct nvmm_machine *mach, gpaddr_t gpa, size_t size);
+bool nvmm_pt_gpa_is_mmio(struct nvmm_machine *mach, gpaddr_t gpa, size_t size);
 
 int nvmm_pt_pci_check(const struct nvmm_ioc_pci_check *args);
 int nvmm_pt_pci_attach(struct nvmm_machine *mach,

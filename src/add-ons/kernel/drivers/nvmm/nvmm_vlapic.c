@@ -28,8 +28,8 @@
 #include "nvmm_irqchip.h"
 #include "nvmm_ioctl.h"
 
-/* Floor host LAPIC timer period at 10 us to prevent guest timer storms. */
-#define NVMM_VLAPIC_MIN_PERIOD_US	10
+/* Floor host LAPIC timer period at 300 us (~3.3 kHz) to prevent timer storms. */
+#define NVMM_VLAPIC_MIN_PERIOD_US	300
 
 static uint32_t
 nvmm_vlapic_read_reg32(const struct nvmm_vlapic *vlapic, uint32_t offset)
@@ -682,6 +682,16 @@ nvmm_vlapic_handle_mmio(struct nvmm_cpu *vcpu, gpaddr_t gpa, bool is_write,
 		break;
 
 	default:
+		if (is_write) {
+			/* Reject writes to architectural read-only APIC registers (SEC-57). */
+			if (offset == 0x00A0U /* PPR */
+				|| (offset >= VLAPIC_ISR_BASE && offset <= VLAPIC_ISR_BASE + 0x70U)
+				|| (offset >= VLAPIC_TMR_BASE && offset <= VLAPIC_TMR_BASE + 0x70U)
+				|| (offset >= VLAPIC_IRR_BASE && offset <= VLAPIC_IRR_BASE + 0x70U)
+				|| offset >= VLAPIC_SIZE) {
+				break;
+			}
+		}
 		os_spinlock_lock(&vlapic->lock, st);
 		if (is_write) {
 			nvmm_vlapic_write_reg32(vlapic, (uint32_t)offset, val);

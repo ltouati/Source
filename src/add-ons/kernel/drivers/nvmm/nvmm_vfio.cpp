@@ -123,6 +123,7 @@ struct nvmm_pt_mmio_map {
 	gpaddr_t gpa;
 	paddr_t hpa;
 	size_t size;
+	uint32_t memtype;
 };
 
 struct nvmm_pt_pinned_range {
@@ -148,6 +149,7 @@ struct nvmm_pt_state {
 // A fault can affect more than one requester on a shared unit. Do not admit
 // new PCI or DMA-map work after an unconfirmed transition on this boot.
 static bool sDmaUncertain;
+static bool sShuttingDown;
 // Once activated, unit-global tables (including host passthrough contexts)
 // stay live even after the last VM is destroyed. Hold the driver until reset.
 static int sUnitDriverFd = -1;
@@ -157,6 +159,20 @@ static mutex sKdlFbLock = MUTEX_INITIALIZER("nvmm_kdl_fb");
 static struct nvmm_pt_device *sKdlFbOwner = NULL;
 
 static void nvmm_pt_kdl_fb_release_locked(struct nvmm_pt_device *device);
+
+
+extern "C" void
+nvmm_pt_begin_shutdown(void)
+{
+	__atomic_store_n(&sShuttingDown, true, __ATOMIC_RELEASE);
+}
+
+
+static inline bool
+nvmm_pt_is_shutting_down(void)
+{
+	return __atomic_load_n(&sShuttingDown, __ATOMIC_ACQUIRE) || gKernelShutdown;
+}
 
 
 extern "C" bool
@@ -576,12 +592,15 @@ nvmm_pt_kdl_fb_release_locked(struct nvmm_pt_device *device)
 	if (device == NULL)
 		return;
 	/*
-	 * Restore/clear frame_buffer_console BEFORE deleting our WC kernel areas
-	 * so sConsole.frame_buffer can never dangle if KDL triggers concurrently.
-	 * Only clear if this device is the current global owner.
+	 * Stop on-screen debug output and restore/clear frame_buffer_console
+	 * BEFORE deleting our WC kernel areas so sConsole.frame_buffer can
+	 * never dangle if another CPU is inside console_put_glyph() (SEC-38).
 	 */
+	if (device->kdl_fb_active)
+		debug_stop_screen_debug_output();
 	mutex_lock(&sKdlFbLock);
 	if (sKdlFbOwner == device) {
+		debug_stop_screen_debug_output();
 		(void)frame_buffer_update(0, 0, 0, 0, 0);
 		sKdlFbOwner = NULL;
 	}
@@ -739,10 +758,13 @@ extern "C" void
 nvmm_pt_machine_quiesce(struct nvmm_machine *mach)
 {
 	// The caller holds the machine read lock, which protects pt's lifetime.
-	// If a passthrough operation is pending, leave its translation armed.
+	// Use a bounded lock wait (200 ms) so an active ioctl finishes before
+	// we quiesce hardware DMA (SEC-39).
 	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
-	if (pt == NULL || mutex_trylock(&pt->lock) != B_OK)
+	if (pt == NULL
+		|| mutex_lock_with_timeout(&pt->lock, B_RELATIVE_TIMEOUT, 200000) != B_OK) {
 		return;
+	}
 
 	pci_module_info *pci = NULL;
 	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK) {
@@ -751,7 +773,12 @@ nvmm_pt_machine_quiesce(struct nvmm_machine *mach)
 			if (!device->present)
 				continue;
 			nvmm_pt_kdl_fb_release_locked(device);
+			if (device->is_intel_igd) {
+				(void)nvmm_pt_quiesce_igd_display(pci, device->bus,
+					device->dev, device->func, device->bars);
+			}
 			(void)nvmm_pt_mask_dma(pci, device);
+			(void)nvmm_pt_wait_for_dma(device, pci);
 			if (device->msi_configured || device->msix_configured)
 				(void)nvmm_pt_disable_msi(pci, device);
 		}
@@ -808,6 +835,29 @@ nvmm_pt_gpa_is_pinned(struct nvmm_machine *mach, gpaddr_t gpa, size_t size)
 	}
 	mutex_unlock(&pt->lock);
 	return pinned;
+}
+
+
+extern "C" bool
+nvmm_pt_gpa_is_mmio(struct nvmm_machine *mach, gpaddr_t gpa, size_t size)
+{
+	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
+	if (pt == NULL || size == 0 || gpa + size < gpa)
+		return false;
+
+	bool overlaps = false;
+	mutex_lock(&pt->lock);
+	for (uint32_t i = 0; i < NVMM_PT_MAX_MMIO_MAPS; i++) {
+		if (!pt->mmio_maps[i].present)
+			continue;
+		if (nvmm_pt_ranges_overlap(gpa, size,
+			pt->mmio_maps[i].gpa, pt->mmio_maps[i].size)) {
+			overlaps = true;
+			break;
+		}
+	}
+	mutex_unlock(&pt->lock);
+	return overlaps;
 }
 
 
@@ -1146,6 +1196,11 @@ nvmm_pt_pci_attach(struct nvmm_machine *mach, struct nvmm_ioc_pci_attach *args)
 	}
 
 	mutex_lock(&pt->lock);
+	if (nvmm_pt_is_shutting_down()) {
+		mutex_unlock(&pt->lock);
+		put_module(B_PCI_MODULE_NAME);
+		return ESHUTDOWN;
+	}
 	if (pt->quarantined || nvmm_pt_dma_uncertain()) {
 		mutex_unlock(&pt->lock);
 		put_module(B_PCI_MODULE_NAME);
@@ -1353,6 +1408,11 @@ nvmm_pt_pci_config(struct nvmm_machine *mach, struct nvmm_ioc_pci_config *args)
 	}
 
 	if (args->write) {
+		if (nvmm_pt_is_shutting_down()) {
+			mutex_unlock(&pt->lock);
+			put_module(B_PCI_MODULE_NAME);
+			return ESHUTDOWN;
+		}
 		/*
 		 * Only 16-bit PCI Command (0x04) writes reach here, and we sanitize
 		 * the bits so Memory Space / Bus Master can be toggled while INTx
@@ -1391,6 +1451,11 @@ nvmm_pt_pci_reset(struct nvmm_machine *mach, struct nvmm_ioc_pci_reset *args)
 		return ENODEV;
 
 	mutex_lock(&pt->lock);
+	if (nvmm_pt_is_shutting_down()) {
+		mutex_unlock(&pt->lock);
+		put_module(B_PCI_MODULE_NAME);
+		return ESHUTDOWN;
+	}
 	struct nvmm_pt_device *ptd = nvmm_pt_find_device_locked(pt, args->pt_handle);
 	if (ptd == NULL) {
 		mutex_unlock(&pt->lock);
@@ -1399,6 +1464,13 @@ nvmm_pt_pci_reset(struct nvmm_machine *mach, struct nvmm_ioc_pci_reset *args)
 	}
 
 	nvmm_pt_kdl_fb_release_locked(ptd);
+	int unmap_err = nvmm_pt_unmap_msi_locked(pci, ptd);
+	if (unmap_err != 0) {
+		nvmm_pt_quarantine_locked(mach, pt, pci, unmap_err);
+		mutex_unlock(&pt->lock);
+		put_module(B_PCI_MODULE_NAME);
+		return unmap_err;
+	}
 	nvmm_pt_do_flr(pci, ptd->bus, ptd->dev, ptd->func,
 		ptd->has_flr, ptd->pcie_cap_off,
 		ptd->has_af_flr, ptd->af_cap_off);
@@ -1425,6 +1497,11 @@ nvmm_pt_pci_msi_map(struct nvmm_machine *mach, struct nvmm_ioc_pci_msi_map *args
 		return ENODEV;
 
 	mutex_lock(&pt->lock);
+	if (nvmm_pt_is_shutting_down()) {
+		mutex_unlock(&pt->lock);
+		put_module(B_PCI_MODULE_NAME);
+		return ESHUTDOWN;
+	}
 	struct nvmm_pt_device *ptd = nvmm_pt_find_device_locked(pt, args->pt_handle);
 	if (ptd == NULL) {
 		mutex_unlock(&pt->lock);
@@ -1432,11 +1509,11 @@ nvmm_pt_pci_msi_map(struct nvmm_machine *mach, struct nvmm_ioc_pci_msi_map *args
 		return ENOENT;
 	}
 
+	bool newly_configured = false;
+	uint32_t startVec = ptd->msi_start_vector;
+	uint32_t reqVec = ptd->msi_vector_count;
 	if (!ptd->msi_configured && !ptd->msix_configured) {
-		uint32_t startVec = 0;
-		uint32_t maxVec = args->use_msix
-			? pci->get_msix_count(ptd->bus, ptd->dev, ptd->func)
-			: pci->get_msi_count(ptd->bus, ptd->dev, ptd->func);
+		uint32_t maxVec = pci->get_msi_count(ptd->bus, ptd->dev, ptd->func);
 		if (maxVec == 0) {
 			mutex_unlock(&pt->lock);
 			put_module(B_PCI_MODULE_NAME);
@@ -1445,43 +1522,35 @@ nvmm_pt_pci_msi_map(struct nvmm_machine *mach, struct nvmm_ioc_pci_msi_map *args
 		/*
 		 * For legacy MSI, allocate a single vector matching the guest's
 		 * 1-vector MSI capability (vector_index == 0) so the device never
-		 * fires unserviced secondary vectors.
+		 * fires unserviced secondary vectors. Validate vector_index BEFORE
+		 * touching hardware MSI state (SEC-40).
 		 */
-		uint32_t reqVec = args->use_msix ? maxVec : 1U;
-		if (reqVec > NVMM_PT_MAX_MSI_VECTORS)
-			reqVec = NVMM_PT_MAX_MSI_VECTORS;
+		reqVec = 1U;
+		if (args->vector_index >= reqVec) {
+			mutex_unlock(&pt->lock);
+			put_module(B_PCI_MODULE_NAME);
+			return EINVAL;
+		}
 
-		status_t st = args->use_msix
-			? pci->configure_msix(ptd->bus, ptd->dev, ptd->func, reqVec, &startVec)
-			: pci->configure_msi(ptd->bus, ptd->dev, ptd->func, reqVec, &startVec);
+		status_t st = pci->configure_msi(ptd->bus, ptd->dev, ptd->func,
+			reqVec, &startVec);
 		if (st != B_OK) {
 			mutex_unlock(&pt->lock);
 			put_module(B_PCI_MODULE_NAME);
 			return EIO;
 		}
-		st = args->use_msix
-			? pci->enable_msix(ptd->bus, ptd->dev, ptd->func)
-			: pci->enable_msi(ptd->bus, ptd->dev, ptd->func);
-		if (st != B_OK) {
-			(void)pci->unconfigure_msi(ptd->bus, ptd->dev, ptd->func);
+		newly_configured = true;
+	} else {
+		if (ptd->msix_configured) {
 			mutex_unlock(&pt->lock);
 			put_module(B_PCI_MODULE_NAME);
-			return EIO;
+			return EBUSY;
 		}
-		ptd->msi_start_vector = startVec;
-		ptd->msi_vector_count = reqVec;
-		ptd->msi_configured = !args->use_msix;
-		ptd->msix_configured = (args->use_msix != 0);
-	} else if ((args->use_msix != 0) != ptd->msix_configured) {
-		mutex_unlock(&pt->lock);
-		put_module(B_PCI_MODULE_NAME);
-		return EBUSY;
-	}
-
-	if (args->vector_index >= ptd->msi_vector_count) {
-		mutex_unlock(&pt->lock);
-		put_module(B_PCI_MODULE_NAME);
-		return EINVAL;
+		if (args->vector_index >= ptd->msi_vector_count) {
+			mutex_unlock(&pt->lock);
+			put_module(B_PCI_MODULE_NAME);
+			return EINVAL;
+		}
 	}
 
 	struct nvmm_pt_msi_entry *ent = &ptd->msi_entries[args->vector_index];
@@ -1491,18 +1560,42 @@ nvmm_pt_pci_msi_map(struct nvmm_machine *mach, struct nvmm_ioc_pci_msi_map *args
 	__atomic_store_n(&ent->guest_msi_data, args->guest_msi_data, __ATOMIC_RELAXED);
 	__atomic_store_n(&ent->seq, s + 2U, __ATOMIC_RELEASE);
 
+	bool installed_now = false;
 	if (!ent->active) {
 		ent->mach = mach;
-		ent->host_vector = ptd->msi_start_vector + args->vector_index;
+		ent->host_vector = startVec + args->vector_index;
 		__atomic_store_n(&ent->active, true, __ATOMIC_RELEASE);
 		status_t st = install_io_interrupt_handler((long)ent->host_vector,
 			nvmm_pt_msi_isr, ent, 0);
 		if (st != B_OK) {
 			__atomic_store_n(&ent->active, false, __ATOMIC_RELEASE);
+			if (newly_configured)
+				(void)pci->unconfigure_msi(ptd->bus, ptd->dev, ptd->func);
 			mutex_unlock(&pt->lock);
 			put_module(B_PCI_MODULE_NAME);
 			return EIO;
 		}
+		installed_now = true;
+	}
+
+	if (newly_configured) {
+		/* Enable hardware MSI only AFTER the ISR is installed (SEC-40). */
+		status_t st = pci->enable_msi(ptd->bus, ptd->dev, ptd->func);
+		if (st != B_OK) {
+			if (installed_now) {
+				__atomic_store_n(&ent->active, false, __ATOMIC_RELEASE);
+				(void)remove_io_interrupt_handler((long)ent->host_vector,
+					nvmm_pt_msi_isr, ent);
+			}
+			(void)pci->unconfigure_msi(ptd->bus, ptd->dev, ptd->func);
+			mutex_unlock(&pt->lock);
+			put_module(B_PCI_MODULE_NAME);
+			return EIO;
+		}
+		ptd->msi_start_vector = startVec;
+		ptd->msi_vector_count = reqVec;
+		ptd->msi_configured = true;
+		ptd->msix_configured = false;
 	}
 
 	mutex_unlock(&pt->lock);
@@ -1586,6 +1679,21 @@ nvmm_pt_gpa_map_mmio(struct nvmm_machine *mach,
 	uint32_t memtype = (args->memtype == NVMM_MMIO_WC && is_prefetch)
 		? NVMM_MMIO_WC : NVMM_MMIO_UC;
 
+	/* SECURITY (SEC-38): prevent UC EPT vs WC host KDL KVA PAT aliasing. */
+	if (memtype != NVMM_MMIO_WC) {
+		for (uint32_t i = 0; i < NVMM_PT_KDL_FB_SLOTS; i++) {
+			const struct nvmm_pt_kdl_fb_slot *ks = &ptd->kdl_slots[i];
+			if (!ks->valid || ks->bar_index >= 6U)
+				continue;
+			uint64_t ks_hpa = ptd->bars[ks->bar_index].hpa + ks->bar_offset;
+			if (nvmm_pt_ranges_overlap(args->hpa, args->size,
+				ks_hpa, ks->map_size)) {
+				mutex_unlock(&pt->lock);
+				return EBUSY;
+			}
+		}
+	}
+
 	/*
 	 * Reject GPA overlap against existing MMIO mappings or pinned DMA ranges.
 	 * os_vmspace_map_mmio() also refuses to overwrite any existing GPA area
@@ -1629,6 +1737,7 @@ nvmm_pt_gpa_map_mmio(struct nvmm_machine *mach,
 		slot->gpa = args->gpa;
 		slot->hpa = (paddr_t)args->hpa;
 		slot->size = (size_t)args->size;
+		slot->memtype = memtype;
 	}
 
 	mutex_unlock(&pt->lock);
@@ -1674,13 +1783,18 @@ nvmm_pt_iommu_map(struct nvmm_machine *mach, struct nvmm_ioc_iommu_map *args)
 	    args->gpa + args->size < args->gpa ||
 	    args->gpa + args->size > mach->gpa_end)
 		return EINVAL;
+	if ((args->flags & ~0x03U) != 0 || args->reserved != 0)
+		return EINVAL;
 
-	/* SECURITY: HVA must be strictly in user space and owned by mach->hmap[] */
+	/* SECURITY: HVA must be strictly in user space and owned by mach->hmap[],
+	 * and args->gpa must actually be backed by that exact hmap vmobj+offset
+	 * (SEC-37: prevents decoy HVA bypassing nvmm_pt_hva_is_pinned). */
 	if (!IS_USER_ADDRESS(args->hva) ||
 	    !IS_USER_ADDRESS(args->hva + args->size - 1))
 		return EPERM;
 
-	bool in_hmap = false;
+	os_vmobj_t *hmap_vmobj = NULL;
+	size_t hmap_off = 0;
 	for (uint32_t i = 0; i < NVMM_MAX_HMAPPINGS; i++) {
 		if (!mach->hmap[i].present)
 			continue;
@@ -1689,17 +1803,33 @@ nvmm_pt_iommu_map(struct nvmm_machine *mach, struct nvmm_ioc_iommu_map *args)
 		if (args->hva >= h_start &&
 		    (args->hva - h_start) <= h_size &&
 		    args->size <= h_size - (args->hva - h_start)) {
-			in_hmap = true;
+			hmap_vmobj = mach->hmap[i].vmobj;
+			hmap_off = args->hva - h_start;
 			break;
 		}
 	}
-	if (!in_hmap)
+	if (hmap_vmobj == NULL)
 		return EPERM;
+	if (!os_vmspace_verify_gpa_backing(mach->vm, args->gpa, args->size,
+		hmap_vmobj, hmap_off))
+		return EINVAL;
 
 	mutex_lock(&pt->lock);
+	if (nvmm_pt_is_shutting_down()) {
+		mutex_unlock(&pt->lock);
+		return ESHUTDOWN;
+	}
 	if (pt->quarantined || nvmm_pt_dma_uncertain()) {
 		mutex_unlock(&pt->lock);
 		return EIO;
+	}
+	for (uint32_t i = 0; i < NVMM_PT_MAX_MMIO_MAPS; i++) {
+		if (pt->mmio_maps[i].present
+			&& nvmm_pt_ranges_overlap(args->gpa, args->size,
+				pt->mmio_maps[i].gpa, pt->mmio_maps[i].size)) {
+			mutex_unlock(&pt->lock);
+			return EBUSY;
+		}
 	}
 	int hold_error = nvmm_pt_hold_driver_locked(pt);
 	if (hold_error != 0) {
@@ -1904,6 +2034,19 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 		return EINVAL;
 	}
 
+	/* SECURITY (SEC-38): enforce PAT consistency — reject mapping a WC host
+	 * KDL framebuffer over physical BAR pages mapped as UC in guest EPT. */
+	uint64_t kdl_hpa = bar->hpa + args->bar_offset;
+	for (uint32_t i = 0; i < NVMM_PT_MAX_MMIO_MAPS; i++) {
+		const struct nvmm_pt_mmio_map *mm = &pt->mmio_maps[i];
+		if (!mm->present || mm->memtype == NVMM_MMIO_WC)
+			continue;
+		if (nvmm_pt_ranges_overlap(kdl_hpa, map_size, mm->hpa, mm->size)) {
+			mutex_unlock(&pt->lock);
+			return EINVAL;
+		}
+	}
+
 	/* Check global KDL console ownership before allocating or switching. */
 	mutex_lock(&sKdlFbLock);
 	if (sKdlFbOwner != NULL && sKdlFbOwner != device) {
@@ -2005,6 +2148,8 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 		slot->map_size = map_size;
 		kva = new_kva;
 	} else {
+		/* Drain any on-screen debug output before switching console FB (SEC-38). */
+		debug_stop_screen_debug_output();
 		mutex_lock(&sKdlFbLock);
 		if (sKdlFbOwner != NULL && sKdlFbOwner != device) {
 			mutex_unlock(&sKdlFbLock);

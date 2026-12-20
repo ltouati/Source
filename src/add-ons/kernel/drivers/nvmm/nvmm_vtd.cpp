@@ -750,8 +750,6 @@ nvmm_vtd_get_info(struct nvmm_ioc_iommu_info *info)
 	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
 		if (!sUnits[i].present)
 			continue;
-		if (!sUnits[i].faulted)
-			vtd_log_unit_faults(&sUnits[i]);
 		if (sUnits[i].translation_enabled)
 			info->enabled = 1U;
 		if (info->agaw_bits == 0)
@@ -1128,6 +1126,7 @@ nvmm_vtd_detach_device(struct nvmm_vtd_domain *dom, uint16_t segment,
 		mutex_unlock(&sVtdLock);
 		return EIO;
 	}
+	vtd_log_unit_faults(u);
 	uint8_t devfn = vtd_make_devfn(dev, func);
 	uint16_t sid = vtd_make_bdf(bus, dev, func);
 

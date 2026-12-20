@@ -26,8 +26,8 @@
 #include "nvmm_ioctl.h"
 #include "nvmm_irqchip.h"
 
-/* Floor host timer period at 100 us (10 kHz) to prevent timer-storm DoS. */
-#define NVMM_VPIT_MIN_PERIOD_US		100
+/* Floor host timer period at 500 us (2 kHz) to prevent timer-storm DoS. */
+#define NVMM_VPIT_MIN_PERIOD_US		500
 
 static int32
 nvmm_vpit_timer_hook(timer *t)
@@ -199,7 +199,7 @@ nvmm_vpit_create(struct nvmm_machine *mach)
 		goto fail_sem;
 
 	vpit->thread = spawn_kernel_thread(nvmm_vpit_worker,
-	    "nvmm_vpit_worker", B_URGENT_DISPLAY_PRIORITY, vpit);
+	    "nvmm_vpit_worker", B_NORMAL_PRIORITY, vpit);
 	if (vpit->thread < 0)
 		goto fail_thread;
 

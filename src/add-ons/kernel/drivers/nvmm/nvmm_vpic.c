@@ -142,7 +142,7 @@ nvmm_vpic_ioctl(struct nvmm_machine *mach, unsigned long cmd, void *data)
 {
 	struct nvmm_ioc_pic_ctrl *args = data;
 
-	if (cmd != NVMM_IOC_PIC_CTRL || args == NULL)
+	if (cmd != NVMM_IOC_PIC_CTRL || args == NULL || args->port > 0xFFFFU)
 		return EINVAL;
 
 	return nvmm_vpic_handle_io(mach, (uint16_t)args->port, !args->write,

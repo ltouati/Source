@@ -1330,7 +1330,16 @@ svm_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.io.in = (info & SVM_EXIT_IO_IN) != 0;
 	exit->u.io.port = __SHIFTOUT(info, SVM_EXIT_IO_PORT);
 
-	if (!(info & (SVM_EXIT_IO_STR | SVM_EXIT_IO_REP))) {
+	if (info & SVM_EXIT_IO_SZ32) {
+		exit->u.io.operand_size = 4;
+	} else if (info & SVM_EXIT_IO_SZ16) {
+		exit->u.io.operand_size = 2;
+	} else if (info & SVM_EXIT_IO_SZ8) {
+		exit->u.io.operand_size = 1;
+	}
+
+	if (!(info & (SVM_EXIT_IO_STR | SVM_EXIT_IO_REP)) &&
+	    exit->u.io.operand_size == 1) {
 		uint8_t val;
 		int handled = 0;
 		uint64_t rax = cpudata->vmcb->state.rax;
@@ -1374,14 +1383,6 @@ svm_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		exit->u.io.address_size = 4;
 	} else if (info & SVM_EXIT_IO_A16) {
 		exit->u.io.address_size = 2;
-	}
-
-	if (info & SVM_EXIT_IO_SZ32) {
-		exit->u.io.operand_size = 4;
-	} else if (info & SVM_EXIT_IO_SZ16) {
-		exit->u.io.operand_size = 2;
-	} else if (info & SVM_EXIT_IO_SZ8) {
-		exit->u.io.operand_size = 1;
 	}
 
 	exit->u.io.rep = (info & SVM_EXIT_IO_REP) != 0;

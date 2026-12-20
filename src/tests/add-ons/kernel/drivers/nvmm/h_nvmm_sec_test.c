@@ -481,49 +481,53 @@ test_sec_03(struct run_opts *opts)
 
 	struct nvmm_ioc_pci_attach att;
 	memset(&att, 0, sizeof(att));
-	if (nvmm_pci_attach(&mach, 0, opts->msix_bdf.bus, opts->msix_bdf.dev,
-			opts->msix_bdf.func, &att) != 0) {
-		int e = errno;
-		nvmm_machine_destroy(&mach);
-		char msg[256];
-		snprintf(msg, sizeof(msg),
-			"nvmm_pci_attach(%02x:%02x.%u) failed errno=%d (%s)",
-			opts->msix_bdf.bus, opts->msix_bdf.dev, opts->msix_bdf.func,
-			e, strerror(e));
-		emit_result(opts, "SEC-03", SEC_NOT_REPRODUCED, msg);
-		return;
+	struct pci_bdf target_bdf = opts->msix_bdf;
+	int att_rc = nvmm_pci_attach(&mach, 0, target_bdf.bus, target_bdf.dev,
+		target_bdf.func, &att);
+	int att_err = (att_rc < 0) ? errno : 0;
+	if (att_rc != 0) {
+		/* Non-display MSI-X device may be blocked by SEC-13 (EPERM) or bound
+		 * by a host driver (EBUSY). Fall back to disp_bdf so we still verify
+		 * use_msix rejection (and MSI-X table BAR exclusion if display has MSI-X). */
+		target_bdf = opts->disp_bdf;
+		memset(&att, 0, sizeof(att));
+		if (nvmm_pci_attach(&mach, 0, target_bdf.bus, target_bdf.dev,
+				target_bdf.func, &att) != 0) {
+			nvmm_machine_destroy(&mach);
+			char msg[256];
+			snprintf(msg, sizeof(msg),
+				"nvmm_pci_attach(%02x:%02x.%u) failed errno=%d (%s)",
+				opts->msix_bdf.bus, opts->msix_bdf.dev, opts->msix_bdf.func,
+				att_err, strerror(att_err));
+			emit_result(opts, "SEC-03", SEC_NOT_REPRODUCED, msg);
+			return;
+		}
 	}
 
 	uint8_t msix_cap = 0;
-	if (!find_pci_cap(&mach, att.pt_handle, 0x11 /* PCI_cap_id_msix */, &msix_cap)) {
-		nvmm_pci_detach(&mach, att.pt_handle);
-		nvmm_machine_destroy(&mach);
-		char msg[256];
-		snprintf(msg, sizeof(msg),
-			"device %02x:%02x.%u (vid=0x%04x did=0x%04x msix_count=%u) has no MSI-X cap",
-			opts->msix_bdf.bus, opts->msix_bdf.dev, opts->msix_bdf.func,
-			att.vendor_id, att.device_id, att.msix_count);
-		emit_result(opts, "SEC-03", SEC_NOT_REPRODUCED, msg);
-		return;
-	}
-
-	uint32_t tbl_reg = 0;
-	(void)nvmm_pci_config_read(&mach, att.pt_handle, (uint16_t)(msix_cap + 4),
-		4, &tbl_reg);
-	uint32_t bir = tbl_reg & 0x7U;
-	uint32_t tbl_off = tbl_reg & ~0x7U;
-	uint64_t bar_hpa = (bir < 6) ? att.bars[bir].hpa : 0;
-	uint64_t bar_size = (bir < 6) ? att.bars[bir].size : 0;
-	uint64_t tbl_page_hpa = bar_hpa + (tbl_off & ~0xFFFULL);
-	uint64_t test_gpa = 0x50000000ULL;
-
+	bool has_msix = find_pci_cap(&mach, att.pt_handle, 0x11 /* PCI_cap_id_msix */,
+		&msix_cap);
+	uint32_t bir = 0, tbl_off = 0;
+	uint64_t tbl_page_hpa = 0;
 	int mmio_rc = -1, mmio_err = 0;
-	if (bar_hpa != 0 && (tbl_off & ~0xFFFULL) + PAGE_SIZE_4K <= bar_size) {
-		mmio_rc = nvmm_gpa_map_mmio(&mach, att.pt_handle, test_gpa,
-			tbl_page_hpa, PAGE_SIZE_4K, NVMM_MMIO_UC);
-		mmio_err = (mmio_rc < 0) ? errno : 0;
-		if (mmio_rc == 0)
-			(void)nvmm_gpa_unmap_mmio(&mach, test_gpa, PAGE_SIZE_4K);
+	if (has_msix) {
+		uint32_t tbl_reg = 0;
+		(void)nvmm_pci_config_read(&mach, att.pt_handle, (uint16_t)(msix_cap + 4),
+			4, &tbl_reg);
+		bir = tbl_reg & 0x7U;
+		tbl_off = tbl_reg & ~0x7U;
+		uint64_t bar_hpa = (bir < 6) ? att.bars[bir].hpa : 0;
+		uint64_t bar_size = (bir < 6) ? att.bars[bir].size : 0;
+		tbl_page_hpa = bar_hpa + (tbl_off & ~0xFFFULL);
+		uint64_t test_gpa = 0x50000000ULL;
+
+		if (bar_hpa != 0 && (tbl_off & ~0xFFFULL) + PAGE_SIZE_4K <= bar_size) {
+			mmio_rc = nvmm_gpa_map_mmio(&mach, att.pt_handle, test_gpa,
+				tbl_page_hpa, PAGE_SIZE_4K, NVMM_MMIO_UC);
+			mmio_err = (mmio_rc < 0) ? errno : 0;
+			if (mmio_rc == 0)
+				(void)nvmm_gpa_unmap_mmio(&mach, test_gpa, PAGE_SIZE_4K);
+		}
 	}
 
 	int msix_map_rc = nvmm_pci_msi_map(&mach, att.pt_handle, 0, true,
@@ -539,11 +543,11 @@ test_sec_03(struct run_opts *opts)
 	snprintf(detail, sizeof(detail),
 		"bdf=%02x:%02x.%u vid=0x%04x did=0x%04x msix_cnt=%u cap=0x%02x "
 		"bir=%u tbl_off=0x%x tbl_hpa=0x%llx map_msix_bar_page_rc=%d(errno=%d) "
-		"msi_map_use_msix_rc=%d(errno=%d)",
-		opts->msix_bdf.bus, opts->msix_bdf.dev, opts->msix_bdf.func,
+		"msi_map_use_msix_rc=%d(errno=%d) orig_att_err=%d",
+		target_bdf.bus, target_bdf.dev, target_bdf.func,
 		att.vendor_id, att.device_id, att.msix_count, msix_cap,
 		bir, tbl_off, (unsigned long long)tbl_page_hpa,
-		mmio_rc, mmio_err, msix_map_rc, msix_map_err);
+		mmio_rc, mmio_err, msix_map_rc, msix_map_err, att_err);
 
 	if (mmio_rc == 0 || msix_map_rc == 0)
 		emit_result(opts, "SEC-03", SEC_REPRODUCED, detail);
@@ -1205,10 +1209,18 @@ test_sec_37(struct run_opts *opts)
 	struct nvmm_ioc_pci_attach att;
 	memset(&att, 0, sizeof(att));
 	att.machid = mc.machid;
-	att.bus = opts->hda_bdf.bus;
-	att.dev = opts->hda_bdf.dev;
-	att.func = opts->hda_bdf.func;
-	if (ioctl(fd, NVMM_IOC_PCI_ATTACH, &att) == 0) {
+	att.bus = opts->disp_bdf.bus;
+	att.dev = opts->disp_bdf.dev;
+	att.func = opts->disp_bdf.func;
+	if (ioctl(fd, NVMM_IOC_PCI_ATTACH, &att) != 0) {
+		memset(&att, 0, sizeof(att));
+		att.machid = mc.machid;
+		att.bus = opts->hda_bdf.bus;
+		att.dev = opts->hda_bdf.dev;
+		att.func = opts->hda_bdf.func;
+		(void)ioctl(fd, NVMM_IOC_PCI_ATTACH, &att);
+	}
+	if (att.pt_handle != 0) {
 		uint64_t bar0_hpa = att.bars[0].hpa;
 		if (bar0_hpa != 0 && att.bars[0].size >= PAGE_SIZE_4K) {
 			struct nvmm_ioc_gpa_map_mmio mm;
@@ -1463,9 +1475,16 @@ test_sec_39(struct run_opts *opts)
 	struct nvmm_machine mach;
 	struct nvmm_ioc_pci_attach att;
 	memset(&att, 0, sizeof(att));
-	if (nvmm_machine_create(&mach) != 0
-		|| nvmm_pci_attach(&mach, 0, opts->hda_bdf.bus, opts->hda_bdf.dev,
+	if (nvmm_machine_create(&mach) != 0) {
+		emit_result(opts, "SEC-39", SEC_NOT_REPRODUCED,
+			"VM create failed");
+		return;
+	}
+	if (nvmm_pci_attach(&mach, 0, opts->disp_bdf.bus, opts->disp_bdf.dev,
+			opts->disp_bdf.func, &att) != 0
+		&& nvmm_pci_attach(&mach, 0, opts->hda_bdf.bus, opts->hda_bdf.dev,
 			opts->hda_bdf.func, &att) != 0) {
+		nvmm_machine_destroy(&mach);
 		emit_result(opts, "SEC-39", SEC_NOT_REPRODUCED,
 			"VM/PCI attach failed");
 		return;
@@ -1831,14 +1850,22 @@ test_sec_42(struct run_opts *opts)
 	/* Warm-up run resolves PLT for nvmm_vcpu_run() and faults GPA 0x1000 */
 	(void)nvmm_vcpu_run(&mach, &vcpu);
 
-	/* Save original host FCW/MXCSR, then set distinct callee-saved host FCW & MXCSR */
-	uint16_t orig_fcw = 0, host_fcw = 0x0B7FU /* round-up */, after_fcw = 0;
-	uint32_t orig_mxcsr = 0, host_mxcsr = 0x3F80U /* round-down */, after_mxcsr = 0;
+	/* Save original host FCW/MXCSR, then measure what a baseline non-NVMM
+	 * syscall preserves (on AVX-512 CPUs, Haiku's _xrstor_initial syscall
+	 * exit resets FCW/MXCSR on every syscall independently of NVMM). */
+	uint16_t orig_fcw = 0, host_fcw = 0x0B7FU /* round-up */, base_fcw = 0, after_fcw = 0;
+	uint32_t orig_mxcsr = 0, host_mxcsr = 0x3F80U /* round-down */, base_mxcsr = 0, after_mxcsr = 0;
 	uint64_t host_xmm7[2] = { 0xAAAABBBBCCCCDDDDULL, 0x5555666677778888ULL };
 	uint64_t after_xmm7[2] = { 0, 0 };
 
 	__asm__ __volatile__("fnstcw %0" : "=m"(orig_fcw));
 	__asm__ __volatile__("stmxcsr %0" : "=m"(orig_mxcsr));
+	__asm__ __volatile__("fldcw %0" : : "m"(host_fcw));
+	__asm__ __volatile__("ldmxcsr %0" : : "m"(host_mxcsr));
+	(void)ioctl(-1, 0, NULL);
+	__asm__ __volatile__("fnstcw %0" : "=m"(base_fcw));
+	__asm__ __volatile__("stmxcsr %0" : "=m"(base_mxcsr));
+
 	__asm__ __volatile__("fldcw %0" : : "m"(host_fcw));
 	__asm__ __volatile__("ldmxcsr %0" : : "m"(host_mxcsr));
 	__asm__ __volatile__("movdqu %0, %%xmm7" : : "m"(host_xmm7) : "xmm7");
@@ -1859,16 +1886,18 @@ test_sec_42(struct run_opts *opts)
 	(void)nvmm_machine_destroy(&mach);
 	munmap(code, PAGE_SIZE_4K);
 
-	bool fcw_clobbered = (after_fcw != host_fcw);
-	bool mxcsr_clobbered = ((after_mxcsr & ~0x3FU) != host_mxcsr);
+	uint16_t expect_fcw = base_fcw;
+	uint32_t expect_mxcsr = (base_mxcsr & ~0x3FU);
+	bool fcw_clobbered = (after_fcw != expect_fcw);
+	bool mxcsr_clobbered = ((after_mxcsr & ~0x3FU) != expect_mxcsr);
 	bool xmm_leaked = (after_xmm7[0] == guest_secret_lo
 		&& after_xmm7[1] == guest_secret_hi);
 
 	char detail[384];
 	snprintf(detail, sizeof(detail),
-		"vcpu_run_rc=%d fcw(set=0x%04x,after=0x%04x,guest=0x0f7f) "
-		"mxcsr(set=0x%04x,after=0x%04x) xmm7_guest_secret_leaked=%d(0x%016llx)",
-		run_rc, host_fcw, after_fcw, host_mxcsr, after_mxcsr,
+		"vcpu_run_rc=%d fcw(set=0x%04x,base=0x%04x,after=0x%04x,guest=0x0f7f) "
+		"mxcsr(set=0x%04x,base=0x%04x,after=0x%04x) xmm7_guest_secret_leaked=%d(0x%016llx)",
+		run_rc, host_fcw, base_fcw, after_fcw, host_mxcsr, base_mxcsr, after_mxcsr,
 		(int)xmm_leaked, (unsigned long long)after_xmm7[0]);
 
 	if (run_rc == 0 && (fcw_clobbered || mxcsr_clobbered || xmm_leaked))
