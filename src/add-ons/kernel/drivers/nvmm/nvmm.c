@@ -243,7 +243,6 @@ nvmm_machine_create(struct nvmm_owner *owner,
 		error = ENOMEM;
 		goto fail_comm;
 	}
-
 	/* Allocate IRQ chips */
 	mach->vioapic = nvmm_vioapic_create(mach);
 	if (mach->vioapic == NULL) {
@@ -263,13 +262,18 @@ nvmm_machine_create(struct nvmm_owner *owner,
 		goto fail_vpit;
 	}
 
-	(*nvmm_impl->machine_create)(mach);
+	error = (*nvmm_impl->machine_create)(mach);
+	if (error != 0)
+		goto fail_impl;
 
 	args->machid = mach->machid;
 	nvmm_machine_put(mach);
 
 	return 0;
 
+fail_impl:
+	nvmm_vpit_destroy(mach->vpit);
+	mach->vpit = NULL;
 fail_vpit:
 	nvmm_vpic_destroy(mach->vpic);
 	mach->vpic = NULL;
@@ -618,6 +622,9 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 {
 	os_vmspace_t *vm = mach->vm;
 	int ret;
+
+	memset(exit, 0, sizeof(*exit));
+	exit->reason = NVMM_VCPU_EXIT_NONE;
 
 	while (1) {
 		/* Got a signal? Or pending resched? Leave. */
