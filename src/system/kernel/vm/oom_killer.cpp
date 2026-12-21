@@ -20,12 +20,14 @@
 
 
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <KernelExport.h>
 #include <block_cache.h>
 #include <driver_settings.h>
 
+#include <cpu.h>
 #include <fs/KPath.h>
 #include <low_resource_manager.h>
 #include <oom_killer_defs.h>
@@ -33,6 +35,7 @@
 #include <team.h>
 #include <thread.h>
 #include <util/AutoLock.h>
+#include <util/ThreadAutoLock.h>
 #include <vm/vm.h>
 #include <vm/vm_page.h>
 #include <vm/vm_priv.h>
@@ -60,10 +63,53 @@ static const bigtime_t kSettleTime = 2000000;
 // A victim stuck in an uninterruptible wait is given up on after this.
 static const bigtime_t kVictimDeadline = 10000000;
 
+// Thrashing: with swap, a team whose threads fault in parallel can keep the
+// system paging for many minutes. Memory can still be committed, and pages
+// come often enough that no wait reaches kPageStallLimit, but user threads
+// spend their time queued in page faults while the CPUs idle. Measured in
+// windows of kThrashWindow while memory is low; kThrashWindows of them in a
+// row that each show all of this mean thrashing:
+// - free and cached pages stayed below a few times the page daemon's target
+//   (kThrashFreeFactor);
+// - user threads spent at least as long in page faults as the window
+//   lasted (one waits all the time, on average), and kThrashWaitFactor
+//   times as long as the CPUs ran anything;
+// - a user page fault took kThrashFaultTime on average: threads queue for
+//   pages instead of getting them.
+// A heavy build keeps the CPUs busy and a file copy doesn't fault. A
+// program that streams through more memory than there is waits all the
+// time, but each fault is served quickly.
+static const bigtime_t kThrashWindow = 10000000;
+static const int32 kThrashWindows = 3;
+static const int32 kThrashFreeFactor = 4;
+static const int32 kThrashWaitFactor = 4;
+static const bigtime_t kThrashFaultTime = 10000;
+
+//#define TRACE_THRASH
+#ifdef TRACE_THRASH
+#	define TT(x...) dprintf("oom_killer: " x)
+#else
+#	define TT(x...) do {} while (false)
+#endif
+
+static bool sThrashDetection = true;
+static bigtime_t sThrashWindowStart = 0;
+static int64 sThrashWindowFaults;
+static bigtime_t sThrashWindowWait;
+static bigtime_t sThrashWindowBusy;
+static bool sThrashWindowFreeLow;
+static int32 sThrashingWindows = 0;
+	// windows in a row that thrashed
+
 static team_id sLastVictim = -1;
 static bigtime_t sReclaimUntil = 0;
 	// until when teams waiting for memory may expect the victim's back
-static team_id sGivenUpVictim = -1;
+// Teams that didn't die in time; a few, so that two stuck teams aren't
+// killed by turns while nothing comes back. Team IDs aren't reused soon.
+static const int32 kGivenUpVictims = 8;
+static team_id sGivenUpVictims[kGivenUpVictims] = {
+	-1, -1, -1, -1, -1, -1, -1, -1 };
+static int32 sNextGivenUpVictim = 0;
 static bigtime_t sVictimDeadline = 0;
 static bigtime_t sSettledTime = 0;
 
@@ -73,6 +119,17 @@ is_protected(Team* team)
 {
 	return team == team_get_kernel_team()
 		|| (atomic_get(&team->flags) & TEAM_FLAG_OOM_PROTECTED) != 0;
+}
+
+
+static bool
+given_up_on(team_id team)
+{
+	for (int32 i = 0; i < kGivenUpVictims; i++) {
+		if (sGivenUpVictims[i] == team)
+			return true;
+	}
+	return false;
 }
 
 
@@ -171,6 +228,22 @@ static oom_killer_notification sNotification;
 static sem_id sNotifySem = -1;
 
 
+static bool
+port_is_trusted(port_id port)
+{
+	port_info info;
+	if (port < 0 || get_port_info(port, &info) != B_OK)
+		return false;
+	Team* owner = Team::Get(info.team);
+	if (owner == NULL)
+		return false;
+	const bool trusted = is_protected(owner)
+		&& strcmp(info.name, OOM_KILLER_PORT_NAME) == 0;
+	owner->ReleaseReference();
+	return trusted;
+}
+
+
 /*!	Tells notification_server about kills. A thread of its own, since
 	writing to a port allocates and can wait for memory, which the low
 	resource manager thread must not do.
@@ -178,6 +251,7 @@ static sem_id sNotifySem = -1;
 static status_t
 oom_notifier(void* /*data*/)
 {
+	port_id trustedPort = -1;
 	while (acquire_sem(sNotifySem) == B_OK) {
 		oom_killer_notification notification;
 		{
@@ -186,27 +260,22 @@ oom_notifier(void* /*data*/)
 		}
 
 		// Only the protected team that made the port gets to hear it; port
-		// names aren't unique.
-		const port_id port = find_port(OOM_KILLER_PORT_NAME);
-		port_info info;
-		if (port < 0 || get_port_info(port, &info) != B_OK)
+		// names aren't unique. Once found, keep using that port, so another
+		// one made later with the same name can't stand in for it.
+		if (!port_is_trusted(trustedPort))
+			trustedPort = find_port(OOM_KILLER_PORT_NAME);
+		if (!port_is_trusted(trustedPort))
 			continue;
-		Team* owner = Team::Get(info.team);
-		if (owner == NULL)
-			continue;
-		const bool trusted = is_protected(owner);
-		owner->ReleaseReference();
-		if (trusted) {
-			write_port_etc(port, OOM_KILLER_TEAM_KILLED, &notification,
-				sizeof(notification), B_RELATIVE_TIMEOUT, 0);
-		}
+		write_port_etc(trustedPort, OOM_KILLER_TEAM_KILLED, &notification,
+			sizeof(notification), B_RELATIVE_TIMEOUT, 0);
 	}
 	return B_OK;
 }
 
 
 static void
-notify_killed(team_id team, off_t committed, const char* args)
+notify_killed(team_id team, off_t committed, const char* name,
+	const char* path)
 {
 	if (sNotifySem < 0)
 		return;
@@ -214,10 +283,80 @@ notify_killed(team_id team, off_t committed, const char* args)
 	InterruptsSpinLocker locker(sNotificationLock);
 	sNotification.team = team;
 	sNotification.committed = committed;
-	strlcpy(sNotification.args, args, sizeof(sNotification.args));
+	strlcpy(sNotification.name, name, sizeof(sNotification.name));
+	strlcpy(sNotification.path, path, sizeof(sNotification.path));
 	locker.Unlock();
 
 	release_sem_etc(sNotifySem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+static bigtime_t
+cpu_busy_time()
+{
+	bigtime_t busy = 0;
+	for (int32 i = 0; i < smp_get_num_cpus(); i++)
+		busy += cpu_get_active_time(i);
+	return busy;
+}
+
+
+static void
+start_thrash_window(bigtime_t now)
+{
+	sThrashWindowStart = now;
+	vm_get_user_fault_stats(&sThrashWindowFaults, &sThrashWindowWait);
+	sThrashWindowBusy = cpu_busy_time();
+	sThrashWindowFreeLow = true;
+}
+
+
+/*!	Called whenever the OOM killer runs. Returns whether the system has
+	thrashed for the last kThrashWindows windows, and then says why in
+	\a why.
+*/
+static bool
+is_thrashing(char* why, size_t whySize)
+{
+	// This only runs while memory is low. A window that also spans a time
+	// it wasn't has its threads wait less, so it counts as thrashing less
+	// easily.
+	const bigtime_t now = system_time();
+	if (sThrashWindowStart == 0)
+		start_thrash_window(now);
+
+	const page_num_t freeLimit = kThrashFreeFactor
+		* (VM_PAGE_RESERVE_USER + vm_page_num_pages() / 1024);
+	if (vm_page_num_free_pages() >= freeLimit)
+		sThrashWindowFreeLow = false;
+
+	const bigtime_t elapsed = now - sThrashWindowStart;
+	if (elapsed < kThrashWindow)
+		return false;
+
+	int64 faults;
+	bigtime_t wait;
+	vm_get_user_fault_stats(&faults, &wait);
+	faults -= sThrashWindowFaults;
+	wait -= sThrashWindowWait;
+	const bigtime_t ran = cpu_busy_time() - sThrashWindowBusy;
+	const bigtime_t faultTime = faults > 0 ? wait / faults : 0;
+	const bool thrashing = sThrashWindowFreeLow && wait >= elapsed
+		&& wait >= kThrashWaitFactor * ran && faultTime >= kThrashFaultTime;
+	TT("%" B_PRId64 " ms: faults waited %" B_PRId64 " ms, CPUs ran %" B_PRId64
+		" ms, %" B_PRId64 " faults of %" B_PRId64 " us, free %s%s\n",
+		elapsed / 1000, wait / 1000, ran / 1000, faults, faultTime,
+		sThrashWindowFreeLow ? "low" : "ok", thrashing ? ", thrashing" : "");
+
+	sThrashingWindows = thrashing ? sThrashingWindows + 1 : 0;
+	if (sThrashingWindows >= kThrashWindows) {
+		snprintf(why, whySize, "in the last %" B_PRId64 " s, user threads "
+			"waited %" B_PRId64 " s in %" B_PRId64 " page faults while the "
+			"CPUs ran %" B_PRId64 " ms", elapsed / 1000000, wait / 1000000,
+			faults, ran / 1000);
+	}
+	start_thrash_window(now);
+	return sThrashingWindows >= kThrashWindows;
 }
 
 
@@ -243,6 +382,9 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		// sLastVictim is written before sReclaimUntil, and
 		// oom_killer_reclaim_deadline() reads them the other way round.
 		if (!alive) {
+			// What thrashed before is gone with the victim.
+			sThrashingWindows = 0;
+			start_thrash_window(system_time());
 			// A victim that died long ago, before memory ran short again,
 			// leaves nothing to settle.
 			sSettledTime = system_time() < sVictimDeadline
@@ -252,9 +394,11 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		} else if (system_time() > sVictimDeadline) {
 			dprintf("oom_killer: team %" B_PRId32 " doesn't die, giving up on "
 				"it\n", sLastVictim);
-			sGivenUpVictim = sLastVictim;
-			atomic_set(&sLastVictim, -1);
+			sGivenUpVictims[sNextGivenUpVictim] = sLastVictim;
+			sNextGivenUpVictim = (sNextGivenUpVictim + 1) % kGivenUpVictims;
+			// Deadline first: the victim must never see one without itself.
 			atomic_set64(&sReclaimUntil, 0);
+			atomic_set(&sLastVictim, -1);
 		} else
 			return;
 	}
@@ -270,7 +414,11 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		+ block_cache_used_memory() / B_PAGE_SIZE;
 	const bool wiredFull = level == B_LOW_RESOURCE_CRITICAL
 		&& pageable < vm_page_num_pages() / kPageableShare;
-	if ((available >= kKillLimit && pageStall < kPageStallLimit && !wiredFull)
+	char thrashWhy[128];
+	const bool thrashing = sThrashDetection
+		&& is_thrashing(thrashWhy, sizeof(thrashWhy));
+	if ((available >= kKillLimit && pageStall < kPageStallLimit && !wiredFull
+			&& !thrashing)
 		|| system_time() < sSettledTime) {
 		return;
 	}
@@ -279,19 +427,26 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 	// team gives back only what it holds that can't be swapped out: count
 	// just that, so that a team holding none of it isn't killed for nothing.
 	const bool ramOnly = available < kKillLimit && pageStall < kPageStallLimit
-		&& !wiredFull && vm_available_memory_is_ram();
+		&& !wiredFull && !thrashing && vm_available_memory_is_ram();
 
 	// shortcut: counts only the cache each area maps, so memory shared with
 	// a fork() parent counts for nobody; good enough to find a hog.
 	count_team_memory(ramOnly);
 
 	team_id victimID = -1;
+	Team* victim = NULL;
 	off_t victimMemory = 0;
 	char victimArgs[64];
+	char victimName[B_OS_NAME_LENGTH];
+	// For the notification's icon. Static, as a path is large for a kernel
+	// stack and the low resource handlers run one at a time. It comes from
+	// the team, not its images: the image lock is held by fork() while it
+	// allocates, so this thread must not wait for it.
+	static char victimPath[B_PATH_NAME_LENGTH];
 	for (int32 i = 0; i < kMaxTeams; i++) {
 		const team_memory& entry = sTeamMemory[i];
-		if (entry.team < 0 || entry.team == sGivenUpVictim
-			|| entry.committed <= victimMemory)
+		if (entry.team < 0 || entry.committed <= victimMemory
+			|| given_up_on(entry.team))
 			continue;
 
 		Team* team = Team::Get(entry.team);
@@ -301,16 +456,35 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 			victimID = entry.team;
 			victimMemory = entry.committed;
 			strlcpy(victimArgs, team->Args(), sizeof(victimArgs));
-		}
-		team->ReleaseReference();
+			strlcpy(victimName, team->Name(), sizeof(victimName));
+			if (victim != NULL)
+				victim->ReleaseReference();
+			victim = team;
+		} else
+			team->ReleaseReference();
 	}
 
-	if (victimID < 0)
+	if (victim == NULL)
 		return;
+
+	// Only try the team lock: a thread of the victim can hold it while it
+	// waits for memory (team_allocate_user_thread() resizes an area), and
+	// that memory may be what this kill frees. Without the lock the
+	// notification just has no icon.
+	victimPath[0] = '\0';
+	if (victim->TryLock()) {
+		if (victim->executable_path != NULL)
+			strlcpy(victimPath, victim->executable_path, sizeof(victimPath));
+		victim->Unlock();
+	}
+	victim->ReleaseReference();
 
 	if (wiredFull) {
 		dprintf("oom_killer: only %" B_PRIuPHYSADDR " pages aren't wired\n",
 			pageable);
+	}
+	if (thrashing) {
+		dprintf("oom_killer: the system thrashes: %s\n", thrashWhy);
 	}
 	if (pageStall >= kPageStallLimit) {
 		dprintf("oom_killer: a thread has waited %" B_PRId64 " s for a page\n",
@@ -321,11 +495,12 @@ oom_killer(void* /*data*/, uint32 /*resources*/, int32 level)
 		victimArgs, victimMemory / 1024);
 
 	if (kill_team(victimID) == B_OK) {
+		sThrashingWindows = 0;
 		sVictimDeadline = system_time() + kVictimDeadline;
 		atomic_set(&sLastVictim, victimID);
 		atomic_set64(&sReclaimUntil, sVictimDeadline);
 		vm_page_hurry_team_waiters(victimID);
-		notify_killed(victimID, victimMemory, victimArgs);
+		notify_killed(victimID, victimMemory, victimName, victimPath);
 	}
 }
 
@@ -370,19 +545,28 @@ oom_killer_reclaim_deadline(team_id team)
 	shortcut: the path is checked before the loader opens it, so swapping a
 	directory link in between could start another program protected; it
 	isn't a security boundary.
+	\a _normalizedPath is set to the real location, which the caller frees,
+	or to \c NULL. It is kept as Team::executable_path, for notifications.
 */
 bool
-oom_killer_protects(const char* path)
+oom_killer_protects(const char* path, char** _normalizedPath)
 {
+	// Normalizing allocates, and can fail when memory is short, which is when
+	// a server that launch_daemon restarts most needs protection: compare
+	// the path as given then, unless ".." could lead out of the directory.
+	*_normalizedPath = NULL;
 	KPath normalized;
 	if (normalized.SetTo(path, KPath::NORMALIZE | KPath::TRAVERSE_LEAF_LINK)
-			!= B_OK) {
+			== B_OK) {
+		path = normalized.Path();
+		*_normalizedPath = strdup(path);
+			// may be NULL; the team then has no icon in a notification
+	} else if (strstr(path, "/..") != NULL)
 		return false;
-	}
 	const char* const kProtected = "/boot/system/servers/";
-	return strncmp(normalized.Path(), kProtected, strlen(kProtected)) == 0
-		|| strcmp(normalized.Path(), "/boot/system/Tracker") == 0
-		|| strcmp(normalized.Path(), "/boot/system/Deskbar") == 0;
+	return strncmp(path, kProtected, strlen(kProtected)) == 0
+		|| strcmp(path, "/boot/system/Tracker") == 0
+		|| strcmp(path, "/boot/system/Deskbar") == 0;
 }
 
 
@@ -394,9 +578,13 @@ oom_killer_init(void)
 	if (void* handle = load_driver_settings("kernel")) {
 		enabled = get_driver_boolean_parameter(handle, "oom_killer", true,
 			true);
+		// "oom_killer_thrash false" leaves thrashing systems alone.
+		sThrashDetection = get_driver_boolean_parameter(handle,
+			"oom_killer_thrash", true, true);
 		unload_driver_settings(handle);
 	}
-	dprintf("oom_killer: %s\n", enabled ? "on" : "off");
+	dprintf("oom_killer: %s%s\n", enabled ? "on" : "off",
+		enabled && !sThrashDetection ? ", thrash detection off" : "");
 	if (!enabled)
 		return;
 

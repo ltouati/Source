@@ -257,6 +257,9 @@ static int64 sAvailableMemoryAndSwap;
 static int64 sNeededMemory;
 
 static uint32 sPageFaults;
+static int64 sUserFaultTime;
+	// microseconds user threads spent in page faults
+static int64 sUserFaults;
 static VMPhysicalPageMapper* sPhysicalPageMapper;
 
 
@@ -4177,8 +4180,13 @@ vm_page_fault(addr_t address, addr_t faultAddress, bool isWrite, bool isExecute,
 	}
 
 	if (status == B_OK) {
+		const bigtime_t start = system_time();
 		status = vm_soft_fault(addressSpace, pageAddress, isWrite, isExecute,
 			isUser, NULL);
+		if (addressSpace != VMAddressSpace::Kernel()) {
+			atomic_add64(&sUserFaultTime, system_time() - start);
+			atomic_add64(&sUserFaults, 1);
+		}
 	}
 
 	if (status < B_OK) {
@@ -4786,6 +4794,17 @@ uint32
 vm_num_page_faults(void)
 {
 	return sPageFaults;
+}
+
+
+/*!	How many page faults on user memory there were so far, and how long
+	threads spent in them. The OOM killer tells thrashing by them.
+*/
+void
+vm_get_user_fault_stats(int64* _faults, bigtime_t* _faultTime)
+{
+	*_faults = atomic_get64(&sUserFaults);
+	*_faultTime = atomic_get64(&sUserFaultTime);
 }
 
 
@@ -6969,7 +6988,13 @@ dontneed_address_range(team_id team, addr_t address, addr_t size)
 			cacheChainLocker.Unlock();
 			locker.Unlock();
 			vm_page_unreserve_pages(&reservation);
-			vm_page_reserve_pages(&reservation, newPages, VM_PRIORITY_USER);
+			// up to a chunk: more than a killed thread may take from the
+			// reserve, so let it die instead of waiting
+			if (!vm_page_reserve_pages_killable(&reservation, newPages,
+					VM_PRIORITY_USER)) {
+				status = B_INTERRUPTED;
+				break;
+			}
 			continue;
 		}
 

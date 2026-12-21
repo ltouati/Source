@@ -69,6 +69,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	netstat
 	notify
 	open
+	openvpn_client
 	package
 	package_repo
 	passwd
@@ -235,6 +236,7 @@ SYSTEM_SERVERS = [ FFilterByBuildFeatures
 	package_daemon
 	power_daemon
 	registrar
+	rotation_daemon
 	syslog_daemon
 ] ;
 
