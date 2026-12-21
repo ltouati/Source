@@ -44,6 +44,11 @@ SimpleTest libnvmm_x86_logic_test :
 	h_x86_logic_test.c
 ;
 
+SimpleTest libnvmm_hva_attach :
+	h_hva_attach.c
+	: libnvmm.so libbsd.so
+;
+
 if $(TARGET_ARCH) = x86_64 {
 	SimpleTest libnvmm_sec_test :
 		h_nvmm_sec_test.c
