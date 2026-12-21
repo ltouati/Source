@@ -214,6 +214,16 @@ public:
 									const team_id* ownerTeams, uint32 count,
 									uint64* _sequence = NULL)
 									{ return B_NOT_SUPPORTED; }
+	virtual bool				SupportsCompositionLayers() const
+									{ return false; }
+	virtual bool				SupportsUnderlayLayers() const
+									{ return false; }
+	virtual bool				HasActiveCompositionLayers() const
+									{ return false; }
+	virtual status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
+									uint32 width, uint32 height,
+									color_space space)
+									{ return B_NOT_SUPPORTED; }
 
 	// frame buffer access (you need to ReadLock!)
 			RenderingBuffer*	DrawingBuffer() const;
@@ -240,35 +250,6 @@ public:
 	// Whether every change to the front buffer is reported through
 	// _FrontBufferChanged() and nothing else writes it. Thread safe.
 	virtual	void				SetDamageReporting(bool complete) {}
-
-	// RenkuOS: direct hardware composition overlay planes (used by Compositor
-	// when the active accelerant exposes composition layer hooks so
-	// unobstructed 3D/video buffers composite without host readback).
-			struct HardwareOverlay3D {
-				uint32			imageId;
-				int32			dstX;
-				int32			dstY;
-				uint32			dstW;
-				uint32			dstH;
-				uint32			srcW;
-				uint32			srcH;
-				uint32			zOrder;
-				uint32			flags;
-				team_id			ownerTeam;
-			};
-	virtual	bool				SupportsHardware3DOverlays() const
-									{ return false; }
-	virtual	bool				SupportsUnderlayLayers() const
-									{ return false; }
-	virtual	bool				HasActiveCompositionLayers() const
-									{ return false; }
-	virtual	void				SyncHardware3DOverlays(
-									const HardwareOverlay3D* overlays,
-									uint32 count) {}
-	virtual	status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
-									uint32 width, uint32 height,
-									color_space space)
-									{ return B_NOT_SUPPORTED; }
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
@@ -344,8 +325,6 @@ protected:
 			void				_NotifyFrameBufferChanged();
 			void				_NotifyScreenChanged();
 			void				_NotifyDisplaysChanged();
-			void				_ScreenChanged(const BRect& frame);
-			void				_WholeScreenChanged();
 
 	static	bool				_IsValidMode(const display_mode& mode);
 
@@ -406,6 +385,9 @@ protected:
 			int32				fRotation;
 
 private:
+			void				_ScreenChanged(const BRect& frame);
+			void				_WholeScreenChanged();
+
 			BList				fListeners;
 			BLocker				fListenerLock;
 				// ServerWindows add and remove listeners from their own

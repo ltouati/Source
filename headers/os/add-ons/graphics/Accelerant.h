@@ -87,15 +87,12 @@ enum {
 	B_ACCELERANT_FLUSH_REGION = 0x10000000,	/* optional */
 	B_ACCELERANT_SET_DAMAGE_REPORTING,		/* optional */
 	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
-
 	B_ACCELERANT_GET_COLOR_CAPABILITIES = 0x10000100,	/* optional */
 	B_ACCELERANT_SET_GAMMA_LUT,							/* optional */
 	B_ACCELERANT_SET_COLOR_TRANSFORM,					/* optional */
 	B_ACCELERANT_SET_HDR_METADATA,						/* optional */
-
 	B_ACCELERANT_SUSPEND = 0x10000200,		/* optional */
 	B_ACCELERANT_RESUME,					/* optional */
-
 	B_ACCELERANT_GET_LAYER_CAPABILITIES = 0x10000300,	/* optional */
 	B_ACCELERANT_VALIDATE_LAYER_BUFFER,					/* optional */
 	B_ACCELERANT_COMMIT_LAYERS,							/* optional */
@@ -417,6 +414,8 @@ typedef struct {
 	uint32	max_layers;
 	uint32	flags;					/* B_ACCELERANT_LAYER_CAP_* */
 } accelerant_layer_capabilities;
+	/* Versioned by size: callers set size = sizeof(*caps); drivers must check
+	   size before reading or writing fields added in future revisions. */
 
 typedef struct {
 	uint32						size;		/* sizeof(accelerant_layer) */
@@ -429,6 +428,9 @@ typedef struct {
 	uint8						alpha;		/* 255 = opaque */
 	uint32						flags;
 } accelerant_layer;
+	/* Versioned by size (no reserved fields): callers set size = sizeof(*layer);
+	   drivers must check size before accessing fields from newer revisions and
+	   ignore trailing bytes beyond the revision they understand. */
 
 typedef status_t (*accelerant_get_layer_capabilities)(
 	accelerant_layer_capabilities* caps);
@@ -447,6 +449,8 @@ typedef struct {
 	uint32		height;
 	color_space	space;
 } accelerant_capture_request;
+	/* Versioned by size: callers set size = sizeof(*request); drivers must
+	   check size before reading fields added in future revisions. */
 
 typedef status_t (*accelerant_capture_frame)(
 	const accelerant_capture_request* request);

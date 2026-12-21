@@ -259,8 +259,9 @@ Compositor::ScreenTaken()
 		BAutolock presentLocker(fPresentLock);
 	}
 
-	// The application draws to the first page; clear any Mode-B 3D overlays.
-	fDesktop->HWInterface()->SyncHardware3DOverlays(NULL, 0);
+	// The application draws to the first page; clear any active hardware
+	// composition layers.
+	_CommitPendingLayers(fDesktop->HWInterface(), NULL, NULL, 0);
 	fDesktop->HWInterface()->SetPageFlipping(false);
 }
 
@@ -443,19 +444,20 @@ Compositor::_Present(const BRegion& region,
 	if (!interface->LockParallelAccess())
 		return;
 
-	if (fDesktop->IsDirectScreenLocked()) {
+	bool directLocked = fDesktop->IsDirectScreenLocked();
+	if (directLocked) {
 		if (region.CountRects() > 0)
 			interface->CancelPendingFrame();
-	} else {
-		if (region.CountRects() > 0)
-			interface->PresentRegion(region);
-		if (hasOverlays && interface->SupportsHardware3DOverlays()) {
-			interface->SyncHardware3DOverlays(pendingOverlays->overlays,
-				pendingOverlays->count);
-		}
+	} else if (region.CountRects() > 0) {
+		interface->PresentRegion(region);
 	}
 
 	interface->UnlockParallelAccess();
+
+	if (!directLocked && hasOverlays) {
+		_CommitPendingLayers(interface, pendingOverlays->layers,
+			pendingOverlays->teams, pendingOverlays->count);
+	}
 }
 
 
@@ -493,12 +495,14 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 	BAutolock wobbleLocker(fWobbleLock);
 
-	::HWInterface::HardwareOverlay3D collectedOverlays[PendingOverlays::kMax];
+	accelerant_layer collectedLayers[PendingOverlays::kMax];
+	team_id collectedTeams[PendingOverlays::kMax];
 	uint32 pendingOverlayCount = 0;
 	BRegion underlayRegion;
-	if (interface->SupportsHardware3DOverlays()) {
+	if (interface->SupportsCompositionLayers()) {
 		pendingOverlayCount = _CollectHardware3DOverlays(interface, target,
-			collectedOverlays, PendingOverlays::kMax, underlayRegion);
+			collectedLayers, collectedTeams, PendingOverlays::kMax,
+			underlayRegion);
 	}
 	fUnderlayAlpha = interface->SupportsUnderlayLayers()
 		&& pendingOverlayCount > 0;
@@ -765,33 +769,53 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	if (keep.CountRects() > 0)
 		_RestorePixels(target, keep, fSavedPixels);
 
+	bool commitNow = false;
 	if (present != NULL) {
 		present->Include(&changed);
 		if (changed.CountRects() > 0)
 			interface->SetFramePending();
-		if (pendingOverlays != NULL && interface->SupportsHardware3DOverlays()) {
+		if (pendingOverlays != NULL && interface->SupportsCompositionLayers()) {
 			if (pendingOverlayCount > 0) {
-				memcpy(pendingOverlays->overlays, collectedOverlays,
-					pendingOverlayCount * sizeof(collectedOverlays[0]));
+				memcpy(pendingOverlays->layers, collectedLayers,
+					pendingOverlayCount * sizeof(collectedLayers[0]));
+				memcpy(pendingOverlays->teams, collectedTeams,
+					pendingOverlayCount * sizeof(collectedTeams[0]));
 			}
 			pendingOverlays->count = pendingOverlayCount;
 			pendingOverlays->dirty = true;
 		}
 	} else {
 		interface->InvalidateRegion(changed);
-		if (interface->SupportsHardware3DOverlays()) {
-			interface->SyncHardware3DOverlays(collectedOverlays,
-				pendingOverlayCount);
-		}
+		commitNow = interface->SupportsCompositionLayers();
 	}
 	if (cursorLocked)
 		interface->UnlockFloatingOverlays();
 
 	interface->UnlockParallelAccess();
 
+	if (commitNow) {
+		_CommitPendingLayers(interface, collectedLayers, collectedTeams,
+			pendingOverlayCount);
+	}
+
 	// It is looked at again in the next frame. The window's own damage brings
 	// it back when it is done, and so does running out of time.
 	Composite(held);
+}
+
+
+void
+Compositor::_CommitPendingLayers(::HWInterface* interface,
+	const accelerant_layer* layers, const team_id* teams, uint32 count)
+{
+	if (!interface->SupportsCompositionLayers())
+		return;
+	if (count == 0) {
+		if (interface->HasActiveCompositionLayers())
+			(void)interface->CommitLayers(NULL, NULL, 0, NULL);
+		return;
+	}
+	(void)interface->CommitLayers(layers, teams, count, NULL);
 }
 
 
@@ -803,7 +827,7 @@ Compositor::_CollectOverlaysOnly(PendingOverlays* pendingOverlays)
 		return;
 
 	::HWInterface* interface = fDesktop->HWInterface();
-	if (!interface->SupportsHardware3DOverlays())
+	if (!interface->SupportsCompositionLayers())
 		return;
 	if (!interface->LockParallelAccess())
 		return;
@@ -814,43 +838,50 @@ Compositor::_CollectOverlaysOnly(PendingOverlays* pendingOverlays)
 		return;
 	}
 
-	BAutolock wobbleLocker(fWobbleLock);
-	::HWInterface::HardwareOverlay3D collected[PendingOverlays::kMax];
-	BRegion underlayRegion;
-	uint32 count = _CollectHardware3DOverlays(interface, target, collected,
-		PendingOverlays::kMax, underlayRegion);
+	accelerant_layer collectedLayers[PendingOverlays::kMax];
+	team_id collectedTeams[PendingOverlays::kMax];
+	uint32 count = 0;
+	{
+		BAutolock wobbleLocker(fWobbleLock);
+		BRegion underlayRegion;
+		count = _CollectHardware3DOverlays(interface, target, collectedLayers,
+			collectedTeams, PendingOverlays::kMax, underlayRegion);
+	}
 
 	if (pendingOverlays != NULL) {
 		if (count > 0) {
-			memcpy(pendingOverlays->overlays, collected,
-				count * sizeof(collected[0]));
+			memcpy(pendingOverlays->layers, collectedLayers,
+				count * sizeof(collectedLayers[0]));
+			memcpy(pendingOverlays->teams, collectedTeams,
+				count * sizeof(collectedTeams[0]));
 		}
 		pendingOverlays->count = count;
 		pendingOverlays->dirty = true;
+		interface->UnlockParallelAccess();
 	} else {
-		interface->SyncHardware3DOverlays(collected, count);
+		interface->UnlockParallelAccess();
+		_CommitPendingLayers(interface, collectedLayers, collectedTeams, count);
 	}
-
-	interface->UnlockParallelAccess();
 }
 
 
 /*!	Walks visible windows front-to-back and selects external-buffer windows
 	eligible for hardware composition layers. When the active accelerant
 	supports underlay alpha-punch (B_ACCELERANT_LAYER_CAP_UNDERLAY), occluded,
-	shadowed, and dragged windows stay promoted with zero readback; otherwise
-	only unobstructed opaque non-wobbling windows are promoted as overlays.
+	shadowed, and dragged windows stay promoted; otherwise only unobstructed
+	opaque non-wobbling windows are promoted as overlays.
 */
 uint32
 Compositor::_CollectHardware3DOverlays(::HWInterface* interface,
-	RenderingBuffer* target, ::HWInterface::HardwareOverlay3D* out,
+	RenderingBuffer* target, accelerant_layer* outLayers, team_id* outTeams,
 	uint32 maxOut, BRegion& underlayRegion)
 {
 	static const uint32 kMaxHardwareOverlays = 32;
 	static const uint32 kMaxOverlaysPerTeam = 8;
 	const uint32 limit = min_c(maxOut, kMaxHardwareOverlays);
 	const bool underlayMode = interface->SupportsUnderlayLayers();
-	::HWInterface::HardwareOverlay3D frontToBack[kMaxHardwareOverlays];
+	accelerant_layer frontToBack[kMaxHardwareOverlays];
+	team_id frontToBackTeams[kMaxHardwareOverlays];
 	uint32 count = 0;
 	team_id teamIds[kMaxHardwareOverlays];
 	uint32 teamCounts[kMaxHardwareOverlays];
@@ -924,19 +955,31 @@ Compositor::_CollectHardware3DOverlays(::HWInterface* interface,
 					dst = dst & sub;
 				}
 				if (dst.IsValid() && screenBounds.Contains(dst)
+					&& dst.left >= 0 && dst.top >= 0
+					&& srcW > 0 && srcH > 0
+					&& srcW <= 0x10000U
+					&& srcH <= 0x10000U
+					&& (int32)dst.right <= 0xFFFF
+					&& (int32)dst.bottom <= 0xFFFF
 					&& (underlayMode || !occluded.Intersects(dst))) {
-					::HWInterface::HardwareOverlay3D& ov = frontToBack[count++];
-					ov.imageId = imageId;
-					ov.dstX = (int32)dst.left;
-					ov.dstY = (int32)dst.top;
-					ov.dstW = (uint32)(dst.IntegerWidth() + 1);
-					ov.dstH = (uint32)(dst.IntegerHeight() + 1);
-					ov.srcW = srcW;
-					ov.srcH = srcH;
-					ov.zOrder = 0;
-					ov.flags = ovFlags
+					accelerant_layer& layer = frontToBack[count];
+					memset(&layer, 0, sizeof(layer));
+					layer.size = sizeof(accelerant_layer);
+					layer.buffer = imageId;
+					layer.source.left = 0;
+					layer.source.top = 0;
+					layer.source.right = (uint16)(srcW - 1);
+					layer.source.bottom = (uint16)(srcH - 1);
+					layer.destination.left = (uint16)dst.left;
+					layer.destination.top = (uint16)dst.top;
+					layer.destination.right = (uint16)dst.right;
+					layer.destination.bottom = (uint16)dst.bottom;
+					layer.z_order = 0;
+					layer.alpha = 255;
+					layer.flags = ovFlags
 						| (underlayMode ? B_ACCELERANT_LAYER_FLAG_UNDERLAY : 0U);
-					ov.ownerTeam = ownerTeam;
+					frontToBackTeams[count] = ownerTeam;
+					count++;
 					if (underlayMode)
 						underlayRegion.Include(dst);
 					if (teamSlot == teamEntryCount) {
@@ -965,8 +1008,9 @@ Compositor::_CollectHardware3DOverlays(::HWInterface* interface,
 
 	// Present layers in back-to-front painter's order.
 	for (uint32 i = 0; i < count; i++) {
-		out[i] = frontToBack[count - 1 - i];
-		out[i].zOrder = i;
+		outLayers[i] = frontToBack[count - 1 - i];
+		outLayers[i].z_order = i;
+		outTeams[i] = frontToBackTeams[count - 1 - i];
 	}
 	return count;
 }
@@ -1603,7 +1647,7 @@ Compositor::_PunchUnderlay(RenderingBuffer* target, const BRegion& region)
 		clipping_rect rect = region.RectAtInt(i);
 		size_t pixelCount = (size_t)(rect.right - rect.left + 1);
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
-			uint32* dst = (uint32*)(bits + y * bytesPerRow) + rect.left;
+			uint32_t* dst = (uint32_t*)(bits + y * bytesPerRow) + rect.left;
 			composition_punch_underlay_span(dst, pixelCount);
 		}
 	}
@@ -1639,8 +1683,8 @@ Compositor::_Copy(RenderingBuffer* target, Window* window,
 		uint8* dst = bits + rect.top * bytesPerRow + rect.left * 4;
 		if (fUnderlayAlpha) {
 			for (int32 y = rect.top; y <= rect.bottom; y++) {
-				composition_copy_opaque_span((uint32*)dst, (const uint32*)src,
-					pixelCount);
+				composition_copy_opaque_span((uint32_t*)dst,
+					(const uint32_t*)src, pixelCount);
 				src += buffer.BytesPerRow();
 				dst += bytesPerRow;
 			}

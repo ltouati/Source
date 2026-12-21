@@ -2380,8 +2380,8 @@ Desktop::SetWindowHardwareOverlay3D(int32 clientToken, team_id team,
 		return B_BAD_VALUE;
 	}
 
-	// Sanitize client overlay flags: unprivileged apps may only register
-	// scanout-token overlays (never raw VRAM handles or unknown bits).
+	// Sanitize client layer flags: unprivileged apps may only pass approved
+	// external-buffer handle and pixel-format bits.
 	static const uint32 kOverlayFlagScanoutToken = (1U << 2);
 	static const uint32 kOverlayFlagFormatRGBA8888 = (1U << 3);
 	uint32 safeFlags = kOverlayFlagScanoutToken

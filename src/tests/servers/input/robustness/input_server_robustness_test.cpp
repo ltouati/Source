@@ -19,6 +19,11 @@
 	  slower axis must survive alternating zero-delta packets) and long
 	  vertical drags with rare +1 X creep (axis remainder must reset after
 	  consecutive idle packets to avoid sideways drift).
+	- touchpad clickpad stabilization, latched multi-finger click identity,
+	  crisp 10 ms tap release, and two-finger tap with settle wobble and
+	  staggered lift-off.
+	- inertial two-finger scrolling (flick launch, coasting, immediate stop
+	  on touch), three-finger drag, and four-finger workspace swipe.
 */
 
 
@@ -277,7 +282,7 @@ test_high_rate_diagonal_motion()
 
 
 static void
-test_mac_trackpad_gestures()
+test_touchpad_click_and_tap()
 {
 	touchpad_specs specs;
 	memset(&specs, 0, sizeof(specs));
@@ -408,7 +413,7 @@ test_mac_trackpad_gestures()
 	}
 
 	// 4. Two-finger tap with minor settle wobble and staggered 1-finger lift
-	//     must still emit right-click with zero stray scroll or cursor twitch.
+	//    must still emit right-click with zero stray scroll or cursor twitch.
 	{
 		TouchpadMovement tm;
 		tm.SetSettings(settings);
@@ -441,7 +446,7 @@ test_mac_trackpad_gestures()
 		tm.EventToMovement(&ev, &res, timeout);
 		bool noTwitch = (res.xdelta == 0 && res.ydelta == 0);
 
-		// Final finger lifts -> right-click down
+		// Final finger lifts -> right-click down with crisp 10ms release
 		memset(&ev, 0, sizeof(ev));
 		ev.fingerWidth = 4;
 		tm.EventToMovement(&ev, &res, timeout);
@@ -449,7 +454,7 @@ test_mac_trackpad_gestures()
 
 		// Crisp release
 		tm.EventToMovement(&ev, &res, timeout);
-		bool rightUp = (res.buttons == 0);
+		bool rightUp = (res.buttons == 0 && timeout == B_INFINITE_TIMEOUT);
 
 		report(noStrayScroll && noTwitch && rightDown && rightUp,
 			"2-finger tap with settle wobble and staggered lift right-clicks",
@@ -577,8 +582,31 @@ test_mac_trackpad_gestures()
 			"1-finger swipe after 2-finger touch moves cursor without right-click",
 			"");
 	}
+}
 
-	// 7. Two-finger flick launches inertial scroll and touch stops it dead.
+
+static void
+test_touchpad_inertia_and_gestures()
+{
+	touchpad_specs specs;
+	memset(&specs, 0, sizeof(specs));
+	specs.areaStartX = 0;
+	specs.areaEndX = 4100;
+	specs.areaStartY = 0;
+	specs.areaEndY = 2812;
+	specs.realMaxPressure = 50;
+	specs.maxPressure = 255;
+
+	touchpad_settings settings = kDefaultTouchpadSettings;
+	settings.scroll_rightrange = 0.0f;
+	settings.scroll_bottomrange = 0.0f;
+	settings.finger_click = true;
+	settings.software_button_areas = false;
+	settings.scroll_twofinger = true;
+	settings.scroll_twofinger_horizontal = true;
+	settings.scroll_twofinger_natural_scrolling = true;
+
+	// 1. Two-finger flick launches inertial scroll and touch stops it dead.
 	{
 		TouchpadMovement tm;
 		tm.SetSettings(settings);
@@ -607,7 +635,7 @@ test_mac_trackpad_gestures()
 		bool launched = (timeout > 0 && timeout <= 20000);
 
 		int32 coastSteps = 0;
-		for (int i = 0; i < 6; i++) {
+		for (int j = 0; j < 6; j++) {
 			snooze(16000);
 			tm.EventToMovement(&ev, &res, timeout);
 			coastSteps += abs(res.wheel_ydelta);
@@ -627,7 +655,7 @@ test_mac_trackpad_gestures()
 			"inertial 2-finger scroll coasts on flick and stops on touch", "");
 	}
 
-	// 8. Three-finger slide enters 3-finger drag (left button held) and releases
+	// 2. Three-finger slide enters 3-finger drag (left button held) and releases
 	//    on lift, while 4-finger horizontal swipe triggers workspace switch.
 	{
 		TouchpadMovement tm;
@@ -686,7 +714,8 @@ main()
 	test_touchpad_area("touchpad area of width 5000", 0, 5000);
 	test_touchpad_area("touchpad area of width 40000", 0, 40000);
 	test_high_rate_diagonal_motion();
-	test_mac_trackpad_gestures();
+	test_touchpad_click_and_tap();
+	test_touchpad_inertia_and_gestures();
 	test_short_mouse_map();
 	test_method_lock();
 

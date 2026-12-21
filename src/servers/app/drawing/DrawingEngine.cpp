@@ -1397,7 +1397,7 @@ DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds,
 		&& fGraphicsCard->Rotation() == 0) {
 		uint32 fullW = buffer->Width();
 		uint32 fullH = buffer->Height();
-		if (fullW > 0 && fullH > 0 && fullW <= 8192 && fullH <= 8192) {
+		if (fullW > 0 && fullH > 0 && fullW <= 7680 && fullH <= 4320) {
 			uint32 fullRowBytes = fullW * 4U;
 			size_t totalBytes = (size_t)fullRowBytes * (size_t)fullH;
 			uint8* captured = new(std::nothrow) uint8[totalBytes];

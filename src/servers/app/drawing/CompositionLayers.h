@@ -26,7 +26,7 @@
 #define RENKU_LAYER_MAX_CLIP_RECTS		64U
 #define RENKU_CAPTURE_MAX_WIDTH			7680U
 #define RENKU_CAPTURE_MAX_HEIGHT		4320U
-#define RENKU_CAPTURE_MAX_BYTES			(128ULL << 20)
+#define RENKU_CAPTURE_MAX_BYTES			(((uint64_t)128) << 20)
 
 
 typedef struct {
@@ -195,11 +195,11 @@ composition_capture_request_valid(uint32_t reqSize, size_t minSize,
 		|| height > RENKU_CAPTURE_MAX_HEIGHT) {
 		return false;
 	}
-	uint64_t minRow = (uint64_t)width * 4ULL;
+	uint64_t minRow = (uint64_t)width * (uint64_t)4;
 	if ((uint64_t)bytesPerRow < minRow)
 		return false;
 	uint64_t total = (uint64_t)bytesPerRow * (uint64_t)height;
-	if (total == 0ULL || total > RENKU_CAPTURE_MAX_BYTES)
+	if (total == (uint64_t)0 || total > RENKU_CAPTURE_MAX_BYTES)
 		return false;
 	return true;
 }

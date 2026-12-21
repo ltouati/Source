@@ -105,13 +105,10 @@ public:
 	virtual status_t			CommitLayers(const accelerant_layer* layers,
 									const team_id* ownerTeams, uint32 count,
 									uint64* _sequence = NULL);
-	virtual	bool				SupportsHardware3DOverlays() const;
-	virtual	bool				SupportsUnderlayLayers() const;
-	virtual	bool				HasActiveCompositionLayers() const;
-	virtual	void				SyncHardware3DOverlays(
-									const HardwareOverlay3D* overlays,
-									uint32 count);
-	virtual	status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
+	virtual bool				SupportsCompositionLayers() const;
+	virtual bool				SupportsUnderlayLayers() const;
+	virtual bool				HasActiveCompositionLayers() const;
+	virtual status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
 									uint32 width, uint32 height,
 									color_space space);
 
@@ -136,10 +133,6 @@ protected:
 	virtual	void				_DrawCursor(IntRect area) const;
 	virtual	void				_FrontBufferChanged(int32 left, int32 top,
 									int32 right, int32 bottom) const;
-			status_t			_CommitLayersLocked(
-									const accelerant_layer* layers,
-									const team_id* ownerTeams, uint32 count,
-									uint64* _sequence);
 
 private:
 			int					_OpenGraphicsDevice(int deviceNumber);
@@ -218,22 +211,19 @@ private:
 			accelerant_set_color_transform fAccSetColorTransform;
 			accelerant_set_hdr_metadata fAccSetHDRMetadata;
 
-			update_connected_displays fAccUpdateConnectedDisplays;
-
 			// damage reporting hooks
 			accelerant_flush_region	fAccFlushRegion;
 			accelerant_set_damage_reporting fAccSetDamageReporting;
 			BLocker				fDamageReportingLock;
 			bool				fDamageReportingRequested;
 			bool				fHasBackBuffer;
-
-			// present feedback hook
 			accelerant_get_present_feedback fAccGetPresentFeedback;
+
+			update_connected_displays fAccUpdateConnectedDisplays;
 			thread_id			fDisplayThread;
 			sem_id				fDisplayQuitSem;
 			bool				fInternalPanelOn;
 			bool				fModeSetPending;
-
 			// overlay hooks
 			overlay_count				fAccOverlayCount;
 			overlay_supported_spaces	fAccOverlaySupportedSpaces;

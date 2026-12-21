@@ -146,10 +146,9 @@ Window::Window(const BRect& frame, const char *name,
 	fDecoratorGeneration(0),
 	fUpdatingLock("window updating"),
 	fUpdatingSince(0),
-	fUpdatingHeldCount(0),
 	fDeferredUpdate(kNoUpdateDeferred),
 	fUpdateFrame(0),
-	fOverlay3DLock("window 3d overlay"),
+	fOverlay3DLock("window hardware layer"),
 	fHardwareOverlay3DImageId(0),
 	fHardwareOverlay3DWidth(0),
 	fHardwareOverlay3DHeight(0),
@@ -450,14 +449,10 @@ Window::GetUpdatingRegion(BRegion* region)
 {
 	BAutolock _(fUpdatingLock);
 	if (fUpdatingRegion.CountRects() == 0
-		|| fUpdatingHeldCount >= 1
 		|| system_time() - fUpdatingSince > kMaxUpdatingTime) {
-		fUpdatingHeldCount = 0;
 		region->MakeEmpty();
-	} else {
-		fUpdatingHeldCount++;
+	} else
 		*region = fUpdatingRegion;
-	}
 }
 
 

@@ -1,6 +1,6 @@
 /*
  * Copyright 2008-2011, Clemens Zeidler <haiku@clemens-zeidler.de>
- * Copyright 2022-2026, Haiku, Inc. All rights reserved.
+ * Copyright 2022-2025, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
  */
 #ifndef MOVEMENT_MAKER_H
@@ -142,6 +142,7 @@ private:
 			bool				fTwoFingerScrollBrokenOut;
 			uint32				fScrollStartX;
 			uint32				fScrollStartY;
+			bool				fWasMultiFinger;
 			bool				fInertiaActive;
 			float				fScrollLockX;
 			float				fScrollLockY;
@@ -164,7 +165,6 @@ private:
 			int32				fFourFingerStartY;
 			int32				fPendingSwipeX;
 			int32				fPendingSwipeY;
-			bool				fWasMultiFinger;
 };
 
 

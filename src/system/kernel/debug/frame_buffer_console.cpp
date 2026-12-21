@@ -503,7 +503,8 @@ frame_buffer_update(addr_t baseAddress, int32 width, int32 height, int32 depth,
 #endif
 
 	if (baseAddress != 0
-		&& !validate_fb_geometry(width, height, depth, bytesPerRow, true, NULL)) {
+		&& !validate_fb_geometry(width, height, depth, bytesPerRow, true,
+			NULL)) {
 		return B_BAD_VALUE;
 	}
 
@@ -654,10 +655,10 @@ _user_frame_buffer_update(addr_t baseAddress, int32 width, int32 height,
 	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
-	if (baseAddress == 0) {
-		debug_stop_screen_debug_output();
+	debug_stop_screen_debug_output();
+
+	if (baseAddress == 0)
 		return frame_buffer_update(0, 0, 0, 0, 0);
-	}
 
 	if (IS_USER_ADDRESS(baseAddress))
 		return B_BAD_ADDRESS;
@@ -682,7 +683,6 @@ _user_frame_buffer_update(addr_t baseAddress, int32 width, int32 height,
 	if (!valid)
 		return B_BAD_ADDRESS;
 
-	debug_stop_screen_debug_output();
 	return frame_buffer_update(baseAddress, width, height, depth, bytesPerRow);
 }
 #endif

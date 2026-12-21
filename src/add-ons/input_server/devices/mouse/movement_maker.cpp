@@ -1,34 +1,60 @@
 /*
  * Copyright 2008-2011, Clemens Zeidler <haiku@clemens-zeidler.de>
- * Copyright 2022-2026, Haiku, Inc. All rights reserved.
+ * Copyright 2022-2025, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
+ *
+ * Authors:
+ *		Stephan Aßmus <superstippi@gmx.de>
+ *		Augustin Cavalier <waddlesplash@gmail.com>
+ *		Adrien Destugues <pulkomandy@pulkomandy.tk>
+ *		Axel Dörfler <axeld@pinc-software.de>
+ *		Fredrik Holmqvist <fredrik.holmqvist@gmail.com>
+ *		Michael Kanis <mks@skweez.net>
+ *		Sylvain Kerjean <sylvain_kerjean@hotmail.com>
+ *		Murai Takashi <tmurai01@gmail.com>
+ *		PawanYr <pawan.yerramilli@gmail.com>
+ *		Samuel Rodríguez Pérez <samuelrp84@gmail.com>
+ *		Clemens Zeidler <clemens.zeidler@googlemail.com>
+ *		Nathan Patrizi <nathan.patrizi@gmail.com>
  */
-
 
 #include "movement_maker.h"
 
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <stdlib.h>
 
-#if DEBUG
-#	include <stdio.h>
-#endif
+#include <util/BitUtils.h>
 
+//#define TRACE_MOVEMENT_MAKER
 
-//#define TRACE_TOUCHPAD_MOVEMENT
-#ifdef TRACE_TOUCHPAD_MOVEMENT
-#	define TRACE(x...) debug_printf(x)
-#	define CALLED() TRACE("CALLED %s\n", __PRETTY_FUNCTION__)
+#ifdef TRACE_MOVEMENT_MAKER
+#	include <String.h>
+#	include <headers/private/shared/FunctionTracer.h>
+
+	static int32 sFunctionDepth = -1;
+#	define CALLED(x...)	FunctionTracer _ft(debug_printf, this, __PRETTY_FUNCTION__, sFunctionDepth)
+#	define TRACE(x...)	do { BString _to; \
+							_to.Append(' ', (sFunctionDepth + 1) * 2); \
+							char _extra[1024]; \
+							sprintf(_extra, x); \
+							debug_printf("%p -> %s%s", this, _to.String(), _extra); \
+						} while (0)
+#	define LOG_EVENT(text...) do {} while (0)
+#	define LOG_ERROR(text...) TRACE(text)
 #else
 #	define TRACE(x...)
-#	define CALLED()
+#	define CALLED(x...)
+#	define LOG_ERROR(x...)  do { debug_printf(x); } while(0)
+#	define LOG_EVENT(x...)
 #endif
 
-// Synaptics touchpad dimensions used as calibration reference
-#define SYN_WIDTH 4100
-#define SYN_HEIGHT 3140
+
+// magic constants
+#define SYN_WIDTH				(4100)
+#define SYN_HEIGHT				(3140)
 
 // The resolution of a Synaptics touchpad, in units per millimetre: the
 // Synaptics PS/2 TouchPad Interfacing Guide (511-000275-01 Rev. B), section
@@ -43,13 +69,6 @@ static const float kTranslation = 12;
 // the pointer does not move back and forth by a unit.
 static const float kHysteresis = kSynapticsUnitsPerMM * 0.15f;
 
-
-static const float kPointerAccelLow = 0.8f;
-static const float kPointerAccelKnee = 3.0f;
-static const float kPointerAccelFast = 1.6f;
-static const float kPointerAccelKneeOut
-	= 1.0f + (kPointerAccelKnee - 1.0f) * kPointerAccelLow;
-
 // Click stabilization window and breakout threshold (in pixels^2) to absorb
 // fingertip roll when pressing/releasing a mechanical clickpad switch.
 static const bigtime_t kClickStabilizeWindow = 80000;
@@ -59,6 +78,10 @@ static const int32 kClickStabilizeThresholdSq = 36;
 // stuck-button hold.
 static const bigtime_t kTapReleaseTimeout = 10000;
 
+// Two-finger scroll breakout deadzone (raw pad units) so stationary 2-finger
+// taps never emit stray scroll ticks or cancel right-click taps.
+static const int32 kTwoFingerScrollDeadzone = 40;
+
 // Inertial two-finger scroll parameters.
 static const bigtime_t kInertiaFlickWindow = 80000;
 static const bigtime_t kInertiaTickInterval = 16000;
@@ -67,87 +90,30 @@ static const float kInertiaStopSpeed = 0.8f;
 static const float kInertiaMaxSpeed = 60.0f;
 static const float kInertiaDecayPerFrame = 0.91f;
 
-// Two-finger scroll breakout deadzone (raw pad units) so stationary 2-finger
-// taps never emit stray scroll ticks or cancel right-click taps.
-static const int32 kTwoFingerScrollDeadzone = 40;
-
 // Three-finger drag breakout threshold (pixels^2) so quick 3-finger taps still
 // register as middle clicks while sliding 3 fingers drags smoothly.
 static const float kThreeFingerDragThresholdSq = 64.0f;
 
 // Four-finger workspace swipe threshold (in raw pad coordinates).
 static const int32 kFourFingerSwipeThreshold = 350;
-
-
-static inline int
-count_set_bits(uint8 value)
-{
-	int count = 0;
-	for (; value != 0; value >>= 1) {
-		if (value & 1)
-			count++;
-	}
-	return count;
-}
-
-
-static inline int32
+static int32
 make_small(float value)
 {
 	return (int32)truncf(value);
 }
 
-
-/*!	Applies the two-stage pointer acceleration curve (1:1 for slow precision,
-	smooth ramp for medium moves, steeper gain for fast flicks across HiDPI
-	screens).
+/*!	Returns the movement, in steps before the acceleration, that gives
+	\a steps once accelerated by _GetRawMovement().
 */
 static inline float
-accelerate_step(float delta)
+unaccelerate(float steps, float acceleration)
 {
-	float mag = fabsf(delta);
-	float out;
-	if (mag <= 1.0f)
-		out = mag;
-	else if (mag <= kPointerAccelKnee)
-		out = 1.0f + (mag - 1.0f) * kPointerAccelLow;
-	else
-		out = kPointerAccelKneeOut + (mag - kPointerAccelKnee) * kPointerAccelFast;
-
-	return delta < 0.0f ? -out : out;
+	if (steps > 1.0)
+		return 1.0 + (steps - 1.0) / acceleration;
+	if (steps < -1.0)
+		return -1.0 + (steps + 1.0) / acceleration;
+	return steps;
 }
-
-//!	Returns \a position moved towards \a finger until it is kHysteresis away.
-static float
-follow(float position, float finger)
-{
-	if (finger > position + kHysteresis)
-		return finger - kHysteresis;
-	if (finger < position - kHysteresis)
-		return finger + kHysteresis;
-	return position;
-}
-
-
-/*!	Exact inverse of accelerate_step(): returns the raw movement (in steps
-	before acceleration) corresponding to \a steps after acceleration, so
-	sub-pixel remainders are preserved without drift.
-*/
-static inline float
-unaccelerate(float steps)
-{
-	float mag = fabsf(steps);
-	float raw;
-	if (mag <= 1.0f)
-		raw = mag;
-	else if (mag <= kPointerAccelKneeOut)
-		raw = 1.0f + (mag - 1.0f) / kPointerAccelLow;
-	else
-		raw = kPointerAccelKnee + (mag - kPointerAccelKneeOut) / kPointerAccelFast;
-
-	return steps < 0.0f ? -raw : raw;
-}
-
 
 static inline int
 finger_count(const touchpad_movement* event)
@@ -160,6 +126,18 @@ finger_count(const touchpad_movement* event)
 	if (event->fingerWidth == 1)
 		return 3;
 	return (event->fingerWidth >= 4 && event->fingerWidth <= 7) ? 1 : 0;
+}
+
+
+//!	Returns \a position moved towards \a finger until it is kHysteresis away.
+static float
+follow(float position, float finger)
+{
+	if (finger > position + kHysteresis)
+		return finger - kHysteresis;
+	if (finger < position - kHysteresis)
+		return finger + kHysteresis;
+	return position;
 }
 
 
@@ -181,6 +159,13 @@ static inline bool
 three_fingers(const touchpad_movement* event)
 {
 	return finger_count(event) == 3;
+}
+
+
+static inline bool
+three_or_more_fingers(const touchpad_movement* event)
+{
+	return finger_count(event) >= 3;
 }
 
 
@@ -209,8 +194,6 @@ MovementMaker::MovementMaker()
 	fPreviousY(0),
 	fDeltaSumX(0),
 	fDeltaSumY(0),
-	fIdlePacketsX(0),
-	fIdlePacketsY(0),
 	fUnitScale(0),
 	fPositionX(0),
 	fPositionY(0),
@@ -348,7 +331,8 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 	posX = posX * SYN_WIDTH / fAreaWidth;
 	posY = posY * SYN_HEIGHT / fAreaHeight;
 
-	const float translation = 12.0f;
+	const float acceleration = 0.8;
+	const float translation = 12.0;
 
 	if (fMovementMakerStarted) {
 		fMovementMakerStarted = false;
@@ -418,14 +402,23 @@ MovementMaker::_GetRawMovement(uint32 posX, uint32 posY)
 	// compute current delta; what is left of it after the whole steps stays
 	// in the accumulated delta for the next event, so that a pad reporting
 	// often, with small steps each time, does not lose part of the movement
-	xDelta = accelerate_step(fDeltaSumX / translation);
-	yDelta = accelerate_step(fDeltaSumY / translation);
+	xDelta = fDeltaSumX / translation;
+	yDelta = fDeltaSumY / translation;
+	if (xDelta > 1.0)
+		xDelta = 1.0 + (xDelta - 1.0) * acceleration;
+	else if (xDelta < -1.0)
+		xDelta = -1.0 + (xDelta + 1.0) * acceleration;
+
+	if (yDelta > 1.0)
+		yDelta = 1.0 + (yDelta - 1.0) * acceleration;
+	else if (yDelta < -1.0)
+		yDelta = -1.0 + (yDelta + 1.0) * acceleration;
 
 	// the steps made are taken off in raw units, before the acceleration
 	float stepX = make_small(xDelta);
 	float stepY = make_small(yDelta);
-	fDeltaSumX -= unaccelerate(stepX) * translation;
-	fDeltaSumY -= unaccelerate(stepY) * translation;
+	fDeltaSumX -= unaccelerate(stepX, acceleration) * translation;
+	fDeltaSumY -= unaccelerate(stepY, acceleration) * translation;
 
 	xDelta = stepX;
 	yDelta = stepY;
@@ -499,11 +492,11 @@ MovementMaker::_ComputeAcceleration(int8 accel_factor)
 // A pad that reports no pressure (minPressure == realMaxPressure) cannot tell
 // a light touch from a firm one, so the tap sensitivity sets the longest touch
 // that is still a tap instead: kNoPressureTapBase + kNoPressureTapStep per
-// step of the sensitivity, at most fTapTimeOUT. That is 150 ms at the default
-// of 20, 100 ms at 10, and fTapTimeOUT from 30 up.
+// step of the sensitivity, at most kNoPressureTapMax. That is 150 ms at the
+// default of 20, 100 ms at 10, and kNoPressureTapMax from 30 up.
 static const bigtime_t kNoPressureTapBase = 50000;
 static const bigtime_t kNoPressureTapStep = 5000;
-
+static const bigtime_t kNoPressureTapMax = 200000;
 
 TouchpadMovement::TouchpadMovement()
 	:
@@ -518,54 +511,48 @@ TouchpadMovement::TouchpadMovement()
 	fTapClicks(0),
 	fTapFingers(0),
 	fTapdragStarted(false),
+	fPendingTapRelease(false),
 	fValidEdgeMotion(false),
 	fLastEdgeMotion(0),
 	fRestEdgeMotion(0),
 	fDoubleClick(false),
 	fClickLastTime(0),
 	fClickCount(0),
-	fButtonsState(0)
+	fButtonsState(0),
+	fLatchedClickButton(0),
+	fPrevPhysicalButtons(0),
+	fClickStabilizeUntil(0),
+	fClickStabilizeAccumX(0),
+	fClickStabilizeAccumY(0),
+	fWasTwoFingerScrolling(false),
+	fTwoFingerScrollBrokenOut(false),
+	fScrollStartX(0),
+	fScrollStartY(0),
+	fWasMultiFinger(false),
+	fInertiaActive(false),
+	fScrollLockX(0),
+	fScrollLockY(0),
+	fScrollVelX(0),
+	fScrollVelY(0),
+	fInertiaAccumX(0),
+	fInertiaAccumY(0),
+	fLastScrollTime(0),
+	fLastInertiaTime(0),
+	fThreeFingerActive(false),
+	fThreeFingerDragging(false),
+	fThreeFingerAccumX(0),
+	fThreeFingerAccumY(0),
+	fFourFingerActive(false),
+	fFourFingerTriggered(false),
+	fFourFingerStartX(0),
+	fFourFingerStartY(0),
+	fPendingSwipeX(0),
+	fPendingSwipeY(0)
 {
 	CALLED();
-	fPendingTapRelease = false;
-
-	fLatchedClickButton = 0;
-	fPrevPhysicalButtons = 0;
-	fClickStabilizeUntil = 0;
-	fClickStabilizeAccumX = 0;
-	fClickStabilizeAccumY = 0;
-
-	fWasTwoFingerScrolling = false;
-	fTwoFingerScrollBrokenOut = false;
-	fScrollStartX = 0;
-	fScrollStartY = 0;
-	fInertiaActive = false;
-	fScrollLockX = 0;
-	fScrollLockY = 0;
-	fScrollVelX = 0;
-	fScrollVelY = 0;
-	fInertiaAccumX = 0;
-	fInertiaAccumY = 0;
-	fLastScrollTime = 0;
-	fLastInertiaTime = 0;
-
-	fThreeFingerActive = false;
-	fThreeFingerDragging = false;
-	fThreeFingerAccumX = 0;
-	fThreeFingerAccumY = 0;
-
-	fFourFingerActive = false;
-	fFourFingerTriggered = false;
-	fFourFingerStartX = 0;
-	fFourFingerStartY = 0;
-	fPendingSwipeX = 0;
-	fPendingSwipeY = 0;
-	fWasMultiFinger = false;
 }
 
-
-TouchpadMovement::~TouchpadMovement()
-{
+TouchpadMovement::~TouchpadMovement() {
 	CALLED();
 }
 
@@ -585,8 +572,8 @@ TouchpadMovement::ConsumeWorkspaceSwipe(int32& deltaX, int32& deltaY)
 
 
 status_t
-TouchpadMovement::EventToMovement(const touchpad_movement* _event,
-	mouse_movement* movement, bigtime_t& repeatTimeout)
+TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movement* movement,
+	bigtime_t& repeatTimeout)
 {
 	CALLED();
 
@@ -602,6 +589,23 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event,
 		_event->yPosition,
 		_event->zPressure,
 		_event->fingerWidth
+	);
+	TRACE("TM_STATUS: b:0x%" B_PRIx8 " %c%c%c%c%c%c"
+		" dx:%" B_PRId32 " dy:%" B_PRId32
+		" tcks:%" B_PRId32 " cks:%" B_PRId32 "\n",
+		fButtonsState,
+
+		fMovementStarted	? 'M' : 'm',
+		fScrollingStarted	? 'S' : 's',
+		fTapStarted			? 'T' : 't',
+		fTapdragStarted		? 'D' : 'd',
+		fValidEdgeMotion	? 'E' : 'e',
+		fDoubleClick		? 'C' : 'c',
+
+		fTapDeltaX,
+		fTapDeltaY,
+		fTapClicks,
+		fClickCount
 	);
 
 	movement->xdelta = 0;
@@ -681,25 +685,23 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event,
 			_StopInertia();
 		}
 		if ((fSettings.edge_motion
-			& (B_EDGE_MOTION_ON_BUTTON_CLICK_MOVE
-				| B_EDGE_MOTION_ON_BUTTON_CLICK_DRAG)) != 0)
+			& (B_EDGE_MOTION_ON_BUTTON_CLICK_MOVE | B_EDGE_MOTION_ON_BUTTON_CLICK_DRAG)) != 0)
 			fValidEdgeMotion = false;
 	}
 
-	bool isTouching = event->zPressure >= fSpecs.minPressure
+	if (event->zPressure >= fSpecs.minPressure
 		&& event->zPressure < fSpecs.maxPressure
 		&& ((event->fingerWidth >= 4 && event->fingerWidth <= 7)
 			|| two_or_more_fingers(event))
-		&& (event->xPosition != 0 || event->yPosition != 0);
-
-	if (isTouching) {
-		// Any contact immediately stops inertial scrolling, matching macOS.
+		&& (event->xPosition != 0 || event->yPosition != 0)) {
+		// Any contact immediately stops inertial scrolling.
 		_StopInertia();
 
-		bool multiFinger = two_or_more_fingers(event);
-		if (fWasMultiFinger && !multiFinger)
+		// The touch pad is in touch with at least one finger
+		bool isMultiFinger = two_or_more_fingers(event);
+		if (fWasMultiFinger && !isMultiFinger)
 			StartNewMovment();
-		fWasMultiFinger = multiFinger;
+		fWasMultiFinger = isMultiFinger;
 
 		if (!_HandleMultiFingerGestures(event, movement)) {
 			if (!_CheckScrollingToMovement(event, movement))
@@ -710,16 +712,17 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event,
 		_NoTouchToMovement(event, movement);
 	}
 
-	repeatTimeout = B_INFINITE_TIMEOUT;
-	if (fPendingTapRelease || fDoubleClick)
+
+	if (fPendingTapRelease || fDoubleClick) {
 		repeatTimeout = kTapReleaseTimeout;
-	else if (fInertiaActive)
+	} else if (fInertiaActive) {
 		repeatTimeout = kInertiaTickInterval;
-	else if (fTapdragStarted || fValidEdgeMotion) {
+	} else if (fTapdragStarted || fValidEdgeMotion) {
 		// We want the current event to be repeated in 50ms if no other
 		// events occur in the interim.
 		repeatTimeout = 1000 * 50;
-	}
+	} else
+		repeatTimeout = B_INFINITE_TIMEOUT;
 
 	return B_OK;
 }
@@ -887,8 +890,7 @@ TouchpadMovement::_HandleMultiFingerGestures(const touchpad_movement* event,
 
 
 bool
-TouchpadMovement::_ClickFingerButtonEmulator(touchpad_movement *event)
-{
+TouchpadMovement::_ClickFingerButtonEmulator(touchpad_movement *event) {
 	CALLED();
 
 	if (event->buttons != 0) {
@@ -909,8 +911,7 @@ TouchpadMovement::_ClickFingerButtonEmulator(touchpad_movement *event)
 
 
 void
-TouchpadMovement::_SoftwareButtonAreas(touchpad_movement *event)
-{
+TouchpadMovement::_SoftwareButtonAreas(touchpad_movement *event) {
 	CALLED();
 
 	// Software button areas.
@@ -918,13 +919,29 @@ TouchpadMovement::_SoftwareButtonAreas(touchpad_movement *event)
 	//   overlapping the touch area.
 	// - Pretend the the same button is still pressed if the finger hasn't been released regardless
 	//   of its current possition.
+	// TODO:
+	// - Implement top button area.
+	// - Implement trackpoint emulator in an area.
+	//   i.e.: small centered square on the top of the clickpad.
+	// - Make the areas configurable from settings and Input preference app.
+	//   i.e.: to allow switch left and right buttons, etc.
 	if (event->buttons != 0) {
 		if (fSettings.software_button_areas) {
 			if (fButtonsState == 0) {
 				uint32 evaluatePositionX = (event->xPosition == 0) ? fPreviousX : event->xPosition;
 				uint32 evaluatePositionY = (event->yPosition == 0) ? fPreviousY : event->yPosition;
 				if (evaluatePositionY > 0 && evaluatePositionY < (uint32) fSpecs.areaEndY / 5) {
-					// 3 software buttons where the middle button uses 1/6 of the area.
+					#if 0
+					// 2 software buttons:
+					// - Emulates right buttom hardcoded to half left side of the touchpad,
+					//   otherwise left button.
+					if (evaluatePositionX > (uint32) fSpecs.areaEndX / 2) {
+						event->buttons = 2;
+					} else {
+						event->buttons = 1;
+					}
+					#else
+					// 3 software buttons where the the middle button uses 1/6 of the area.
 					if (evaluatePositionX > (uint32) fSpecs.areaEndX / 12 * 7) {
 						event->buttons = 2;
 					} else if (evaluatePositionX > (uint32) fSpecs.areaEndX / 12 * 5) {
@@ -933,6 +950,7 @@ TouchpadMovement::_SoftwareButtonAreas(touchpad_movement *event)
 					} else {
 						event->buttons = 1;
 					}
+					#endif
 				}
 			} else {
 				event->buttons = fButtonsState;
@@ -940,7 +958,6 @@ TouchpadMovement::_SoftwareButtonAreas(touchpad_movement *event)
 		}
 	}
 }
-
 
 // in pixel per second
 const int32 kEdgeMotionSpeed = 200;
@@ -1381,7 +1398,7 @@ TouchpadMovement::_CheckTapStarted(const touchpad_movement *event)
 		tap = fSettings.tapgesture_sensibility > 0;
 		maxDuration = min_c(kNoPressureTapBase
 			+ fSettings.tapgesture_sensibility * kNoPressureTapStep,
-			(bigtime_t)fTapTimeOUT);
+			kNoPressureTapMax);
 	} else {
 		// use only a fraction of pressure range, the max pressure seems to be
 		// to high

@@ -180,6 +180,22 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 
 
 void
+AutoconfigLooper::_RequestAutoJoin()
+{
+	uint32_t sequence = 0;
+	if (!fAutoJoin.OnScan(system_time(),
+			(fLastMediaStatus & IFM_ACTIVE) != 0, sequence)) {
+		return;
+	}
+
+	BMessage message(kMsgAutoJoinNetwork);
+	message.AddString("device", fDevice);
+	message.AddUInt32("sequence", (uint32)sequence);
+	fTarget.SendMessage(&message, this);
+}
+
+
+void
 AutoconfigLooper::_ReadyToRun()
 {
 	start_watching_network(
@@ -206,14 +222,8 @@ AutoconfigLooper::_ReadyToRun()
 			uint32 count = 0;
 			if (device.GetNetworks(networks, count) == B_OK) {
 				delete[] networks;
-				uint32_t sequence = 0;
-				if (count > 0 && fAutoJoin.OnScan(system_time(), false,
-						sequence)) {
-					BMessage join(kMsgAutoJoinNetwork);
-					join.AddString("device", fDevice);
-					join.AddUInt32("sequence", (uint32)sequence);
-					fTarget.SendMessage(&join, this);
-				}
+				if (count > 0)
+					_RequestAutoJoin();
 			}
 		}
 	}
@@ -281,17 +291,7 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 
 		case B_NETWORK_WLAN_SCANNED:
 		{
-			uint32_t sequence = 0;
-			if (!fAutoJoin.OnScan(system_time(),
-					(fLastMediaStatus & IFM_ACTIVE) != 0, sequence)) {
-				// We already have a link or are already joining.
-				break;
-			}
-
-			BMessage message(kMsgAutoJoinNetwork);
-			message.AddString("device", fDevice);
-			message.AddUInt32("sequence", (uint32)sequence);
-			fTarget.SendMessage(&message, this);
+			_RequestAutoJoin();
 			break;
 		}
 	}

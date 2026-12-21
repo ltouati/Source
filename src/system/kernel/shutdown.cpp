@@ -24,6 +24,7 @@ static shutdown_hook_entry sShutdownHooks[MAX_SHUTDOWN_HOOKS];
 static int32 sShutdownHookCount = 0;
 static int32 sShutdownInProgress = 0;
 static int32 sShutdownHooksRunning = 0;
+static int32 sShutdownHooksRan = 0;
 
 
 status_t
@@ -33,8 +34,10 @@ register_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 		return B_BAD_VALUE;
 
 	InterruptsSpinLocker locker(sShutdownHooksLock);
-	if (gKernelShutdown || atomic_get(&sShutdownHooksRunning) != 0)
+	if (gKernelShutdown || atomic_get(&sShutdownHooksRunning) != 0
+		|| atomic_get(&sShutdownHooksRan) != 0) {
 		return B_BUSY;
+	}
 	for (int32 i = 0; i < sShutdownHookCount; i++) {
 		if (sShutdownHooks[i].hook == hook
 			&& sShutdownHooks[i].cookie == cookie) {
@@ -51,6 +54,10 @@ register_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 }
 
 
+/*!	Unregisters a previously registered shutdown hook and waits for any
+	in-flight run_shutdown_hooks() invocation to finish. Must not be called
+	from within a shutdown hook or with interrupts disabled (uses snooze()).
+*/
 status_t
 unregister_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 {
@@ -84,6 +91,9 @@ unregister_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 static void
 run_shutdown_hooks(bool reboot)
 {
+	if (atomic_test_and_set(&sShutdownHooksRan, 1, 0) != 0)
+		return;
+
 	shutdown_hook_entry hooks[MAX_SHUTDOWN_HOOKS];
 	int32 count = 0;
 
@@ -132,11 +142,15 @@ system_shutdown(bool reboot)
 	
 	sync();
 
-	// Give kernel drivers (e.g. IOMMU/VFIO passthrough) a chance to quiesce
-	// hardware DMA and remapping before ACPI/firmware reset or power-off.
+	// Give kernel drivers a chance to quiesce hardware DMA and device state
+	// before ACPI/firmware reset or power-off.
 	run_shutdown_hooks(reboot);
 
-	return arch_cpu_shutdown(reboot);
+	status_t status = arch_cpu_shutdown(reboot);
+	// Clear the in-progress guard on return (e.g. power-off unsupported) so a
+	// subsequent fallback _kern_shutdown(true) reboot from registrar succeeds.
+	atomic_set(&sShutdownInProgress, 0);
+	return status;
 }
 
 

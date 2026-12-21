@@ -420,10 +420,10 @@ virtio_update_thread(void *arg)
 {
 	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)arg;
 	virtio_gpu_shared_info* shared = info->sharedInfo;
-	const bigtime_t kRefreshInterval = 20000;
-	shared->refresh_interval = kRefreshInterval;
 	virtio_gpu_damage_state damage = { atomic_get(&shared->damage_sequence),
 		false };
+	const bigtime_t kRefreshInterval = 20000;
+	shared->refresh_interval = kRefreshInterval;
 
 	while (info->updateThreadRunning) {
 		bigtime_t start = system_time();

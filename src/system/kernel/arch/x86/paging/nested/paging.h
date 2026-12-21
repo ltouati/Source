@@ -31,6 +31,7 @@
 #define EPT_PTE_PRESENT				(1LL << 0) // FIXME: actually READABLE
 #define EPT_PTE_WRITABLE			(1LL << 1)
 #define EPT_PTE_EXECUTABLE			(1LL << 2)
+#define EPT_PTE_PROTECTION_MASK		(EPT_PTE_WRITABLE | EPT_PTE_EXECUTABLE)
 #define EPT_PTE_IGNORE_PAT			(1LL << 6)
 #define EPT_PTE_ACCESSED			(1LL << 8)
 #define EPT_PTE_DIRTY				(1LL << 9)

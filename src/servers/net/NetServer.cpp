@@ -329,8 +329,8 @@ save_wifi_hint(const char* device, uint16 freq, const char* ssid)
 			close(inFd);
 		} else {
 			char line[256];
-			for (int32 count = 0; count < 64
-				&& fgets(line, sizeof(line), file) != NULL; count++) {
+			while (hints.size() < 64
+				&& fgets(line, sizeof(line), file) != NULL) {
 				const char* parsedDevice = NULL;
 				const char* parsedSsid = NULL;
 				uint16 parsedFreq = 0;
@@ -957,10 +957,6 @@ NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 
 	BNetworkDevice networkDevice(name);
 	policyInput.isWireless = networkDevice.IsWireless();
-	if (!autoConfigured && policyInput.isWireless && !networkDevice.HasLink()
-		&& (interface.Flags() & IFF_UP) != 0) {
-		_ApplyWifiScanHint(name);
-	}
 	policyInput.isLoopback = (interface.Flags() & IFF_LOOPBACK) != 0;
 	policyInput.isEthernetOrWireless = policyInput.isWireless
 		|| (!policyInput.isLoopback
@@ -969,6 +965,11 @@ NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 
 	InterfaceAutoconfigDecision policy
 		= resolve_interface_autoconfig(policyInput);
+
+	if (policy.needsLooper && (interface.Flags() & IFF_UP) != 0
+		&& policyInput.isWireless && !networkDevice.HasLink()) {
+		_ApplyWifiScanHint(name);
+	}
 
 	// When automatic IPv6 configuration runs, SLAACClient creates the
 	// link-local address itself after duplicate-address detection. Static

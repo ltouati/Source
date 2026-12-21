@@ -174,7 +174,6 @@ enum {
 	AS_SET_DPMS,
 	AS_GET_DPMS_STATE,
 	AS_GET_DPMS_CAPABILITIES,
-	AS_SET_DISPLAY_SUSPENDED,
 
 	AS_SCREEN_SET_BRIGHTNESS,
 	AS_SCREEN_GET_BRIGHTNESS,
@@ -422,11 +421,17 @@ enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
-// RenkuOS: Mode-B zero-readback 3D VRAM overlay registration.
+// RenkuOS: suspend or resume the display via optional accelerant power hooks.
+// Root-only; takes a bool (suspended) and replies with status_t.
+enum {
+	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
+};
+
+// RenkuOS: hardware composition layer registration for external buffers.
 // Payload: int32 clientToken, uint32 scanoutToken (0 = clear),
 // uint32 srcWidth, uint32 srcHeight, uint32 flags, BRect viewFrameInWindow.
-// Replies B_OK + uint8 active (1 if hardware VRAM overlay is active and
-// unobstructed; 0 if client should fall back to 2D BBitmap drawing).
+// Replies B_OK + uint8 active (1 if hardware layer is active; 0 if client
+// should fall back to 2D BBitmap drawing).
 enum {
 	AS_SET_3D_OVERLAY			= 'RS3o',
 };

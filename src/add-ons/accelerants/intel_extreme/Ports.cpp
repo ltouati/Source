@@ -2686,6 +2686,12 @@ DigitalDisplayInterface::SetPipe(Pipe* pipe)
 			pipe->Index(), PortIndex());
 	}
 
+	if (_IsHaswellHdmiPort()) {
+		hsw_mmio_ops ops;
+		init_hsw_mmio_ops(&ops);
+		hsw_enable_power_well(&ops);
+	}
+
 	fPipe = pipe;
 
 	if (fPipe == NULL)
@@ -3277,7 +3283,7 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 
 	const bool haswellEdp = _IsInternalPanel()
 		&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS)
-		&& hsw_edp_uses_pipe_a(read32(PIPE_DDI_FUNC_CTL_EDP));
+		&& hsw_edp_uses_pipe_a(read32(HSW_TRANS_DDI_FUNC_CTL_EDP));
 
 	// Setup PanelFitter (Haswell eDP reprograms PIPESRC_A, Panel Fitter A,
 	// and TRANS_DDI_FUNC_CTL_EDP atomically while Transcoder eDP is off below).

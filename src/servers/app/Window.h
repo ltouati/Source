@@ -563,7 +563,6 @@ private:
 			BLocker				fUpdatingLock;
 			BRegion				fUpdatingRegion;
 			bigtime_t			fUpdatingSince;
-			uint32				fUpdatingHeldCount;
 			// The background drawn to newly exposed parts, which has to
 			// reach the screen at once.
 			BRegion				fExposedRegion;
@@ -574,7 +573,7 @@ private:
 			// See CompositeContentRegion().
 			BRegion				fCompositeContentRegion;
 
-			// Optional GPU VRAM 3D overlay metadata (kept last for ABI).
+			// Optional hardware composition layer metadata (kept last for ABI).
 			mutable BLocker		fOverlay3DLock;
 			uint32				fHardwareOverlay3DImageId;
 			uint32				fHardwareOverlay3DWidth;

@@ -8,6 +8,7 @@
 
 #include <vector>
 
+#include <Accelerant.h>
 #include <GraphicsDefs.h>
 #include <Locker.h>
 #include <OS.h>
@@ -15,10 +16,10 @@
 #include <Region.h>
 
 #include "GlassBlur.h"
-#include "HWInterface.h"
 
 
 class Desktop;
+class HWInterface;
 class RenderingBuffer;
 class Window;
 class WindowWobble;
@@ -51,8 +52,8 @@ public:
 			// anywhere, and doesn't wait for anything.
 			void				Composite(const BRegion& damage);
 
-			// Schedules a hardware layer-only update (swapchain token swap)
-			// without re-compositing unchanged 2D desktop pixels.
+			// Schedules a hardware layer-only update (swapchain flip or
+			// same-token poke) without re-compositing unchanged 2D pixels.
 			void				SyncOverlaysOnly();
 
 			// The frame that will show what is passed to Composite() from now
@@ -133,9 +134,10 @@ private:
 
 			struct PendingOverlays {
 				static const uint32 kMax = 32;
-				HWInterface::HardwareOverlay3D overlays[kMax];
-				uint32 count;
-				bool dirty;
+				accelerant_layer layers[kMax];
+				team_id			teams[kMax];
+				uint32			count;
+				bool			dirty;
 				PendingOverlays() : count(0), dirty(false) {}
 			};
 
@@ -155,8 +157,12 @@ private:
 			uint32				_CollectHardware3DOverlays(
 									HWInterface* interface,
 									RenderingBuffer* target,
-									HWInterface::HardwareOverlay3D* out,
-									uint32 maxOut, BRegion& underlayRegion);
+									accelerant_layer* outLayers,
+									team_id* outTeams, uint32 maxOut,
+									BRegion& underlayRegion);
+			void				_CommitPendingLayers(HWInterface* interface,
+									const accelerant_layer* layers,
+									const team_id* teams, uint32 count);
 			void				_PunchUnderlay(RenderingBuffer* target,
 									const BRegion& region);
 
