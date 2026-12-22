@@ -144,7 +144,8 @@ private:
 			void				_RememberNetwork(const BMessage& message);
 			void				_ApplyWifiScanHint(const char* device);
 			void				_SaveWifiScanHint(const char* device);
-			void				_InterfaceConfigured(const char* device);
+			void				_InterfaceConfigured(
+									const BMessage& configuration);
 			status_t			_LeaveNetwork(const BMessage& message);
 
 			status_t			_ConvertNetworkToSettings(BMessage& message);
@@ -442,7 +443,7 @@ NetServer::MessageReceived(BMessage* message)
 		{
 			status_t status = _ConfigureInterface(*message);
 			if (status == B_OK && message->GetBool("auto_configured", false))
-				_InterfaceConfigured(message->GetString("device", ""));
+				_InterfaceConfigured(*message);
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -801,6 +802,9 @@ NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 	if (message.FindInt32("flags", &flags) != B_OK)
 		flags = IFF_UP;
 
+	// The flags of the addresses set from this message
+	uint32 addressFlags = 0;
+
 	bool autoConfigured = false;
 	if (message.FindBool("auto_configured", &autoConfigured) == B_OK
 			&& autoConfigured) {
@@ -810,6 +814,7 @@ NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 			return B_INTERRUPTED;
 
 		flags |= IFF_AUTO_CONFIGURED;
+		addressFlags |= IFAF_AUTO_CONFIGURED;
 	} else {
 		_QuitLooperForDevice(name);
 	}
@@ -875,6 +880,7 @@ NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 				interfaceAddress.SetBroadcast(addressSettings.Broadcast());
 			else if (!addressSettings.Peer().IsEmpty())
 				interfaceAddress.SetDestination(addressSettings.Peer());
+			interfaceAddress.SetFlags(addressFlags);
 
 			status_t status = interface.SetAddress(interfaceAddress);
 			if (status != B_OK) {
@@ -903,10 +909,13 @@ NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 		// set flags
 
 		if (flags != 0) {
-			int32 newFlags = interface.Flags();
-			newFlags = (newFlags & ~IFF_CONFIGURING) | flags;
-			if (!autoConfigured)
-				newFlags &= ~IFF_AUTO_CONFIGURED;
+			int32 newFlags = interface.Flags() | flags;
+			if (!autoConfigured) {
+				// The auto-configuration looper has been stopped. When it runs,
+				// it clears IFF_CONFIGURING itself once it no longer configures
+				// any address family.
+				newFlags &= ~(IFF_AUTO_CONFIGURED | IFF_CONFIGURING);
+			}
 
 			status_t status = interface.SetFlags(newFlags);
 			if (status != B_OK) {
@@ -2081,10 +2090,14 @@ NetServer::_SaveWifiScanHint(const char* device)
 }
 
 
-/*!	The DHCP client configured \a device: whatever network it is on works. */
+/*!	The device of \a configuration was configured automatically:
+	whatever network it is on works.
+*/
 void
-NetServer::_InterfaceConfigured(const char* device)
+NetServer::_InterfaceConfigured(const BMessage& configuration)
 {
+	const char* device = configuration.GetString("device", "");
+
 	std::map<std::string, BMessage>::iterator pending
 		= fPendingJoins.find(device);
 	if (pending != fPendingJoins.end()) {
@@ -2095,8 +2108,18 @@ NetServer::_InterfaceConfigured(const char* device)
 	_SaveWifiScanHint(device);
 
 	AutoconfigLooper* looper = _LooperForDevice(device);
-	if (looper != NULL)
-		looper->PostMessage(kMsgInterfaceConfigured);
+	if (looper == NULL)
+		return;
+
+	// Tell the looper which address families are configured now
+	BMessage configured(kMsgInterfaceConfigured);
+	BMessage addressMessage;
+	for (int32 index = 0; configuration.FindMessage("address", index,
+			&addressMessage) == B_OK; index++) {
+		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
+		configured.AddInt32("family", addressSettings.Family());
+	}
+	looper->PostMessage(&configured);
 }
 
 

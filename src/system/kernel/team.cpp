@@ -1501,6 +1501,10 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 		return B_BAD_ADDRESS;
 	}
 
+	// the aligned tail is copied to the new image's stack as well
+	memset((char*)flatArgs + flatArgsSize, 0,
+		_ALIGN(flatArgsSize) - flatArgsSize);
+
 	// check and relocate the array
 	status_t error = B_OK;
 	// the strings follow the two NULL terminated pointer arrays
@@ -2057,7 +2061,10 @@ exec_team_args(struct team_arg* teamArgs)
 	team_kill_other_threads_locked(teamLocker, nubThreadID);
 
 	team->DeleteUserTimers(true);
-	team->ResetSignalsOnExec();
+	{
+		InterruptsSpinLocker signalLocker(team->signal_lock);
+		team->ResetSignalsOnExec();
+	}
 
 	teamLocker.Unlock();
 
@@ -2286,7 +2293,10 @@ fork_team(void)
 	atomic_set(&team->jail, atomic_get(&parentTeam->jail));
 
 	// inherit signal handlers
-	team->InheritSignalActions(parentTeam);
+	{
+		InterruptsSpinLocker signalLocker(parentTeam->signal_lock);
+		team->InheritSignalActions(parentTeam);
+	}
 
 	team->Unlock();
 	parentTeam->UnlockTeamAndProcessGroup();
@@ -2750,7 +2760,7 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 		// all our children are dead and fail with ECHILD. We check the
 		// condition at this point.
 		if (!ignoreFoundEntriesChecked) {
-			teamLocker.Lock();
+			InterruptsSpinLocker signalLocker(team->signal_lock);
 
 			struct sigaction& handler = team->SignalActionFor(SIGCHLD);
 			if ((handler.sa_flags & SA_NOCLDWAIT) != 0
@@ -2758,7 +2768,7 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 				ignoreFoundEntries = true;
 			}
 
-			teamLocker.Unlock();
+			signalLocker.Unlock();
 
 			ignoreFoundEntriesChecked = true;
 		}
@@ -2769,6 +2779,8 @@ wait_for_child(pid_t child, uint32 flags, siginfo_t& _info,
 	// When we got here, we have a valid death entry, and already got
 	// unregistered from the team or group. Fill in the returned info.
 	memset(&_info, 0, sizeof(_info));
+	memset(&_usage_info, 0, sizeof(_usage_info));
+		// stopped and continued children have no usage info
 	_info.si_signo = SIGCHLD;
 	_info.si_pid = foundEntry.thread;
 	_info.si_uid = foundEntry.signaling_user;
@@ -3220,12 +3232,12 @@ team_set_foreground_process_group(void* tty, pid_t processGroupID)
 	// If we are a background group, we can do that unharmed only when we
 	// ignore or block SIGTTOU. Otherwise the group gets a SIGTTOU.
 	if (session->foreground_group != -1
-		&& session->foreground_group != team->group_id
-		&& team->SignalActionFor(SIGTTOU).sa_handler != SIG_IGN
-		&& (thread->sig_block_mask & SIGNAL_TO_MASK(SIGTTOU)) == 0) {
+		&& session->foreground_group != team->group_id) {
 		InterruptsSpinLocker signalLocker(team->signal_lock);
 
-		if (!is_team_signal_blocked(team, SIGTTOU)) {
+		if (team->SignalActionFor(SIGTTOU).sa_handler != SIG_IGN
+			&& (thread->sig_block_mask & SIGNAL_TO_MASK(SIGTTOU)) == 0
+			&& !is_team_signal_blocked(team, SIGTTOU)) {
 			pid_t groupID = team->group_id;
 
 			signalLocker.Unlock();
@@ -4699,6 +4711,8 @@ _user_get_team_usage_info(team_id team, int32 who, team_usage_info* userInfo,
 		return B_BAD_VALUE;
 
 	team_usage_info info;
+	memset(&info, 0, sizeof(info));
+		// it is copied out also when the call failed
 	status_t status = common_get_team_usage_info(team, who, &info,
 		B_CHECK_PERMISSION);
 

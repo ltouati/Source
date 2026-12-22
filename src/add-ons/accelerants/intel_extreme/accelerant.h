@@ -107,6 +107,9 @@ extern status_t assign_pipes(void);
 extern void init_hsw_mmio_ops(struct hsw_mmio_ops* ops);
 extern void refresh_hotplug_ports(void);
 
+// cursor.cpp
+extern void vlv_update_cursor_b(void);
+
 // dpms.cpp
 extern void enable_display_plane(bool enable);
 extern void set_display_power_mode(uint32 mode);
