@@ -220,6 +220,14 @@ private:
 			accelerant_get_present_feedback fAccGetPresentFeedback;
 
 			update_connected_displays fAccUpdateConnectedDisplays;
+
+			// damage reporting hooks
+			accelerant_flush_region	fAccFlushRegion;
+			accelerant_set_damage_reporting fAccSetDamageReporting;
+			BLocker				fDamageReportingLock;
+			bool				fDamageReportingRequested;
+			bool				fHasBackBuffer;
+			accelerant_get_present_feedback fAccGetPresentFeedback;
 			thread_id			fDisplayThread;
 			sem_id				fDisplayQuitSem;
 			bool				fInternalPanelOn;

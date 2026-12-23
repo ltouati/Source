@@ -154,6 +154,12 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccGetPresentFeedback(NULL),
 
 	fAccUpdateConnectedDisplays(NULL),
+	fAccFlushRegion(NULL),
+	fAccSetDamageReporting(NULL),
+	fDamageReportingLock("damage reporting"),
+	fDamageReportingRequested(false),
+	fHasBackBuffer(false),
+	fAccGetPresentFeedback(NULL),
 	fDisplayThread(-1),
 	fDisplayQuitSem(-1),
 	fInternalPanelOn(true),
@@ -510,6 +516,17 @@ AccelerantHWInterface::_SetupDefaultHooks()
 		B_ACCELERANT_SET_HDR_METADATA, NULL);
 	fAccUpdateConnectedDisplays = (update_connected_displays)fAccelerantHook(
 		B_UPDATE_CONNECTED_DISPLAYS, NULL);
+	fAccGetPresentFeedback
+		= (accelerant_get_present_feedback)fAccelerantHook(
+			B_ACCELERANT_GET_PRESENT_FEEDBACK, NULL);
+
+	// damage reporting
+	fAccFlushRegion = (accelerant_flush_region)fAccelerantHook(
+		B_ACCELERANT_FLUSH_REGION, NULL);
+	fAccSetDamageReporting = (accelerant_set_damage_reporting)fAccelerantHook(
+		B_ACCELERANT_SET_DAMAGE_REPORTING, NULL);
+	if (fAccFlushRegion == NULL)
+		fAccSetDamageReporting = NULL;
 
 	return B_OK;
 }
@@ -1404,6 +1421,22 @@ AccelerantHWInterface::_HotplugWatcher()
 	}
 
 	return B_OK;
+}
+
+
+status_t
+AccelerantHWInterface::GetPresentFeedback(
+	accelerant_present_feedback* feedback)
+{
+	if (fAccGetPresentFeedback == NULL)
+		return B_NOT_SUPPORTED;
+	if (feedback == NULL
+		|| !present_feedback_size_valid(feedback->size,
+			sizeof(accelerant_present_feedback))) {
+		return B_BAD_VALUE;
+	}
+
+	return fAccGetPresentFeedback(feedback);
 }
 
 

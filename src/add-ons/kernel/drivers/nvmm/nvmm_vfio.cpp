@@ -49,6 +49,7 @@ extern "C" {
 #define PCI_AF_STATUS_TP		(1U << 0)
 
 #define PCI_EXT_CAP_ID_ACS		0x000DU
+#define PCI_ACS_CAP_OFF			0x04U
 #define PCI_ACS_CTRL_OFF		0x06U
 #define PCI_ACS_CTRL_SV			(1U << 0)
 #define PCI_ACS_CTRL_RR			(1U << 2)
@@ -59,6 +60,7 @@ extern "C" {
 
 #define PCIE_CAPS_PORT_TYPE_MASK	0x00F0U
 #define PCIE_CAPS_PORT_TYPE_SHIFT	4U
+#define PCIE_PORT_TYPE_ROOT_PORT	0x4U
 #define PCIE_PORT_TYPE_DOWNSTREAM	0x6U
 #define PCIE_PORT_TYPE_PCIE_TO_PCI	0x7U
 
@@ -899,7 +901,35 @@ nvmm_pt_device_has_acs_isolation(pci_module_info *pci, uint8_t bus,
 		(uint16_t)(acs_off + PCI_ACS_CTRL_OFF), 2);
 	if (ctrl == UINT16_MAX)
 		return false;
-	return (ctrl & PCI_ACS_ISOLATION_MASK) == PCI_ACS_ISOLATION_MASK;
+	if ((ctrl & PCI_ACS_ISOLATION_MASK) == PCI_ACS_ISOLATION_MASK)
+		return true;
+
+	/*
+	 * Firmware (UEFI/BIOS) often leaves PCI_ACS_CTRL cleared at cold boot
+	 * even when the Root Port or Switch Downstream Port advertises full
+	 * ACS isolation in PCI_ACS_CAP. Enable it here (matching Linux's
+	 * pci_enable_acs()) and verify hardware latched the isolation bits.
+	 */
+	uint16_t cap = (uint16_t)pci->read_pci_config(bus, dev, func,
+		(uint16_t)(acs_off + PCI_ACS_CAP_OFF), 2);
+	if (cap == UINT16_MAX
+		|| (cap & PCI_ACS_ISOLATION_MASK) != PCI_ACS_ISOLATION_MASK) {
+		return false;
+	}
+	pci->write_pci_config(bus, dev, func,
+		(uint16_t)(acs_off + PCI_ACS_CTRL_OFF), 2,
+		(uint32_t)(ctrl | PCI_ACS_ISOLATION_MASK));
+	uint16_t readback = (uint16_t)pci->read_pci_config(bus, dev, func,
+		(uint16_t)(acs_off + PCI_ACS_CTRL_OFF), 2);
+	if (readback == UINT16_MAX)
+		return false;
+	if ((readback & PCI_ACS_ISOLATION_MASK) == PCI_ACS_ISOLATION_MASK) {
+		dprintf("nvmm_pt: enabled PCIe ACS isolation on %02x:%02x.%u "
+			"(cap=0x%04x ctrl=0x%04x->0x%04x)\n",
+			bus, dev, func, cap, ctrl, readback);
+		return true;
+	}
+	return false;
 }
 
 
@@ -929,6 +959,54 @@ nvmm_pt_find_parent_bridge(pci_module_info *pci, uint8_t target_bus,
 }
 
 
+static bool
+nvmm_pt_is_amd_vendor(uint16_t vendor_id)
+{
+	return vendor_id == 0x1002U || vendor_id == 0x1022U;
+}
+
+
+/*
+ * AMD Ryzen APU internal SoC functions (e.g. Radeon iGPU + HDMI HDA + PSP +
+ * xHCI sharing 11:00.x behind an AMD Internal GPP Root Port such as 00:08.1)
+ * sit on AMD's internal NBIO fabric with no peer-to-peer DMA, so their PCIe
+ * ACS capability/control bits read 0 (matching Linux's AMD multifunction ACS
+ * quirk). Treat those siblings as isolated only when both endpoints are
+ * AMD/ATI and their immediate parent is a bus-0 AMD PCIe Root Port with full
+ * PCIe ACS isolation enabled.
+ */
+static bool
+nvmm_pt_is_amd_soc_root_port_isolated(pci_module_info *pci,
+	const pci_info &info)
+{
+	if (info.bus == 0 || !nvmm_pt_is_amd_vendor(info.vendor_id))
+		return false;
+
+	pci_info br;
+	if (!nvmm_pt_find_parent_bridge(pci, info.bus, &br))
+		return false;
+	if (br.bus != 0 || br.vendor_id != 0x1022U)
+		return false;
+
+	uint8_t pcie_off = 0;
+	if (pci->find_pci_capability(br.bus, br.device, br.function,
+		PCI_CAP_ID_PCIE, &pcie_off) != B_OK || pcie_off == 0) {
+		return false;
+	}
+	uint16_t pcie_caps = (uint16_t)pci->read_pci_config(br.bus,
+		br.device, br.function, (uint16_t)(pcie_off + 2), 2);
+	if (pcie_caps == UINT16_MAX)
+		return false;
+	uint8_t port_type = (uint8_t)((pcie_caps & PCIE_CAPS_PORT_TYPE_MASK)
+		>> PCIE_CAPS_PORT_TYPE_SHIFT);
+	if (port_type != PCIE_PORT_TYPE_ROOT_PORT)
+		return false;
+
+	return nvmm_pt_device_has_acs_isolation(pci, br.bus, br.device,
+		br.function);
+}
+
+
 static int
 nvmm_pt_validate_isolation(pci_module_info *pci, const pci_info &info)
 {
@@ -936,11 +1014,14 @@ nvmm_pt_validate_isolation(pci_module_info *pci, const pci_info &info)
 	 * 1. Check multifunction siblings on (bus, dev). If a sibling exists
 	 *    without PCIe ACS isolation on both functions, only allow co-located
 	 *    display + companion HDA functions (e.g. dGPU 01:00.0 + HDMI HDA
-	 *    01:00.1). Reject any unisolated non-companion sibling (e.g. PCH
-	 *    devices or ivshmem sharing a multifunction slot).
+	 *    01:00.1) or AMD Ryzen APU internal SoC multifunction siblings behind
+	 *    an ACS-isolated bus-0 AMD Root Port. Reject any unisolated
+	 *    non-companion sibling (e.g. PCH devices or ivshmem sharing a slot).
 	 */
 	bool self_acs = nvmm_pt_device_has_acs_isolation(pci, info.bus,
 		info.device, info.function);
+	bool amd_soc_isolated = !self_acs
+		&& nvmm_pt_is_amd_soc_root_port_isolated(pci, info);
 	pci_info peer;
 	for (long idx = 0; pci->get_nth_pci_info(idx, &peer) == B_OK; idx++) {
 		if (peer.bus != info.bus || peer.device != info.device
@@ -950,6 +1031,8 @@ nvmm_pt_validate_isolation(pci_module_info *pci, const pci_info &info)
 		bool peer_acs = nvmm_pt_device_has_acs_isolation(pci, peer.bus,
 			peer.device, peer.function);
 		if (self_acs && peer_acs)
+			continue;
+		if (amd_soc_isolated && nvmm_pt_is_amd_vendor(peer.vendor_id))
 			continue;
 		if (!nvmm_pt_class_allowed(peer))
 			return EPERM;

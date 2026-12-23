@@ -194,6 +194,8 @@ MovementMaker::MovementMaker()
 	fPreviousY(0),
 	fDeltaSumX(0),
 	fDeltaSumY(0),
+	fIdlePacketsX(0),
+	fIdlePacketsY(0),
 	fUnitScale(0),
 	fPositionX(0),
 	fPositionY(0),
