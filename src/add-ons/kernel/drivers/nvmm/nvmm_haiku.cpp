@@ -64,23 +64,29 @@ x86_get_cpuid2(uint32_t eax, uint32_t ecx, cpuid_desc_t *descriptors)
 }
 
 
-static uint8 sHostFpuState[SMP_MAX_CPUS][512] __attribute__((aligned(64)));
+static uint8 sHostFpuState[SMP_MAX_CPUS][832] __attribute__((aligned(64)));
 static uint64 sHostDbRegs[SMP_MAX_CPUS][6];
+static int32 sHostXsaveMask = -1;
 
 
 extern "C" int
 haiku_get_xsave_mask()
 {
-	cpuid_info info;
-	if (get_current_cpuid(&info, 1, 0) != B_OK)
-		return 0;
-	if ((info.regs.ecx & IA32_FEATURE_EXT_OSXSAVE) == 0)
-		return 0;
-	if ((x86_get_cr4() & CR4_OSXSAVE) == 0)
-		return 0;
+	int32 cached = atomic_get(&sHostXsaveMask);
+	if (cached >= 0)
+		return (int)cached;
 
-	// NVMM doesn't support any registers beyond SSE (yet).
-	return IA32_XCR0_X87 | IA32_XCR0_SSE;
+	// Read CR4.OSXSAVE directly rather than cached per-CPU CPUID bits:
+	// arch_cpu_init_post_vm() enables CR4.OSXSAVE and sets XCR0 on all CPUs,
+	// but only updates the cached OSXSAVE feature bit on gCPU[0].
+	int32 mask = 0;
+	if ((x86_read_cr4() & IA32_CR4_OSXSAVE) != 0) {
+		uint64_t xcr0 = x86_get_xcr(0);
+		mask = (int32)(xcr0
+			& (IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX));
+	}
+	atomic_set(&sHostXsaveMask, mask);
+	return (int)mask;
 }
 
 
@@ -89,7 +95,16 @@ haiku_curthread_save_fpu()
 {
 	int32 cpu = smp_get_current_cpu();
 	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
-	asm volatile("fxsaveq %0" : "=m" (sHostFpuState[cpu][0]) :: "memory");
+	if ((haiku_get_xsave_mask() & IA32_XCR0_AVX) != 0) {
+		uint32_t low = IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX;
+		uint32_t high = 0;
+		asm volatile("xsave64 (%[area])"
+			:
+			: [area] "r" (&sHostFpuState[cpu][0]), "a" (low), "d" (high)
+			: "memory");
+	} else {
+		asm volatile("fxsaveq %0" : "=m" (sHostFpuState[cpu][0]) :: "memory");
+	}
 }
 
 
@@ -98,7 +113,16 @@ haiku_curthread_restore_fpu()
 {
 	int32 cpu = smp_get_current_cpu();
 	ASSERT(cpu >= 0 && cpu < SMP_MAX_CPUS);
-	asm volatile("fxrstorq %0" :: "m" (sHostFpuState[cpu][0]) : "memory");
+	if ((haiku_get_xsave_mask() & IA32_XCR0_AVX) != 0) {
+		uint32_t low = IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX;
+		uint32_t high = 0;
+		asm volatile("xrstor64 (%[area])"
+			:
+			: [area] "r" (&sHostFpuState[cpu][0]), "a" (low), "d" (high)
+			: "memory");
+	} else {
+		asm volatile("fxrstorq %0" :: "m" (sHostFpuState[cpu][0]) : "memory");
+	}
 }
 
 
@@ -116,6 +140,17 @@ haiku_save_fpu(void* area, uint64_t xsave_features)
 		case IA32_XCR0_X87 | IA32_XCR0_SSE:
 			asm volatile("fxsaveq %0" : "=m" (*(char*)area));
 			break;
+
+		case IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX:
+		{
+			uint32_t low = (uint32_t)xsave_features;
+			uint32_t high = (uint32_t)(xsave_features >> 32);
+			asm volatile("xsave64 (%[area])"
+				:
+				: [area] "r" (area), "a" (low), "d" (high)
+				: "memory");
+			break;
+		}
 
 		default:
 			panic("nvmm save_fpu: unimplemented xsave_features state");
@@ -136,6 +171,17 @@ haiku_restore_fpu(const void* area, uint64_t xsave_features)
 		case IA32_XCR0_X87 | IA32_XCR0_SSE:
 			asm volatile("fxrstorq %0" :: "m" (*(const char*)area));
 			break;
+
+		case IA32_XCR0_X87 | IA32_XCR0_SSE | IA32_XCR0_AVX:
+		{
+			uint32_t low = (uint32_t)xsave_features;
+			uint32_t high = (uint32_t)(xsave_features >> 32);
+			asm volatile("xrstor64 (%[area])"
+				:
+				: [area] "r" (area), "a" (low), "d" (high)
+				: "memory");
+			break;
+		}
 
 		default:
 			panic("nvmm restore_fpu: unimplemented xsave_features state");
