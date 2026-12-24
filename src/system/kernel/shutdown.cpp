@@ -15,8 +15,9 @@
 #define MAX_SHUTDOWN_HOOKS	16
 
 struct shutdown_hook_entry {
-	kernel_shutdown_hook	hook;
-	void*					cookie;
+	kernel_shutdown_hook		hook;
+	kernel_shutdown_abort_hook	abort_hook;
+	void*						cookie;
 };
 
 static spinlock sShutdownHooksLock = B_SPINLOCK_INITIALIZER;
@@ -28,7 +29,8 @@ static int32 sShutdownHooksRan = 0;
 
 
 status_t
-register_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
+register_kernel_shutdown_hook(kernel_shutdown_hook hook,
+	kernel_shutdown_abort_hook abortHook, void* cookie)
 {
 	if (hook == NULL)
 		return B_BAD_VALUE;
@@ -41,6 +43,7 @@ register_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 	for (int32 i = 0; i < sShutdownHookCount; i++) {
 		if (sShutdownHooks[i].hook == hook
 			&& sShutdownHooks[i].cookie == cookie) {
+			sShutdownHooks[i].abort_hook = abortHook;
 			return B_OK;
 		}
 	}
@@ -48,6 +51,7 @@ register_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 		return B_NO_MEMORY;
 
 	sShutdownHooks[sShutdownHookCount].hook = hook;
+	sShutdownHooks[sShutdownHookCount].abort_hook = abortHook;
 	sShutdownHooks[sShutdownHookCount].cookie = cookie;
 	sShutdownHookCount++;
 	return B_OK;
@@ -55,8 +59,9 @@ register_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 
 
 /*!	Unregisters a previously registered shutdown hook and waits for any
-	in-flight run_shutdown_hooks() invocation to finish. Must not be called
-	from within a shutdown hook or with interrupts disabled (uses snooze()).
+	in-flight run_shutdown_hooks() or abort_shutdown_hooks() invocation to
+	finish. Must not be called from within a shutdown hook or with interrupts
+	disabled (uses snooze()).
 */
 status_t
 unregister_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
@@ -79,8 +84,8 @@ unregister_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 		}
 	}
 
-	// Ensure any in-flight shutdown hook invocation finishes before the caller
-	// unloads its driver image.
+	// Ensure any in-flight shutdown or abort hook invocation finishes before
+	// the caller unloads its driver image.
 	while (atomic_get(&sShutdownHooksRunning) != 0)
 		snooze(1000);
 
@@ -89,11 +94,8 @@ unregister_kernel_shutdown_hook(kernel_shutdown_hook hook, void* cookie)
 
 
 static void
-run_shutdown_hooks(bool reboot)
+_execute_shutdown_hooks(bool reboot, bool abort)
 {
-	if (atomic_test_and_set(&sShutdownHooksRan, 1, 0) != 0)
-		return;
-
 	shutdown_hook_entry hooks[MAX_SHUTDOWN_HOOKS];
 	int32 count = 0;
 
@@ -105,15 +107,47 @@ run_shutdown_hooks(bool reboot)
 			hooks[i] = sShutdownHooks[i];
 	}
 
-	for (int32 i = count - 1; i >= 0; i--) {
-		if (hooks[i].hook != NULL)
-			hooks[i].hook(reboot, hooks[i].cookie);
+	if (!abort) {
+		for (int32 i = count - 1; i >= 0; i--) {
+			if (hooks[i].hook != NULL)
+				hooks[i].hook(reboot, hooks[i].cookie);
+		}
+	} else {
+		for (int32 i = 0; i < count; i++) {
+			if (hooks[i].abort_hook != NULL)
+				hooks[i].abort_hook(reboot, hooks[i].cookie);
+		}
 	}
 
 	{
 		InterruptsSpinLocker locker(sShutdownHooksLock);
 		atomic_set(&sShutdownHooksRunning, 0);
+		if (abort) {
+			atomic_set(&sShutdownHooksRan, 0);
+			gKernelShutdown = false;
+			memory_write_barrier();
+		}
 	}
+}
+
+
+static void
+run_shutdown_hooks(bool reboot)
+{
+	if (atomic_test_and_set(&sShutdownHooksRan, 1, 0) != 0)
+		return;
+
+	_execute_shutdown_hooks(reboot, false);
+}
+
+
+static void
+abort_shutdown_hooks(bool reboot)
+{
+	if (atomic_get(&sShutdownHooksRan) == 0)
+		return;
+
+	_execute_shutdown_hooks(reboot, true);
 }
 
 
@@ -126,9 +160,12 @@ system_shutdown(bool reboot)
 	int32 cookie = 0;
 	team_info info;
 
-	gKernelShutdown = true;
-	memory_write_barrier();
-	
+	{
+		InterruptsSpinLocker locker(sShutdownHooksLock);
+		gKernelShutdown = true;
+		memory_write_barrier();
+	}
+
 	// Now shutdown all system services!
 	// TODO: Once we are sure we can shutdown the system on all hardware
 	// checking reboot may not be necessary anymore.
@@ -147,8 +184,10 @@ system_shutdown(bool reboot)
 	run_shutdown_hooks(reboot);
 
 	status_t status = arch_cpu_shutdown(reboot);
-	// Clear the in-progress guard on return (e.g. power-off unsupported) so a
-	// subsequent fallback _kern_shutdown(true) reboot from registrar succeeds.
+	// If firmware shutdown returns (e.g. ACPI power-off unsupported), notify
+	// hooks in reverse (FIFO) order to resume devices and re-arm the hook and
+	// shutdown guards so registrar's fallback _kern_shutdown(true) succeeds.
+	abort_shutdown_hooks(reboot);
 	atomic_set(&sShutdownInProgress, 0);
 	return status;
 }

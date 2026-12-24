@@ -167,15 +167,15 @@ struct AutoBrightnessRunner {
 			hasScreen = screen.GetBrightness(&observedScreen) == B_OK;
 		}
 
-		if (hasKbd)
-			read_kbd_backlight(kbdPath, &observedKbd);
+		bool kbdObservedValid = hasKbd
+			&& read_kbd_backlight(kbdPath, &observedKbd);
 
 		float targetScreen = observedScreen;
 		uint8_t targetKbd = observedKbd;
 		bool screenChanged = false;
 		bool kbdChanged = false;
 		als_controller_update(&controller, lux, hasScreen, observedScreen,
-			hasKbd, observedKbd, &targetScreen, &targetKbd,
+			kbdObservedValid, observedKbd, &targetScreen, &targetKbd,
 			&screenChanged, &kbdChanged);
 
 		if (dryRun || verbose || !daemonMode) {
@@ -184,11 +184,11 @@ struct AutoBrightnessRunner {
 				dryRun ? " (dry-run)" : "");
 			if (controlKbd)
 				printf(", kbd %u/255%s", (unsigned)targetKbd,
-					hasKbd ? "" : " (unavailable)");
+					kbdObservedValid ? "" : " (unavailable)");
 			if (fabsf(controller.user_bias) >= 0.005f)
 				printf(" [bias %+.0f%%]",
 					(double)(controller.user_bias * 100.0f));
-			if (hasKbd && controller.kbd_bias != 0)
+			if (kbdObservedValid && controller.kbd_bias != 0)
 				printf(" [kbd bias %+d]", (int)controller.kbd_bias);
 			printf("\n");
 			fflush(stdout);
@@ -199,7 +199,7 @@ struct AutoBrightnessRunner {
 				BScreen screen;
 				ramp_screen_brightness(screen, observedScreen, targetScreen);
 			}
-			if (kbdChanged && hasKbd)
+			if (kbdChanged && kbdObservedValid)
 				write_kbd_backlight(kbdPath, targetKbd);
 		}
 
@@ -354,13 +354,9 @@ main(int argc, char** argv)
 		app = new BApplication("application/x-vnd.Haiku-autobrightness");
 
 	do {
-		if (!runner.PollOnce()) {
-			if (!daemonMode) {
-				delete app;
-				return 1;
-			}
-			snooze((bigtime_t)intervalMs * 1000);
-			continue;
+		if (!runner.PollOnce() && !daemonMode) {
+			delete app;
+			return 1;
 		}
 
 		if (daemonMode && !sStopRequested) {

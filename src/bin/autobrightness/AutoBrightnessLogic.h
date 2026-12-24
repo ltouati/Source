@@ -14,6 +14,7 @@
 
 typedef struct als_controller {
 	bool		initialized;
+	bool		kbd_manual_off;
 	float		filtered_lux;
 	float		last_applied_screen;
 	uint8_t		last_applied_kbd;

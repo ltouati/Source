@@ -17,11 +17,11 @@
 
 
 static const uint32_t kMaxLux = 100000U;
-static const float kMinScreenBrightness = 0.15f;
+static const float kMinScreenBrightness = 0.05f;
 static const float kMaxScreenBrightness = 1.00f;
 static const float kScreenDeadband = 0.025f;
 static const float kManualOverrideThreshold = 0.03f;
-static const float kMaxUserBias = 0.50f;
+static const float kMaxUserBias = 1.00f;
 static const float kLuxEmaAlpha = 0.35f;
 
 static const uint32_t kKbdOnMaxLux = 40U;
@@ -159,6 +159,7 @@ als_controller_init(als_controller* state)
 	if (state == NULL)
 		return;
 	state->initialized = false;
+	state->kbd_manual_off = false;
 	state->filtered_lux = 0.0f;
 	state->last_applied_screen = 0.0f;
 	state->last_applied_kbd = 0U;
@@ -217,20 +218,28 @@ als_controller_update(als_controller* state, uint32_t rawLux,
 	}
 
 	// Detect manual keyboard backlight override (e.g. kbdbacklight / F5/F6)
-	// and preserve it as a signed offset instead of overwriting on next poll.
+	// and preserve it without breaking bright-room off or dark-room off.
 	if (hasObservedKbd
 		&& abs_int((int)observedKbd - (int)state->last_applied_kbd)
 			>= (int)kKbdManualOverrideThreshold) {
-		uint8_t baseKbdAtPrev = als_lux_to_kbd_backlight(
-			(uint32_t)(state->filtered_lux + 0.5f), observedKbd);
-		state->kbd_bias = (int16_t)clamp_int(
-			(int)observedKbd - (int)baseKbdAtPrev, -255, 255);
+		if (observedKbd == 0U) {
+			state->kbd_manual_off = true;
+			state->kbd_bias = 0;
+		} else {
+			uint8_t baseKbdAtPrev = als_lux_to_kbd_backlight(
+				(uint32_t)(state->filtered_lux + 0.5f), observedKbd);
+			state->kbd_manual_off = false;
+			state->kbd_bias = (int16_t)clamp_int(
+				(int)observedKbd - (int)baseKbdAtPrev, -255, 255);
+		}
 		state->last_applied_kbd = observedKbd;
 	}
 
 	state->filtered_lux = kLuxEmaAlpha * (float)rawLux
 		+ (1.0f - kLuxEmaAlpha) * state->filtered_lux;
 
+	// Apply the auto curve (15% floor at 0 lux), add any manual user bias,
+	// and keep a 5% visible safety floor so automatic drops never go black.
 	uint32_t smoothLux = (uint32_t)(state->filtered_lux + 0.5f);
 	float desiredScreen = clamp_float(
 		als_lux_to_screen_brightness(smoothLux) + state->user_bias,
@@ -238,8 +247,8 @@ als_controller_update(als_controller* state, uint32_t rawLux,
 
 	uint8_t baseKbd = als_lux_to_kbd_backlight(smoothLux,
 		hasObservedKbd ? state->last_applied_kbd : 0U);
-	uint8_t desiredKbd = (uint8_t)clamp_int(
-		(int)baseKbd + (int)state->kbd_bias, 0, 255);
+	uint8_t desiredKbd = (baseKbd == 0U || state->kbd_manual_off)
+		? 0U : (uint8_t)clamp_int((int)baseKbd + (int)state->kbd_bias, 1, 255);
 
 	bool screenChanged = fabsf(desiredScreen - state->last_applied_screen)
 		>= kScreenDeadband;

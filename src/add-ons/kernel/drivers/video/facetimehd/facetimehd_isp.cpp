@@ -8,6 +8,7 @@
 
 #include <ACPI.h>
 #include <FindDirectory.h>
+#include <PCI.h>
 #include <smbios.h>
 #include <util/AutoLock.h>
 
@@ -79,11 +80,17 @@ fthd_load_file(const char* name, uint8** outData, size_t* outSize)
 }
 
 
+struct FthdPciHop {
+	uint8	device;
+	uint8	function;
+};
+
+
 static bool
 fthd_acpi_find_cmpe(acpi_module_info* acpi, const char* base, int depth,
-	char* outPath, size_t outSize)
+	int maxDepth, char* outPath, size_t outSize)
 {
-	if (depth >= 8)
+	if (base == NULL || depth >= maxDepth)
 		return false;
 
 	char entry[128];
@@ -103,25 +110,175 @@ fthd_acpi_find_cmpe(acpi_module_info* acpi, const char* base, int depth,
 				return true;
 			}
 		} else if (type == ACPI_TYPE_DEVICE || type == ACPI_TYPE_ANY) {
-			if (fthd_acpi_find_cmpe(acpi, entry, depth + 1, outPath, outSize))
+			if (fthd_acpi_find_cmpe(acpi, entry, depth + 1, maxDepth,
+					outPath, outSize)) {
 				return true;
+			}
 		}
 	}
 	return false;
 }
 
 
+static bool
+fthd_build_pci_hop_chain(const pci_info& leafInfo, FthdPciHop* chain,
+	size_t maxHops, size_t* _count, uint8* _rootBus)
+{
+	if (maxHops == 0)
+		return false;
+
+	chain[0].device = leafInfo.device;
+	chain[0].function = leafInfo.function;
+	size_t count = 1;
+	uint8 curBus = leafInfo.bus;
+
+	if (curBus != 0) {
+		pci_module_info* pciBus = NULL;
+		if (get_module(B_PCI_MODULE_NAME, (module_info**)&pciBus) != B_OK)
+			return false;
+
+		pci_info info;
+		while (curBus != 0 && count < maxHops) {
+			bool foundBridge = false;
+			for (long idx = 0; pciBus->get_nth_pci_info(idx, &info) == B_OK;
+					idx++) {
+				if ((info.header_type & PCI_header_type_mask)
+						== PCI_header_type_PCI_to_PCI_bridge
+					&& info.u.h1.secondary_bus == curBus
+					&& info.bus != curBus) {
+					chain[count].device = info.device;
+					chain[count].function = info.function;
+					count++;
+					curBus = info.bus;
+					foundBridge = true;
+					break;
+				}
+			}
+			if (!foundBridge)
+				break;
+		}
+		put_module(B_PCI_MODULE_NAME);
+	}
+
+	if (curBus != 0)
+		return false;
+
+	*_count = count;
+	*_rootBus = curBus;
+	return true;
+}
+
+
+static acpi_handle
+fthd_acpi_find_pci_root(acpi_module_info* acpi, uint8 rootBus)
+{
+	static const char* kRootHids[] = { "PNP0A08", "PNP0A03" };
+	char rootPath[128];
+
+	for (size_t h = 0; h < B_COUNT_OF(kRootHids); h++) {
+		for (uint32 idx = 0; acpi->get_device(kRootHids[h], idx, rootPath,
+				sizeof(rootPath)) == B_OK; idx++) {
+			acpi_handle handle = NULL;
+			if (acpi->get_handle(NULL, rootPath, &handle) != B_OK
+				|| handle == NULL) {
+				continue;
+			}
+			acpi_object_type bbn;
+			memset(&bbn, 0, sizeof(bbn));
+			uint64 busNum = 0;
+			if (acpi->evaluate_object(handle, "_BBN", NULL, &bbn,
+					sizeof(bbn)) == B_OK
+				&& bbn.object_type == ACPI_TYPE_INTEGER) {
+				busNum = bbn.integer.integer;
+			}
+			if (busNum == rootBus)
+				return handle;
+		}
+	}
+
+	if (rootBus == 0) {
+		acpi_handle handle = NULL;
+		if (acpi->get_handle(NULL, "\\_SB_.PCI0", &handle) == B_OK)
+			return handle;
+	}
+	return NULL;
+}
+
+
+static acpi_handle
+fthd_acpi_find_child_adr(acpi_module_info* acpi, acpi_handle parent,
+	uint8 device, uint8 function)
+{
+	acpi_handle child = NULL;
+	while (acpi->get_next_object(ACPI_TYPE_DEVICE, parent, &child) == B_OK) {
+		acpi_object_type adr;
+		memset(&adr, 0, sizeof(adr));
+		if (acpi->evaluate_object(child, "_ADR", NULL, &adr, sizeof(adr)) != B_OK
+			|| adr.object_type != ACPI_TYPE_INTEGER) {
+			continue;
+		}
+		uint32 devNum = (uint32)((adr.integer.integer >> 16) & 0xffff);
+		uint32 funcNum = (uint32)(adr.integer.integer & 0xffff);
+		if (devNum == device && (funcNum == function || funcNum == 0xffff))
+			return child;
+	}
+	return NULL;
+}
+
+
 static void
 fthd_acpi_enable_sensor(FthdDevice* dev)
 {
-	(void)dev;
+	FthdPciHop chain[8];
+	size_t hopCount = 0;
+	uint8 rootBus = 0;
+	if (!fthd_build_pci_hop_chain(dev->pciInfo, chain, B_COUNT_OF(chain),
+			&hopCount, &rootBus)) {
+		return;
+	}
+
 	acpi_module_info* acpi = NULL;
 	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK)
 		return;
 
-	char path[128];
+	acpi_handle curHandle = fthd_acpi_find_pci_root(acpi, rootBus);
+	if (curHandle == NULL) {
+		put_module(B_ACPI_MODULE_NAME);
+		return;
+	}
+
+	// Descend intermediate PCIe bridges by _ADR to the camera's parent port.
+	for (size_t i = hopCount - 1; i >= 1; i--) {
+		curHandle = fthd_acpi_find_child_adr(acpi, curHandle,
+			chain[i].device, chain[i].function);
+		if (curHandle == NULL) {
+			put_module(B_ACPI_MODULE_NAME);
+			return;
+		}
+	}
+
+	// Match the camera's own ACPI companion node under that bridge (or scope
+	// to the matched bridge node if the child lacks _ADR) — never walk root.
+	acpi_handle leafHandle = fthd_acpi_find_child_adr(acpi, curHandle,
+		chain[0].device, chain[0].function);
+	acpi_handle scopeHandle = leafHandle != NULL ? leafHandle : curHandle;
+	int searchDepth = leafHandle != NULL ? 2 : 3;
+
+	char scopePath[256];
+	acpi_data pathData;
+	pathData.pointer = scopePath;
+	pathData.length = sizeof(scopePath);
+	scopePath[0] = '\0';
+	if (acpi->ns_handle_to_pathname(scopeHandle, &pathData) != B_OK) {
+		put_module(B_ACPI_MODULE_NAME);
+		return;
+	}
+	scopePath[sizeof(scopePath) - 1] = '\0';
+
+	char path[256];
 	bool found = false;
-	if (fthd_acpi_find_cmpe(acpi, NULL, 0, path, sizeof(path))) {
+	if (fthd_acpi_find_cmpe(acpi, scopePath, 0, searchDepth, path,
+			sizeof(path))) {
 		acpi_object_type arg;
 		memset(&arg, 0, sizeof(arg));
 		arg.object_type = ACPI_TYPE_INTEGER;
@@ -143,7 +300,8 @@ fthd_acpi_enable_sensor(FthdDevice* dev)
 
 	put_module(B_ACPI_MODULE_NAME);
 	if (!found)
-		FTHD_TRACE("ACPI CMPE method not found, continuing\n");
+		FTHD_TRACE("ACPI CMPE method not found under %s, continuing\n",
+			scopePath);
 
 	snooze(100000);
 }
