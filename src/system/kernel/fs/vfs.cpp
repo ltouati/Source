@@ -2084,7 +2084,11 @@ disconnect_mount_or_vnode_fds(struct fs_mount* mount,
 			if (descriptor == NULL || (descriptor->open_mode & O_DISCONNECTED) != 0)
 				continue;
 
-			inc_fd_ref_count(descriptor);
+			if (!inc_fd_ref_count(descriptor)) {
+				// disconnected and closed via another team in the meantime
+				put_fd(descriptor);
+				continue;
+			}
 
 			// if this descriptor points at this mount, we
 			// need to disconnect it to be able to unmount
@@ -2235,8 +2239,14 @@ lookup_dir_entry(struct vnode* dir, const char* name, struct vnode** _vnode)
 	bool missing;
 
 	if (dir->mount->entry_cache.Lookup(dir->id, name, id, missing)) {
-		return missing ? B_ENTRY_NOT_FOUND
-			: get_vnode(dir->device, id, _vnode, true, false);
+		if (missing)
+			return B_ENTRY_NOT_FOUND;
+		if (get_vnode(dir->device, id, _vnode, true, false) == B_OK)
+			return B_OK;
+
+		// The entry may have been removed, and its node deleted, after we
+		// found it in the cache (then get_vnode() fails with B_BUSY, or the
+		// file system can no longer read the node): ask the file system.
 	}
 
 	status_t status = FS_CALL(dir, lookup, name, &id);
@@ -2998,6 +3008,10 @@ get_new_fd(struct fd_ops* ops, struct fs_mount* mount, struct vnode* vnode,
 			// FIFOs, and sockets specially, so we allow seeking all others.
 			default:
 				descriptor->pos = 0;
+				// A read from a character device (a terminal) may wait for a
+				// long time; it must not hold the position lock that a write
+				// to the same descriptor needs.
+				descriptor->atomic_pos = !S_ISCHR(vnode->Type());
 				break;
 		}
 	}
@@ -4081,6 +4095,30 @@ put_vnode(fs_volume* volume, ino_t vnodeID)
 	}
 
 	dec_vnode_ref_count(vnode, false, true);
+	return B_OK;
+}
+
+
+/*!	Like put_vnode(), but if this was the last reference, the vnode undertaker
+	frees the node, not the calling thread. For threads that must not wait for
+	the locks of a file system, like those that report finished I/O.
+*/
+extern "C" status_t
+put_vnode_async(fs_volume* volume, ino_t vnodeID)
+{
+	struct vnode* vnode;
+
+	rw_lock_read_lock(&sVnodeLock);
+	vnode = lookup_vnode(volume->id, vnodeID);
+	rw_lock_read_unlock(&sVnodeLock);
+
+	if (vnode == NULL) {
+		KDEBUG_ONLY(panic("put_vnode_async(%p, %" B_PRIdINO "): not found!",
+			volume, vnodeID));
+		return B_BAD_VALUE;
+	}
+
+	dec_vnode_ref_count(vnode, false, false);
 	return B_OK;
 }
 
@@ -6627,9 +6665,11 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 				status = B_UNSUPPORTED;
 
 			if (status == B_OK) {
-				// update this descriptor's open_mode field
-				descriptor->open_mode = (descriptor->open_mode
-					& ~modifiableFlags) | argument;
+				// update this descriptor's open_mode field, and keep the other
+				// flags: disconnect_fd() may set one at the same time
+				atomic_and(&descriptor->open_mode,
+					~modifiableFlags | (int32)argument);
+				atomic_or(&descriptor->open_mode, (int32)argument);
 			}
 
 			break;
@@ -7043,6 +7083,8 @@ common_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 		&& (statMask & B_STAT_SIZE) != 0) {
 		return B_BAD_VALUE;
 	}
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	if (!HAS_FS_CALL(vnode, write_stat))
 		return B_READ_ONLY_DEVICE;
@@ -7076,6 +7118,9 @@ common_path_write_stat(int fd, char* path, bool traverseLeafLink,
 {
 	FUNCTION(("common_write_stat: fd: %d, path '%s', stat %p, stat_mask %d, "
 		"kernel %d\n", fd, path, stat, statMask, kernel));
+
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	VnodePutter vnode;
 	status_t status = fd_and_path_to_vnode(fd, path, traverseLeafLink, vnode,
@@ -7374,6 +7419,9 @@ attr_write_stat(struct file_descriptor* descriptor, const struct stat* stat,
 	struct vnode* vnode = descriptor->u.vnode;
 
 	FUNCTION(("attr_write_stat: stat = %p, statMask %d\n", stat, statMask));
+
+	if ((statMask & B_STAT_SIZE) != 0 && stat->st_size < 0)
+		return B_BAD_VALUE;
 
 	if (!HAS_FS_CALL(vnode, write_attr_stat))
 		return B_READ_ONLY_DEVICE;
