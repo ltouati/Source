@@ -382,6 +382,14 @@ fthd_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			if (!fthd_is_user_range(frame.data, frame.buffer_size))
 				return B_BAD_ADDRESS;
 
+			{
+				MutexLocker locker(dev->lock);
+				if (dev->streaming && dev->streamOwner != NULL
+					&& dev->streamOwner != handle) {
+					return B_BUSY;
+				}
+			}
+
 			status_t status = fthd_dma_dequeue_frame(dev, &frame, false);
 			if (status != B_OK)
 				return status;
