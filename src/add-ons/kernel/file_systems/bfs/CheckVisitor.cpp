@@ -32,7 +32,9 @@ struct check_index {
 CheckVisitor::CheckVisitor(Volume* volume)
 	:
 	FileSystemVisitor(volume),
-	fCheckBitmap(NULL)
+	fCheckBitmap(NULL),
+	fIncompleteStatus(B_OK),
+	fRepairStatus(B_OK)
 {
 }
 
@@ -61,6 +63,8 @@ CheckVisitor::StartBitmapPass()
 		return B_NO_MEMORY;
 	}
 
+	fIncompleteStatus = B_OK;
+	fRepairStatus = B_OK;
 	memset(&Control().stats, 0, sizeof(check_control::stats));
 
 	// initialize bitmap
@@ -96,6 +100,15 @@ CheckVisitor::StartBitmapPass()
 status_t
 CheckVisitor::WriteBackCheckBitmap()
 {
+	if (fIncompleteStatus != B_OK) {
+		// The blocks of an inode we could not visit would be marked free, and
+		// it would be missing in a rebuilt index. For the same reason, the
+		// number of blocks that could be freed is not known.
+		FATAL(("not all inodes could be checked (%s), nothing more is "
+			"repaired\n", strerror(fIncompleteStatus)));
+		return fIncompleteStatus;
+	}
+
 	if (GetVolume()->IsReadOnly())
 		return B_OK;
 
@@ -162,7 +175,14 @@ CheckVisitor::WriteBackCheckBitmap()
 				FATAL(("error writing bitmap: %s\n", strerror(status)));
 				return status;
 			}
-			transaction.Done();
+
+			status = transaction.Done();
+			if (status != B_OK) {
+				// the log could not be written: these bitmap blocks are not
+				// repaired
+				FATAL(("could not write bitmap: %s\n", strerror(status)));
+				return status;
+			}
 		}
 	}
 
@@ -253,6 +273,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 					status = transaction.Done();
 				if (status != B_OK) {
 					Control().status = status;
+					_RepairFailed(status);
 					return B_OK;
 				}
 			}
@@ -276,6 +297,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 			&& (Control().flags & BFS_FIX_BITMAP_ERRORS) != 0) {
 			Control().status = _RemoveInvalidNode(parent, NULL, inode,
 				treeName);
+			_RepairFailed(Control().status);
 		} else
 			Control().status = B_ERROR;
 
@@ -339,6 +361,10 @@ CheckVisitor::VisitInode(Inode* inode, const char* treeName)
 
 		case BFS_CHECK_PASS_INDEX:
 			status = _AddInodeToIndex(inode);
+			if (status != B_OK) {
+				// the rebuilt index lacks this inode
+				fIncompleteStatus = status;
+			}
 			break;
 	}
 
@@ -373,7 +399,13 @@ CheckVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 				NULL, treeName);
 		} else
 			Control().status = B_ERROR;
+
+		// if it stays where it is, its blocks are not known
+		if (Control().status != B_OK)
+			fIncompleteStatus = reason;
 	} else {
+		// the inode may be fine, for example if there is not enough memory
+		fIncompleteStatus = reason;
 		Control().status = B_OK;
 	}
 
@@ -421,6 +453,9 @@ CheckVisitor::OpenBPlusTreeFailed(Inode* inode)
 {
 	FATAL(("Could not open b+tree from inode at %" B_PRIdOFF "\n",
 		inode->ID()));
+
+	// We don't know what is in this directory
+	fIncompleteStatus = B_BAD_DATA;
 	return B_OK;
 }
 
@@ -464,10 +499,22 @@ CheckVisitor::_RemoveInvalidNode(Inode* parent, BPlusTree* tree,
 
 	if (status == B_OK) {
 		entry_cache_remove(GetVolume()->ID(), parent->ID(), name);
-		transaction.Done();
+		status = transaction.Done();
 	}
 
 	return status;
+}
+
+
+/*!	Remembers that repairing an entry failed with \a status (if it is not
+	B_OK), so that the check reports it when it ends. Control().status alone
+	is overwritten by the next node that is visited.
+*/
+void
+CheckVisitor::_RepairFailed(status_t status)
+{
+	if (status != B_OK && fRepairStatus == B_OK)
+		fRepairStatus = status;
 }
 
 

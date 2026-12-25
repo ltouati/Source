@@ -338,6 +338,9 @@ publish_directories(const char* subPath)
 		close_module_list(list);
 	} else {
 		// TODO: implement module directory traversal!
+		// Stopgap until generic traversal exists: publish /dev/video so
+		// on-demand PCI video drivers (e.g. facetimehd) can be discovered
+		// without a legacy drivers/dev/video entry.
 		if (subPath[0] == '\0')
 			devfs_publish_directory("video");
 	}

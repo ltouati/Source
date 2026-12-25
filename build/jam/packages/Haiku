@@ -487,6 +487,7 @@ AddFilesToPackage add-ons Network\ Settings :
 	FTPService
 	SSHService
 	TelnetService
+	VPNInterface
 	;
 
 AddFilesToPackage add-ons Tracker :

@@ -151,6 +151,8 @@ public:
 									size_t* length);
 			status_t			WriteAt(Transaction& transaction, off_t pos,
 									const uint8* buffer, size_t* length);
+			status_t			Append(Transaction& transaction,
+									const uint8* buffer, size_t* length);
 			status_t			FillGapWithZeros(off_t oldSize, off_t newSize);
 
 			status_t			SetFileSize(Transaction& transaction,
@@ -191,7 +193,7 @@ public:
 
 			// file cache
 			void*				FileCache() const { return fCache; }
-			void				SetFileCache(void* cache) { fCache = cache; }
+			void				SetFileCache(void* cache);
 			void*				Map() const { return fMap; }
 			void				SetMap(void* map) { fMap = map; }
 
@@ -270,8 +272,10 @@ private:
 				// WriteAt(): held exclusively by a write that grows the file
 				// (across the growth, zeroing the gap and its own data),
 				// shared by all others and by ReadFileAt(), exclusively by
-				// bfs_write_stat() for a size change; always taken before the
-				// transaction and fLock
+				// bfs_write_stat() for a size change and by bfs_open() with
+				// O_TRUNC; always taken before the transaction and fLock
+				// Append(): held exclusively from reading the size to the end
+				// of the write
 			Volume*				fVolume;
 			ino_t				fID;
 			BPlusTree*			fTree;
