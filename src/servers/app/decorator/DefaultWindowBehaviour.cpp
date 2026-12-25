@@ -285,7 +285,7 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 					fWobbling = true;
 					compositor->StartWobble(fWindow,
 						fLastMousePosition + delta - fWindow->Frame().LeftTop(),
-						settings.CompositedWobbliness());
+						settings.CompositedWobbliness(), &oldLeftTop);
 				}
 			}
 		} else
