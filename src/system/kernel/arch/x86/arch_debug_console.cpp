@@ -189,6 +189,18 @@ x86_debug_install_interrupt_handler()
 }
 
 
+bool
+arch_debug_early_input_available(void)
+{
+	if (!sSerialTimedOut
+		&& in8(sSerialBasePort + SERIAL_LINE_STATUS) != 0xff) {
+		return true;
+	}
+
+	return in8(PS2_PORT_CTRL) != 0xff;
+}
+
+
 int
 arch_debug_blue_screen_try_getchar(void)
 {
