@@ -155,7 +155,6 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fFrontBatchLock("front buffer batch"),
 	fFrontBatchDepth(0),
 	fFrontBatchCount(0),
-
 	fAccUpdateConnectedDisplays(NULL),
 	fDisplayThread(-1),
 	fDisplayQuitSem(-1),

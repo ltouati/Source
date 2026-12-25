@@ -226,7 +226,6 @@ private:
 	mutable	int32				fFrontBatchDepth;
 	mutable	uint32				fFrontBatchCount;
 	mutable	fill_rect_params	fFrontBatchRects[kMaxFrontBatchRects];
-
 			update_connected_displays fAccUpdateConnectedDisplays;
 			thread_id			fDisplayThread;
 			sem_id				fDisplayQuitSem;
