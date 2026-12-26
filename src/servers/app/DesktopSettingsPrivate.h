@@ -94,6 +94,9 @@ public:
 			void				GetAppearanceSettings(appearance_mode* mode,
 									rgb_color* accent,
 									appearance_schedule* schedule) const;
+			void				SetNightShift(bool enabled, uint32 kelvin);
+			void				GetNightShift(bool* enabled,
+									uint32* kelvin) const;
 
 			void				SetSubpixelAntialiasing(bool subpix);
 			bool				SubpixelAntialiasing() const;
@@ -166,6 +169,8 @@ private:
 			appearance_mode		fAppearanceMode;
 			rgb_color			fAccentColor;
 			appearance_schedule	fAppearanceSchedule;
+			bool				fNightShiftEnabled;
+			uint32				fNightShiftKelvin;
 			BString				fControlLook;
 
 			server_read_only_memory& fShared;

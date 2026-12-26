@@ -443,6 +443,8 @@ enum {
 enum {
 	AS_GET_APPEARANCE_SETTINGS	= 'RSag',
 	AS_SET_APPEARANCE_SETTINGS	= 'RSas',
+	AS_GET_NIGHT_SHIFT			= 'RSng',
+	AS_SET_NIGHT_SHIFT			= 'RSns',
 };
 
 // bitmap allocation flags

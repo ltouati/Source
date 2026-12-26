@@ -19,6 +19,7 @@
 #include <Path.h>
 
 #include <AppearanceTheme.h>
+#include <color_management.h>
 #include <DefaultColors.h>
 #include <InterfaceDefs.h>
 #include <ServerReadOnlyMemory.h>
@@ -137,6 +138,8 @@ DesktopSettingsPrivate::_SetDefaults()
 	fAppearanceMode = B_APPEARANCE_LIGHT;
 	fAccentColor = BPrivate::AppearanceTheme::DefaultAccent();
 	fAppearanceSchedule = BPrivate::AppearanceTheme::DefaultSchedule();
+	fNightShiftEnabled = false;
+	fNightShiftKelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -459,6 +462,18 @@ DesktopSettingsPrivate::_Load()
 				&& BPrivate::AppearanceTheme::IsValidSchedule(loaded)) {
 				fAppearanceSchedule = loaded;
 			}
+
+			bool nightShiftEnabled = false;
+			if (settings.FindBool("night shift enabled", &nightShiftEnabled)
+					== B_OK) {
+				fNightShiftEnabled = nightShiftEnabled;
+			}
+			uint32 nightShiftKelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+			if (settings.FindUInt32("night shift kelvin", &nightShiftKelvin)
+					== B_OK
+				&& color_night_shift_kelvin_valid(nightShiftKelvin)) {
+				fNightShiftKelvin = nightShiftKelvin;
+			}
 		}
 	}
 
@@ -648,6 +663,8 @@ DesktopSettingsPrivate::Save(uint32 mask)
 				fAppearanceSchedule.dark_start_hour);
 			settings.AddUInt8("auto dark end",
 				fAppearanceSchedule.dark_end_hour);
+			settings.AddBool("night shift enabled", fNightShiftEnabled);
+			settings.AddUInt32("night shift kelvin", fNightShiftKelvin);
 
 			BFile file;
 			status = file.SetTo(path.Path(), B_CREATE_FILE | B_ERASE_FILE
@@ -1007,6 +1024,26 @@ DesktopSettingsPrivate::GetAppearanceSettings(appearance_mode* mode,
 
 
 void
+DesktopSettingsPrivate::SetNightShift(bool enabled, uint32 kelvin)
+{
+	fNightShiftEnabled = enabled;
+	if (color_night_shift_kelvin_valid(kelvin))
+		fNightShiftKelvin = kelvin;
+	Save(kAppearanceSettings);
+}
+
+
+void
+DesktopSettingsPrivate::GetNightShift(bool* enabled, uint32* kelvin) const
+{
+	if (enabled != NULL)
+		*enabled = fNightShiftEnabled;
+	if (kelvin != NULL)
+		*kelvin = fNightShiftKelvin;
+}
+
+
+void
 DesktopSettingsPrivate::SetCompositedDesktop(bool composited)
 {
 	fCompositedDesktop = composited;
@@ -1351,6 +1388,13 @@ DesktopSettings::GetAppearanceSettings(appearance_mode* mode,
 }
 
 
+void
+DesktopSettings::GetNightShift(bool* enabled, uint32* kelvin) const
+{
+	fSettings->GetNightShift(enabled, kelvin);
+}
+
+
 bool
 DesktopSettings::CompositedDesktop() const
 {
@@ -1568,6 +1612,13 @@ LockedDesktopSettings::SetAppearanceSettings(uint32 mask,
 	const appearance_schedule& schedule, bool save)
 {
 	fSettings->SetAppearanceSettings(mask, mode, accent, schedule, save);
+}
+
+
+void
+LockedDesktopSettings::SetNightShift(bool enabled, uint32 kelvin)
+{
+	fSettings->SetNightShift(enabled, kelvin);
 }
 
 

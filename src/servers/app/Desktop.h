@@ -138,6 +138,7 @@ public:
 			status_t			SetAppearanceSettings(uint32 mask,
 									appearance_mode mode, rgb_color accent,
 									const appearance_schedule& schedule);
+			status_t			SetNightShift(bool enabled, uint32 kelvin);
 
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
@@ -320,6 +321,8 @@ private:
 									ArrayDeleter<bool>& changed,
 									bool trackChanged);
 			void				_ApplyAutoAppearance(bool broadcast);
+			void				_ApplyNightShiftLUT(bool enabled,
+									uint32 kelvin);
 			void				_StartAppearanceScheduler();
 			void				_StopAppearanceScheduler();
 			void				_WakeAppearanceScheduler();
