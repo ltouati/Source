@@ -428,6 +428,12 @@ enum {
 	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
 };
 
+// RenkuOS: macOS-style elastic rubber-band bounce at workspace boundary.
+// Fixed FourCC outside the sequential range so older app_server instances
+// reply B_ERROR safely.
+enum {
+	AS_BOUNCE_WORKSPACE_EDGE	= 'RSbw',
+};
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

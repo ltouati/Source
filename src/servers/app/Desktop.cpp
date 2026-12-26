@@ -46,6 +46,7 @@
 #include <ServerReadOnlyMemory.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
+#include <WorkspaceSlideSolver.h>
 #include <driver_settings.h>
 #include <syscalls.h>
 
@@ -235,6 +236,22 @@ KeyboardFilter::Filter(BMessage* message, EventTarget** _target,
 			// switch to previous workspace (command + `)
 			fDesktop->SetWorkspaceAsync(-1, takeWindow);
 			return B_SKIP_MESSAGE;
+		} else if ((key == 0x61 || key == 0x63)
+			&& (modifiers & (B_COMMAND_KEY | B_CONTROL_KEY | B_OPTION_KEY
+				| B_SHIFT_KEY)) == B_CONTROL_KEY) {
+			// macOS-style Ctrl+Left / Ctrl+Right fluid workspace switch.
+			// Let RenkuMissionControl handle Ctrl+Left/Right internally when
+			// focused so it slides spaces smoothly inside Exposé.
+			if (!fDesktop->IsMissionControlFocused()) {
+				int32 deltaX = (key == 0x63) ? 1 : -1;
+				int32 nextWorkspace = -1;
+				if (fDesktop->ComputeNextWorkspace(deltaX, 0, nextWorkspace)) {
+					fDesktop->SetWorkspaceAsync(nextWorkspace, takeWindow);
+				} else {
+					fDesktop->BounceWorkspaceEdgeAsync(deltaX, 0);
+				}
+				return B_SKIP_MESSAGE;
+			}
 		}
 	}
 
@@ -1270,10 +1287,110 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 		return;
 	}
 
-	_SetWorkspace(index, moveFocusWindow);
+	bool capture = fCompositor.IsSet()
+		&& !_HasVisibleMissionControlWindow(fCurrentWorkspace);
+	UnlockAllWindows();
+
+	// Capture snapshot outside fWindowLock so memcpy never stalls other windows.
+	if (capture)
+		fCompositor->CaptureWorkspaceSnapshot();
+
+	LockAllWindows();
+	if (index >= 0 && index < settings.WorkspacesCount() && index != fCurrentWorkspace)
+		_SetWorkspace(index, moveFocusWindow);
 	UnlockAllWindows();
 
 	_SendFakeMouseMoved();
+}
+
+
+void
+Desktop::BounceWorkspaceEdgeAsync(int32 deltaX, int32 deltaY)
+{
+	BPrivate::LinkSender link(MessagePort());
+	link.StartMessage(AS_BOUNCE_WORKSPACE_EDGE);
+	link.Attach<int32>(deltaX);
+	link.Attach<int32>(deltaY);
+	link.Flush();
+}
+
+
+status_t
+Desktop::BounceWorkspaceEdge(int32 deltaX, int32 deltaY)
+{
+	if (!LockSingleWindow())
+		return B_ERROR;
+
+	if (!fCompositor.IsSet()) {
+		UnlockSingleWindow();
+		return B_UNSUPPORTED;
+	}
+
+	if (!_HasVisibleMissionControlWindow(fCurrentWorkspace))
+		fCompositor->StartWorkspaceBounce(deltaX, deltaY);
+
+	UnlockSingleWindow();
+	return B_OK;
+}
+
+
+bool
+Desktop::ComputeNextWorkspace(int32 deltaX, int32 deltaY, int32& outNext)
+{
+	if (!LockSingleWindow())
+		return false;
+
+	DesktopSettings settings(this);
+	int32 next = BPrivate::WorkspaceSlideSolver::ComputeNextIndex(
+		settings.WorkspacesColumns(), settings.WorkspacesRows(),
+		fCurrentWorkspace, deltaX, deltaY);
+
+	UnlockSingleWindow();
+	if (next < 0)
+		return false;
+	outNext = next;
+	return true;
+}
+
+
+static bool
+is_mission_control_window(const Window* window)
+{
+	if (window == NULL || window->ServerWindow() == NULL
+		|| window->ServerWindow()->App() == NULL) {
+		return false;
+	}
+	const char* signature = window->ServerWindow()->App()->Signature();
+	return signature != NULL
+		&& strcmp(signature, "application/x-vnd.RenkuOS-MissionControl") == 0;
+}
+
+
+bool
+Desktop::IsMissionControlFocused()
+{
+	if (!LockSingleWindow())
+		return false;
+
+	bool result = is_mission_control_window(FocusWindow());
+	UnlockSingleWindow();
+	return result;
+}
+
+
+bool
+Desktop::_HasVisibleMissionControlWindow(int32 workspace)
+{
+	if (workspace < 0 || workspace >= kMaxWorkspaces)
+		return false;
+
+	WindowList& list = fWorkspaces[workspace].Windows();
+	for (Window* window = list.FirstWindow(); window != NULL;
+			window = window->NextWindow(workspace)) {
+		if (!window->IsHidden() && is_mission_control_window(window))
+			return true;
+	}
+	return false;
 }
 
 
@@ -3554,6 +3671,17 @@ Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_BOUNCE_WORKSPACE_EDGE:
+		{
+			int32 deltaX = 0;
+			int32 deltaY = 0;
+			if (link.Read<int32>(&deltaX) == B_OK
+				&& link.Read<int32>(&deltaY) == B_OK) {
+				BounceWorkspaceEdge(deltaX, deltaY);
+			}
+			break;
+		}
+
 		case AS_TALK_TO_DESKTOP_LISTENER:
 		{
 			port_id clientReplyPort;
@@ -4589,6 +4717,13 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
 
 	int32 previousIndex = fCurrentWorkspace;
+	if (fCompositor.IsSet() && previousIndex != index
+		&& !_HasVisibleMissionControlWindow(previousIndex)) {
+		DesktopSettings settings(this);
+		fCompositor->StartWorkspaceTransition(previousIndex, index,
+			settings.WorkspacesColumns(), settings.WorkspacesRows());
+	}
+
 	rgb_color previousColor = fWorkspaces[fCurrentWorkspace].Color();
 	bool movedMouseEventWindow = false;
 	Window* movedWindow = NULL;
