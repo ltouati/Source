@@ -29,6 +29,7 @@
 #include <FindDirectory.h>
 #include <NodeMonitor.h>
 #include <Path.h>
+#include <Roster.h>
 #include <ServerProtocol.h>
 #include <String.h>
 #include <View.h>
@@ -795,6 +796,26 @@ MouseDevice::_SwitchWorkspace(int32 deltaX, int32 deltaY) const
 	link.Read<int32>(&rows);
 	if (columns <= 0 || rows <= 0 || columns > 64 || rows > 64)
 		return;
+
+	// macOS-style 4-finger swipe up: launch/toggle RenkuMissionControl when
+	// installed (works on single-row horizontal workspaces regardless of
+	// natural scrolling direction, or swipe up on multi-row grids).
+	if (deltaX == 0 && (deltaY < 0 || (deltaY != 0 && rows == 1))) {
+		const char* candidates[2] = {
+			"/boot/home/config/apps/RenkuMissionControl",
+			"/boot/system/apps/RenkuMissionControl"
+		};
+		for (int i = 0; i < 2; i++) {
+			if (access(candidates[i], X_OK) == 0) {
+				entry_ref ref;
+				if (get_ref_for_path(candidates[i], &ref) == B_OK
+					&& be_roster != NULL) {
+					be_roster->Launch(&ref);
+					return;
+				}
+			}
+		}
+	}
 
 	int32 total = columns * rows;
 	int32 current = current_workspace();
