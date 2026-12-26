@@ -192,6 +192,36 @@ SecondsUntilNextTransition(const appearance_schedule& schedule,
 }
 
 
+static const int32 kAutoSchedulerMaxSleepSeconds = 3600;
+
+
+/*!	Computes the scheduler wait duration in microseconds for `mode` and
+	`schedule` at local time (hour:minute:second). Returns -1 (caller blocks
+	indefinitely) when Auto mode is inactive or start == end. Otherwise wakes
+	1 second past the next transition boundary, capped at 1 hour so DST,
+	timezone, or NTP clock adjustments are picked up while idling at 0.0% CPU.
+*/
+static inline int64
+AutoSchedulerWaitMicroseconds(appearance_mode mode,
+	const appearance_schedule& schedule, int32 localHour, int32 localMinute,
+	int32 localSecond)
+{
+	if (mode != B_APPEARANCE_AUTO)
+		return -1;
+
+	int32 secUntil = SecondsUntilNextTransition(schedule, localHour,
+		localMinute, localSecond);
+	if (secUntil <= 0)
+		return -1;
+
+	int32 sleepSec = secUntil + 1;
+	if (sleepSec > kAutoSchedulerMaxSleepSeconds)
+		sleepSec = kAutoSchedulerMaxSleepSeconds;
+
+	return (int64)sleepSec * (int64)1000000;
+}
+
+
 static inline double
 _LinearizeChannel(uint8 channel)
 {

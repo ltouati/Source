@@ -14,6 +14,7 @@
 #ifdef APPEARANCE_THEME_HOST_TEST
 #include <stdint.h>
 typedef int32_t int32;
+typedef int64_t int64;
 typedef uint8_t uint8;
 typedef uint32_t uint32;
 typedef int32 status_t;
@@ -312,6 +313,26 @@ test_schedule_and_transitions()
 	CHECK(strcmp(hourBuf, "19:00") == 0, "FormatScheduleHour(19) == 19:00");
 	FormatScheduleHour(23, hourBuf, sizeof(hourBuf));
 	CHECK(strcmp(hourBuf, "23:00") == 0, "FormatScheduleHour(23) == 23:00");
+
+	// Zero-busy-wait Auto scheduler timeout calculations
+	CHECK(AutoSchedulerWaitMicroseconds(B_APPEARANCE_LIGHT, overnight, 18, 59, 58) == -1,
+		"Light mode sleeps indefinitely");
+	CHECK(AutoSchedulerWaitMicroseconds(B_APPEARANCE_DARK, overnight, 18, 59, 58) == -1,
+		"Dark mode sleeps indefinitely");
+	CHECK(AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, empty, 10, 0, 0) == -1,
+		"Auto with equal hours sleeps indefinitely");
+	CHECK(AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, overnight, 18, 59, 58)
+		== (int64)3 * 1000000,
+		"2s before 19:00 boundary waits 3s");
+	CHECK(AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, overnight, 6, 59, 59)
+		== (int64)2 * 1000000,
+		"1s before 07:00 boundary waits 2s");
+	CHECK(AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, overnight, 6, 55, 0)
+		== (int64)301 * 1000000,
+		"5m before 07:00 boundary waits 301s");
+	CHECK(AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, overnight, 19, 0, 0)
+		== (int64)kAutoSchedulerMaxSleepSeconds * 1000000,
+		"12h away caps wait at 1 hour for DST/NTP resilience");
 }
 
 #ifndef APPEARANCE_THEME_HOST_TEST
