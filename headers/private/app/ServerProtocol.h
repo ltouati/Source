@@ -437,6 +437,14 @@ enum {
 	AS_SET_3D_OVERLAY			= 'RS3o',
 };
 
+// RenkuOS: semantic appearance mode (Light / Dark / Auto), accent color, and
+// Auto local-hour schedule. Fixed FourCC values outside the sequential range
+// so older app_server instances reply B_ERROR safely.
+enum {
+	AS_GET_APPEARANCE_SETTINGS	= 'RSag',
+	AS_SET_APPEARANCE_SETTINGS	= 'RSas',
+};
+
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,
