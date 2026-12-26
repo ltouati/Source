@@ -154,7 +154,9 @@ Window::Window(const BRect& frame, const char *name,
 	fHardwareOverlay3DHeight(0),
 	fHardwareOverlay3DFlags(0),
 	fHardwareOverlay3DFrame(),
-	fHardwareOverlay3DActive(0)
+	fHardwareOverlay3DActive(0),
+	fHasPreSnapFrame(false),
+	fPreSnapFrame()
 {
 	_InitWindowStack();
 

@@ -445,6 +445,8 @@ enum {
 	AS_SET_APPEARANCE_SETTINGS	= 'RSas',
 	AS_GET_NIGHT_SHIFT			= 'RSng',
 	AS_SET_NIGHT_SHIFT			= 'RSns',
+	AS_SET_WINDOW_WORKSPACES_BY_TOKEN = 'RSws',
+	AS_SNAP_WINDOW_BY_TOKEN		= 'RSsn',
 };
 
 // bitmap allocation flags
