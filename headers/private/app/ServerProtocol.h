@@ -405,6 +405,8 @@ enum {
 	AS_GET_COMPOSITED_GLASS,
 	AS_SET_COMPOSITED_GLASS_OPACITY,
 	AS_GET_COMPOSITED_GLASS_OPACITY,
+	AS_SET_COMPOSITED_WINDOW_SNAPPING,
+	AS_GET_COMPOSITED_WINDOW_SNAPPING,
 
 	AS_LAST_CODE
 };
@@ -437,6 +439,14 @@ enum {
 enum {
 	AS_GET_APPEARANCE_SETTINGS	= 'RSag',
 	AS_SET_APPEARANCE_SETTINGS	= 'RSas',
+};
+
+// RenkuOS: Mission Control & Window Snapping server-token window actions.
+// Fixed FourCC values outside the sequential range so older app_server
+// instances reply B_ERROR safely.
+enum {
+	AS_SET_WINDOW_WORKSPACES_BY_TOKEN = 'RSws',
+	AS_SNAP_WINDOW_BY_TOKEN		= 'RSsn',
 };
 // bitmap allocation flags
 enum {
