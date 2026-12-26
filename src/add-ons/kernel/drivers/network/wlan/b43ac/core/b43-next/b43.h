@@ -1129,6 +1129,7 @@ struct b43_wldev {
 
 	/* AC: rate limit of the TX state dump on a PHY TX error. */
 	struct ratelimit_state txerr_dump_rs;
+	struct ratelimit_state rx_decerr_rs;
 
 	struct work_struct restart_work;
 

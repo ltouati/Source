@@ -926,12 +926,82 @@ ieee80211_notify_scan_done(struct ieee80211vap* vap)
 }
 
 
+static bool
+ieee80211_replay_log_allow(bigtime_t now, bigtime_t interval,
+	uint32_t initial_burst, uint32_t* logged, uint32_t* suppressed,
+	bigtime_t* last_log, uint32_t* suppressed_out)
+{
+	if (*logged < initial_burst || (now - *last_log) >= interval
+		|| now < *last_log) {
+		*suppressed_out = *suppressed;
+		*suppressed = 0;
+		*last_log = now;
+		(*logged)++;
+		return true;
+	}
+	(*suppressed)++;
+	return false;
+}
+
+
 void
 ieee80211_notify_replay_failure(struct ieee80211vap* vap,
 	const struct ieee80211_frame* wh, const struct ieee80211_key* k,
 	u_int64_t rsc, int tid)
 {
-	dprintf("%s not implemented, yet.\n", __func__);
+	static spinlock sReplayLogLock = B_SPINLOCK_INITIALIZER;
+	static uint32_t sLogged = 0;
+	static uint32_t sSuppressed = 0;
+	static bigtime_t sLastLog = 0;
+
+	uint32_t suppressed = 0;
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&sReplayLogLock);
+	bool shouldLog = ieee80211_replay_log_allow(system_time(), 5000000, 10,
+		&sLogged, &sSuppressed, &sLastLog, &suppressed);
+	release_spinlock(&sReplayLogLock);
+	restore_interrupts(state);
+
+	if (!shouldLog)
+		return;
+
+	const char* ifname = (vap != NULL && vap->iv_ifp != NULL)
+		? if_name(vap->iv_ifp) : "?";
+	int isGlobal = (vap != NULL && k != NULL)
+		? ieee80211_is_key_global(vap, k) : -1;
+	uint64_t expected = (k != NULL && tid >= 0 && tid < IEEE80211_TID_SIZE)
+		? k->wk_keyrsc[tid] : 0;
+	uint16_t seq = (wh != NULL)
+		? ((((uint16_t)wh->i_seq[0] | ((uint16_t)wh->i_seq[1] << 8)))
+			>> IEEE80211_SEQ_SEQ_SHIFT) : 0;
+	int scanning = (vap != NULL && vap->iv_ic != NULL
+		&& (vap->iv_ic->ic_flags & IEEE80211_F_SCAN) != 0);
+	uint32_t total = (vap != NULL) ? (vap->iv_stats.is_rx_ccmpreplay + 1) : 0;
+
+	if (wh != NULL && k != NULL) {
+		dprintf("wlan[%s]: replay failure (%s keyix=%u flags=0x%x tid=%d "
+			"mc=%d scan=%d): rx_pn=%llu (0x%llx) <= rsc=%llu (0x%llx) "
+			"fc=0x%02x:%02x seq=%u "
+			"a1=%02x:%02x:%02x:%02x:%02x:%02x "
+			"a2=%02x:%02x:%02x:%02x:%02x:%02x "
+			"(total=%u suppressed=%u)\n",
+			ifname, isGlobal ? "GTK" : "PTK",
+			(unsigned int)k->wk_keyix, (unsigned int)k->wk_flags, tid,
+			IEEE80211_IS_MULTICAST(wh->i_addr1) ? 1 : 0, scanning,
+			(unsigned long long)rsc, (unsigned long long)rsc,
+			(unsigned long long)expected, (unsigned long long)expected,
+			wh->i_fc[0], wh->i_fc[1], (unsigned int)seq,
+			wh->i_addr1[0], wh->i_addr1[1], wh->i_addr1[2],
+			wh->i_addr1[3], wh->i_addr1[4], wh->i_addr1[5],
+			wh->i_addr2[0], wh->i_addr2[1], wh->i_addr2[2],
+			wh->i_addr2[3], wh->i_addr2[4], wh->i_addr2[5],
+			(unsigned int)total, (unsigned int)suppressed);
+	} else {
+		dprintf("wlan[%s]: replay failure (tid=%d rx_pn=%llu total=%u "
+			"suppressed=%u)\n",
+			ifname, tid, (unsigned long long)rsc,
+			(unsigned int)total, (unsigned int)suppressed);
+	}
 }
 
 

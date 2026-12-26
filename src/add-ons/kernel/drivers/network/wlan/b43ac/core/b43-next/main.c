@@ -8394,6 +8394,7 @@ static int b43_one_core_attach(struct b43_bus_dev *dev, struct b43_wl *wl)
 	ratelimit_state_init(&wldev->txerr_dump_rs,
 			     B43_AC_TXERR_DUMP_INTERVAL, 1);
 	ratelimit_set_flags(&wldev->txerr_dump_rs, RATELIMIT_MSG_ON_RELEASE);
+	ratelimit_state_init(&wldev->rx_decerr_rs, 5 * HZ, 5);
 
 	err = b43_wireless_core_attach(wldev);
 	if (err)

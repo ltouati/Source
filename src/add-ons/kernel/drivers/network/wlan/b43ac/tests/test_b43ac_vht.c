@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "b43ac_bridge.h"
 
@@ -318,6 +319,69 @@ test_tx_key_and_roam_guards(void)
 	assert(!b43ac_newstate_needs_teardown(true, false, true));   /* RUN -> RUN */
 }
 
+static void
+test_ccmp_keyid_extract(void)
+{
+	uint8_t frame[40];
+	uint8_t keyid = 0xff;
+
+	/* NULL pointers and too-short frames fail safely */
+	assert(!b43ac_extract_ccmp_keyid(NULL, 32, &keyid));
+	assert(!b43ac_extract_ccmp_keyid(frame, 32, NULL));
+	memset(frame, 0, sizeof(frame));
+	frame[0] = 0x08; /* Data (non-QoS) */
+	assert(!b43ac_extract_ccmp_keyid(frame, 27, &keyid));
+
+	/* Non-data frame (Beacon) rejected */
+	frame[0] = 0x80;
+	assert(!b43ac_extract_ccmp_keyid(frame, 40, &keyid));
+
+	/* Non-QoS 3-addr data frame: 24-byte header + IV at [24..27], keyid in [27]>>6 */
+	frame[0] = 0x08;
+	frame[1] = 0x42; /* Protected + FromDS */
+	for (uint8_t k = 0; k < 4; k++) {
+		frame[27] = (uint8_t)((k << 6) | 0x20);
+		assert(b43ac_extract_ccmp_keyid(frame, 28, &keyid));
+		assert(keyid == k);
+	}
+
+	/* QoS 3-addr data frame: 26-byte header + IV at [26..29] */
+	memset(frame, 0, sizeof(frame));
+	frame[0] = 0x88; /* QoS Data */
+	frame[1] = 0x42;
+	frame[29] = (uint8_t)((2U << 6) | 0x20);
+	assert(!b43ac_extract_ccmp_keyid(frame, 29, &keyid));
+	assert(b43ac_extract_ccmp_keyid(frame, 30, &keyid));
+	assert(keyid == 2U);
+
+	/* 4-addr non-QoS data frame: 30-byte header + IV at [30..33] */
+	memset(frame, 0, sizeof(frame));
+	frame[0] = 0x08;
+	frame[1] = 0x43; /* Protected + ToDS + FromDS */
+	frame[33] = (uint8_t)((3U << 6) | 0x20);
+	assert(!b43ac_extract_ccmp_keyid(frame, 33, &keyid));
+	assert(b43ac_extract_ccmp_keyid(frame, 34, &keyid));
+	assert(keyid == 3U);
+
+	/* 4-addr QoS data frame: 32-byte header + IV at [32..35] */
+	memset(frame, 0, sizeof(frame));
+	frame[0] = 0x88;
+	frame[1] = 0x43;
+	frame[35] = (uint8_t)((1U << 6) | 0x20);
+	assert(!b43ac_extract_ccmp_keyid(frame, 35, &keyid));
+	assert(b43ac_extract_ccmp_keyid(frame, 36, &keyid));
+	assert(keyid == 1U);
+
+	/* QoS+HTC 3-addr data frame: 30-byte header + IV at [30..33] */
+	memset(frame, 0, sizeof(frame));
+	frame[0] = 0x88;
+	frame[1] = 0xc2; /* Order + Protected + FromDS */
+	frame[33] = (uint8_t)((2U << 6) | 0x20);
+	assert(!b43ac_extract_ccmp_keyid(frame, 33, &keyid));
+	assert(b43ac_extract_ccmp_keyid(frame, 34, &keyid));
+	assert(keyid == 2U);
+}
+
 int
 main(void)
 {
@@ -330,6 +394,7 @@ main(void)
 	test_rssi_to_net80211();
 	test_offchannel_scan_guards();
 	test_tx_key_and_roam_guards();
+	test_ccmp_keyid_extract();
 	printf("test_b43ac_vht: all tests passed\n");
 	return 0;
 }

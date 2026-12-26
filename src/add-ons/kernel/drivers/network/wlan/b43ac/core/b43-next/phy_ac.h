@@ -601,6 +601,7 @@ struct b43_phy_ac {
 	u16 txpwr_calc_chan;
 	enum nl80211_chan_width txpwr_calc_width;
 	u16 txpwr_calc_ceiling;
+	bool srom_subband_warned;
 	/*
 	 * The TX power adjust that follows the channel switch computes its
 	 * pass under the 20-in-40/80 cap of the primary channel and the

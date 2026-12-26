@@ -346,6 +346,16 @@ READ_6(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5)
 	return (((uint64_t)iv16) << 32) | iv32;
 }
 
+static bool
+ccmp_pn_jump_is_anomalous(uint64_t prev_rsc, uint64_t pn)
+{
+	if (pn <= prev_rsc)
+		return false;
+	if (prev_rsc == 0)
+		return pn > 0x10000000ULL;
+	return (pn - prev_rsc) > 100000ULL;
+}
+
 /*
  * Validate and strip privacy headers (and trailer) for a
  * received frame. The specified key should be correct but
@@ -431,8 +441,39 @@ finish:
 		 * reordered (e.g., LinuxKPI drivers doing RSS which we are
 		 * not prepared for at all).
 		 */
-		if (pn > k->wk_keyrsc[tid])
+		if (pn > k->wk_keyrsc[tid]) {
+			uint64_t prev_rsc = k->wk_keyrsc[tid];
+			if (ccmp_pn_jump_is_anomalous(prev_rsc, pn)) {
+				const struct ieee80211_frame *f =
+				    mtod(m, const struct ieee80211_frame *);
+				uint16_t seq = ((uint16_t)f->i_seq[0]
+				    | ((uint16_t)f->i_seq[1] << 8))
+				    >> IEEE80211_SEQ_SEQ_SHIFT;
+				int is_global = ieee80211_is_key_global(vap, k);
+				int scanning = (vap->iv_ic != NULL
+				    && (vap->iv_ic->ic_flags & IEEE80211_F_SCAN) != 0);
+				dprintf("wlan[%s]: CCMP large PN jump (%s keyix=%u flags=0x%x "
+				    "tid=%u mc=%d scan=%d): %llu (0x%llx) -> %llu (0x%llx) "
+				    "delta=%llu fc=0x%02x:%02x seq=%u "
+				    "a1=%02x:%02x:%02x:%02x:%02x:%02x "
+				    "a2=%02x:%02x:%02x:%02x:%02x:%02x\n",
+				    vap->iv_ifp != NULL ? if_name(vap->iv_ifp) : "?",
+				    is_global ? "GTK" : "PTK",
+				    (unsigned int)k->wk_keyix, (unsigned int)k->wk_flags,
+				    (unsigned int)tid,
+				    IEEE80211_IS_MULTICAST(f->i_addr1) ? 1 : 0,
+				    scanning,
+				    (unsigned long long)prev_rsc, (unsigned long long)prev_rsc,
+				    (unsigned long long)pn, (unsigned long long)pn,
+				    (unsigned long long)(pn - prev_rsc),
+				    f->i_fc[0], f->i_fc[1], (unsigned int)seq,
+				    f->i_addr1[0], f->i_addr1[1], f->i_addr1[2],
+				    f->i_addr1[3], f->i_addr1[4], f->i_addr1[5],
+				    f->i_addr2[0], f->i_addr2[1], f->i_addr2[2],
+				    f->i_addr2[3], f->i_addr2[4], f->i_addr2[5]);
+			}
 			k->wk_keyrsc[tid] = pn;
+		}
 	}
 
 	return 1;

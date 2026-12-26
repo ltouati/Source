@@ -51,6 +51,25 @@ struct b43ac_tx_cookie {
 	bool is_data;
 };
 
+struct b43ac_diag_rl {
+	unsigned long begin;
+	int           printed;
+	int           missed;
+};
+
+static inline bool
+b43ac_diag_rl_allow(struct b43ac_diag_rl *rl, int interval_ticks, int burst,
+	int *missed_out)
+{
+	int prev_missed = rl->missed;
+	unsigned long prev_begin = rl->begin;
+	if (!b43ac_ratelimit_check((unsigned long)ticks, interval_ticks, burst,
+		    &rl->begin, &rl->printed, &rl->missed))
+		return false;
+	*missed_out = (rl->begin != prev_begin) ? prev_missed : 0;
+	return true;
+}
+
 struct b43ac_softc {
 	device_t             sc_dev;
 	struct ieee80211com  sc_ic;
@@ -76,6 +95,10 @@ struct b43ac_softc {
 	                        struct ieee80211_tx_ampdu *, int, int, int);
 	void               (*sc_addba_stop)(struct ieee80211_node *,
 	                        struct ieee80211_tx_ampdu *);
+
+	/* Rate-limited drop diagnostics */
+	struct b43ac_diag_rl sc_rx_undec_rl;
+	struct b43ac_diag_rl sc_tx_drop_rl;
 };
 
 static const struct b43ac_pci_dev_entry {
@@ -172,8 +195,30 @@ b43ac_cb_rx_frame(void *fbsd_dev, const uint8_t *data, size_t len,
 		    (flags & B43AC_RX_FLAG_DECRYPTED) == 0) {
 			bool is_mc = IEEE80211_IS_MULTICAST(f->i_addr1);
 			if ((!is_mc && sc->sc_hw_ptk_active) ||
-			    (is_mc && sc->sc_hw_gtk_mask != 0))
+			    (is_mc && sc->sc_hw_gtk_mask != 0)) {
+				int missed = 0;
+				if (b43ac_diag_rl_allow(&sc->sc_rx_undec_rl,
+					    (int)(5 * hz), 5, &missed)) {
+					uint8_t keyid = 0xff;
+					b43ac_extract_ccmp_keyid(data, len, &keyid);
+					device_printf(sc->sc_dev,
+						"RX drop undecrypted %s data (keyid=%u hw_ptk=%d "
+						"hw_gtk=0x%x scan=%d len=%zu fc=0x%02x:%02x "
+						"a1=%02x:%02x:%02x:%02x:%02x:%02x "
+						"a2=%02x:%02x:%02x:%02x:%02x:%02x missed=%d)\n",
+						is_mc ? "mc" : "uc", (unsigned int)keyid,
+						sc->sc_hw_ptk_active ? 1 : 0,
+						(unsigned int)sc->sc_hw_gtk_mask,
+						__atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE) ? 1 : 0,
+						len, f->i_fc[0], f->i_fc[1],
+						f->i_addr1[0], f->i_addr1[1], f->i_addr1[2],
+						f->i_addr1[3], f->i_addr1[4], f->i_addr1[5],
+						f->i_addr2[0], f->i_addr2[1], f->i_addr2[2],
+						f->i_addr2[3], f->i_addr2[4], f->i_addr2[5],
+						missed);
+				}
 				return;
+			}
 		}
 	}
 
@@ -416,15 +461,34 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	wh = mtod(m, struct ieee80211_frame *);
 	is_data_frame = (m->m_len >= 1) &&
 		((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA);
-	if (b43ac_should_defer_tx(
-	        __atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE) ||
-	            (ic->ic_flags & IEEE80211_F_SCAN) != 0 ||
-	            b43ac_core_tx_paused(sc->sc_core),
-	        is_raw, is_data_frame))
-		return ENOBUFS;
+	{
+		bool scanning = __atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE) ||
+			(ic->ic_flags & IEEE80211_F_SCAN) != 0;
+		bool paused = b43ac_core_tx_paused(sc->sc_core);
+		if (b43ac_should_defer_tx(scanning || paused, is_raw, is_data_frame)) {
+			if (!scanning && paused) {
+				int missed = 0;
+				if (b43ac_diag_rl_allow(&sc->sc_tx_drop_rl,
+					    (int)(5 * hz), 5, &missed)) {
+					device_printf(sc->sc_dev,
+						"TX deferred while not scanning (core paused, "
+						"inflight=%d missed=%d)\n",
+						(int)b43ac_core_tx_inflight(sc->sc_core), missed);
+				}
+			}
+			return ENOBUFS;
+		}
+	}
 	if (!is_raw && is_data_frame && (m->m_flags & M_EAPOL) == 0 &&
-	    b43ac_core_tx_busy(sc->sc_core))
+	    b43ac_core_tx_busy(sc->sc_core)) {
+		int missed = 0;
+		if (b43ac_diag_rl_allow(&sc->sc_tx_drop_rl, (int)(5 * hz), 5, &missed)) {
+			device_printf(sc->sc_dev,
+				"TX busy drop (inflight=%d missed=%d)\n",
+				(int)b43ac_core_tx_inflight(sc->sc_core), missed);
+		}
 		return ENOBUFS;
+	}
 
 	/* Point of no return for ic_transmit: we now own m and ni. */
 	if (!is_raw)
@@ -497,6 +561,15 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	err = b43ac_core_tx(sc->sc_core, mtod(m, const uint8_t *),
 		(size_t)m->m_pkthdr.len, &txp, cookie);
 	if (err != 0) {
+		int missed = 0;
+		if (b43ac_diag_rl_allow(&sc->sc_tx_drop_rl, (int)(5 * hz), 5, &missed)) {
+			device_printf(sc->sc_dev,
+				"b43ac_core_tx failed err=%d (hw_key=%d mgmt=%d raw=%d "
+				"inflight=%d missed=%d)\n",
+				err, (int)txp.hw_key_idx, txp.is_mgmt ? 1 : 0,
+				is_raw ? 1 : 0, (int)b43ac_core_tx_inflight(sc->sc_core),
+				missed);
+		}
 		free(cookie, M_DEVBUF);
 		err = (err == -ENOBUFS) ? ENOBUFS : EIO;
 		goto fail_consumed;
@@ -708,6 +781,13 @@ b43ac_key_set(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	else if (idx < 4)
 		sc->sc_hw_gtk_mask |= (uint8_t)(1U << idx);
 
+	device_printf(sc->sc_dev,
+		"key_set %s idx=%u flags=0x%x rsc0=%llu rsc_nq=%llu\n",
+		pairwise ? "PTK" : "GTK", (unsigned int)idx,
+		(unsigned int)k->wk_flags,
+		(unsigned long long)k->wk_keyrsc[0],
+		(unsigned long long)k->wk_keyrsc[IEEE80211_NONQOS_TID]);
+
 	return 1;
 }
 
@@ -734,6 +814,10 @@ b43ac_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 	if (sc->sc_core != NULL)
 		b43ac_core_set_key(sc->sc_core, false, pairwise, idx,
 			NULL, 0, k->wk_macaddr);
+
+	device_printf(sc->sc_dev, "key_delete %s idx=%u flags=0x%x\n",
+		pairwise ? "PTK" : "GTK", (unsigned int)idx,
+		(unsigned int)k->wk_flags);
 
 	return 1;
 }

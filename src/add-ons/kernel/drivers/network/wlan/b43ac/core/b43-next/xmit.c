@@ -2145,8 +2145,21 @@ void b43_rx(struct b43_wldev *dev, struct sk_buff *skb, const void *_rxhdr)
 	 * notes/50). Those go up, for mac80211 to decrypt or take as they are.
 	 */
 	if ((macstat & B43_RX_MAC_DECERR) &&
-	    (dev->phy.type != B43_PHYTYPE_AC || (macstat & B43_RX_MAC_DEC)))
+	    (dev->phy.type != B43_PHYTYPE_AC || (macstat & B43_RX_MAC_DEC))) {
+		int prev_missed = dev->rx_decerr_rs.missed;
+		unsigned long prev_begin = dev->rx_decerr_rs.begin;
+		if (__ratelimit(&dev->rx_decerr_rs)) {
+			unsigned int keyidx = b43_kidx_to_raw(dev,
+				FIELD_GET(B43_RX_MAC_KEYIDX, macstat));
+			int missed = (dev->rx_decerr_rs.begin != prev_begin)
+				? prev_missed : 0;
+			b43warn(dev->wl,
+				"RX HW decrypt error (DECERR): macstat=0x%08x "
+				"keyidx=%u len=%u missed=%d\n",
+				macstat, keyidx, skb->len, missed);
+		}
 		goto drop;
+	}
 	/*
 	 * A piece of an A-MSDU on another core is not a complete MPDU: the one
 	 * seen had an intact 802.11 header and unrelated data from the QoS

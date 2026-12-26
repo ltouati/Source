@@ -2484,11 +2484,14 @@ static bool b43_phy_ac_txpwr_recalc(struct b43_wldev *dev)
 
 	ac->txpwr_maxp = maxp;
 
-	if (b43_ppr_sprom_r11_has_subband_po(sprom) && !ac->txpwr_calc_chan)
+	if (b43_ppr_sprom_r11_has_subband_po(sprom) && !ac->txpwr_calc_chan &&
+	    !ac->srom_subband_warned) {
+		ac->srom_subband_warned = true;
 		b43warn(dev->wl,
 			"AC-PHY: the SROM has explicit sub-band row offsets "
 			"(sb*/dot11agdup*/mcslr*), which are not applied: "
 			"the 40/80 MHz power target may differ\n");
+	}
 
 	for (core = 0; core < ac->num_cores; core++) {
 		const struct ssbn_sprom_core_pwr_info *pi =
@@ -10601,7 +10604,7 @@ static int b43_phy_ac_op_switch_channel(struct b43_wldev *dev, unsigned int new_
 	    dev->phy.ac->radar_armed == dev->radar_arm)
 		return 0;
 
-	b43info(dev->wl, "phy-ac: set_channel ch%u (%u MHz) start\n",
+	b43dbg(dev->wl, "phy-ac: set_channel ch%u (%u MHz) start\n",
 	       channel->hw_value, channel->center_freq);
 
 	/*

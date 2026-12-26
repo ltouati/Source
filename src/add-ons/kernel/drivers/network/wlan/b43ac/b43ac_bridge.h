@@ -422,9 +422,36 @@ static inline bool b43ac_newstate_needs_teardown(bool from_run,
 	return to_init_or_scan || (from_run && !to_run);
 }
 
+static inline bool b43ac_extract_ccmp_keyid(const uint8_t *frame, size_t len,
+		uint8_t *keyid_out)
+{
+	size_t hdrlen;
+	if (!frame || !keyid_out || len < 28U)
+		return false;
+	/* Data frame only: FC0 type bits [3:2] == 0x08 */
+	if ((frame[0] & 0x0cU) != 0x08U)
+		return false;
+	hdrlen = 24U;
+	/* 4-address frame: ToDS (bit 0) and FromDS (bit 1) both set */
+	if ((frame[1] & 0x03U) == 0x03U)
+		hdrlen += 6U;
+	/* QoS data: subtype bit 7 (0x80) */
+	if ((frame[0] & 0x80U) != 0U) {
+		hdrlen += 2U;
+		/* Order bit (FC1 bit 7) adds 4-byte HT Control field on QoS data */
+		if ((frame[1] & 0x80U) != 0U)
+			hdrlen += 4U;
+	}
+	if (len < hdrlen + 4U)
+		return false;
+	*keyid_out = (uint8_t)((frame[hdrlen + 3U] >> 6) & 0x03U);
+	return true;
+}
+
 /* Frame transmission */
 bool b43ac_core_tx_paused(void *handle);
 bool b43ac_core_tx_busy(void *handle);
+int32_t b43ac_core_tx_inflight(void *handle);
 int  b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
 		const struct b43ac_tx_params *txp, void *tx_cookie);
 

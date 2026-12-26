@@ -1213,6 +1213,9 @@ int b43ac_core_set_key(void *handle, bool set, bool pairwise, uint8_t key_idx,
 		b43ac_wait_tx_submitters(ctx);
 		if (hw->ops->flush)
 			hw->ops->flush(hw, ctx->vif, ~0U, false);
+		pr_info("b43ac: HW CCMP %s key removed (idx=%u hw_idx=%u)\n",
+			pairwise ? "PTK" : "GTK", (unsigned int)slot->u.conf.keyidx,
+			(unsigned int)slot->u.conf.hw_key_idx);
 		return hw->ops->set_key(hw, DISABLE_KEY, ctx->vif, sta, &slot->u.conf);
 	}
 
@@ -1428,6 +1431,14 @@ bool b43ac_core_tx_busy(void *handle)
 	if (!ctx || !__atomic_load_n(&ctx->started, __ATOMIC_ACQUIRE))
 		return true;
 	return __atomic_load_n(&ctx->tx_inflight, __ATOMIC_ACQUIRE) >= B43AC_MAX_TX_INFLIGHT;
+}
+
+int32_t b43ac_core_tx_inflight(void *handle)
+{
+	struct b43ac_pci_ctx *ctx = (struct b43ac_pci_ctx *)handle;
+	if (!ctx)
+		return 0;
+	return __atomic_load_n(&ctx->tx_inflight, __ATOMIC_ACQUIRE);
 }
 
 int b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
