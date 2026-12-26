@@ -166,8 +166,20 @@ test_palettes_and_wcag_contrast()
 				// Light mode preserves iconic Haiku golden tab.
 				CHECK(color_at(pal, B_WINDOW_TAB_COLOR) == goldenTab,
 					"light mode preserves golden window tab");
-				CHECK(color_at(pal, B_CONTROL_HIGHLIGHT_COLOR) == accent,
-					"light mode applies accent to control highlight");
+				if (p == 0) {
+					// Default accent in Light Mode preserves exact classic
+					// Haiku light palette so Light -> Dark -> Light is 100%
+					// idempotent with Defaults.
+					for (int32 i = 0; i < kColorWhichCount - 1; ++i) {
+						CHECK(pal[i] == kCuratedLightColors[i],
+							"default light palette matches kCuratedLightColors");
+					}
+				} else {
+					CHECK(color_at(pal, B_CONTROL_HIGHLIGHT_COLOR) == accent,
+						"light mode applies non-default accent to control highlight");
+					CHECK(color_at(pal, B_STATUS_BAR_COLOR) == accent,
+						"light mode applies non-default accent to status bar");
+				}
 			} else {
 				CHECK(color_at(pal, B_PANEL_BACKGROUND_COLOR) == darkPanel,
 					"dark mode uses #2B2B2B panel background");
@@ -271,6 +283,35 @@ test_schedule_and_transitions()
 		"19:00:00 -> 07:00 is 43200s");
 	CHECK(SecondsUntilNextTransition(empty, 10, 0, 0) == 0,
 		"equal schedule returns 0 (no transition)");
+
+	// Preset lookup, schedule equality, and HH:00 formatting for Appearance UI
+	for (int32 p = 0; p < kAccentPresetCount; ++p) {
+		CHECK(FindAccentPresetIndex(kAccentPresets[p].color) == p,
+			"FindAccentPresetIndex matches exact preset");
+		rgb_color noAlpha = kAccentPresets[p].color;
+		noAlpha.alpha = 0;
+		CHECK(FindAccentPresetIndex(noAlpha) == p,
+			"FindAccentPresetIndex ignores alpha differences");
+	}
+	const rgb_color customAccent = {12, 34, 56, 255};
+	CHECK(FindAccentPresetIndex(customAccent) == -1,
+		"FindAccentPresetIndex returns -1 for custom color");
+
+	appearance_schedule sameAsDefault = {19, 7};
+	CHECK(SchedulesEqual(overnight, sameAsDefault),
+		"SchedulesEqual true for matching schedule");
+	CHECK(!SchedulesEqual(overnight, daytime),
+		"SchedulesEqual false for differing schedule");
+
+	char hourBuf[8];
+	FormatScheduleHour(0, hourBuf, sizeof(hourBuf));
+	CHECK(strcmp(hourBuf, "00:00") == 0, "FormatScheduleHour(0) == 00:00");
+	FormatScheduleHour(7, hourBuf, sizeof(hourBuf));
+	CHECK(strcmp(hourBuf, "07:00") == 0, "FormatScheduleHour(7) == 07:00");
+	FormatScheduleHour(19, hourBuf, sizeof(hourBuf));
+	CHECK(strcmp(hourBuf, "19:00") == 0, "FormatScheduleHour(19) == 19:00");
+	FormatScheduleHour(23, hourBuf, sizeof(hourBuf));
+	CHECK(strcmp(hourBuf, "23:00") == 0, "FormatScheduleHour(23) == 23:00");
 }
 
 #ifndef APPEARANCE_THEME_HOST_TEST
@@ -388,6 +429,27 @@ main(int argc, char** argv)
 	test_no_app_safety();
 	if (argc > 1 && strcmp(argv[1], "--live") == 0)
 		test_live_app_server_roundtrip();
+	else if (argc >= 3 && strcmp(argv[1], "--apply") == 0) {
+		BApplication app("application/x-vnd.Renku-AppearanceThemeTest");
+		appearance_mode mode = B_APPEARANCE_LIGHT;
+		if (strcmp(argv[2], "dark") == 0)
+			mode = B_APPEARANCE_DARK;
+		else if (strcmp(argv[2], "auto") == 0)
+			mode = B_APPEARANCE_AUTO;
+		if (argc >= 4) {
+			int idx = atoi(argv[3]);
+			if (idx >= 0
+				&& idx < BPrivate::AppearanceTheme::kAccentPresetCount) {
+				set_ui_accent_color(
+					BPrivate::AppearanceTheme::kAccentPresets[idx].color);
+			}
+		}
+		if (set_ui_appearance_mode(mode) != B_OK) {
+			fprintf(stderr, "set_ui_appearance_mode failed\n");
+			return 1;
+		}
+		return 0;
+	}
 #else
 	(void)argc;
 	(void)argv;
