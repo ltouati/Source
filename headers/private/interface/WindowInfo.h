@@ -88,6 +88,8 @@ status_t keep_window_previews(bool keep);
 // RenkuOS: Mission Control & Window Snapping window actions by server token.
 status_t set_window_workspaces(int32 windowToken, uint32 workspaces);
 status_t snap_window(int32 windowToken, BRect outerFrame);
+// RenkuOS: macOS-style elastic rubber-band bounce at workspace boundary.
+status_t bounce_workspace_edge(int32 deltaX, int32 deltaY);
 
 }	// namespace BPrivate
 

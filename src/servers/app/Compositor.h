@@ -113,6 +113,11 @@ public:
 									const BRect& rect, rgb_color accent);
 			void				ClearSnapPreview();
 
+			// Fluid macOS-style workspace slide and elastic boundary bounce.
+			void				StartWorkspaceTransition(int32 fromIndex,
+									int32 toIndex, int32 columns, int32 rows);
+			void				StartWorkspaceBounce(int32 dirX, int32 dirY);
+
 private:
 			struct Wobble;
 			struct SceneEntry {
@@ -146,6 +151,30 @@ private:
 				uint32			count;
 				bool			dirty;
 				PendingOverlays() : count(0), dirty(false) {}
+			};
+
+			struct WorkspaceTransition {
+				bool				active;
+				bool				bouncing;
+				bigtime_t			startTime;
+				int32				dirX;
+				int32				dirY;
+				int32				fromWidth;
+				int32				fromHeight;
+				std::vector<uint8>	fromPixels;
+				std::vector<uint8>	scratchPixels;
+
+				WorkspaceTransition()
+					:
+					active(false),
+					bouncing(false),
+					startTime(0),
+					dirX(0),
+					dirY(0),
+					fromWidth(0),
+					fromHeight(0)
+				{
+				}
 			};
 
 	static	status_t			_ThreadEntry(void* data);
@@ -200,6 +229,13 @@ private:
 
 			void				_ScheduleFrame();
 			bool				_StepWobbles();
+			bool				_StepWorkspaceTransition(bigtime_t now,
+									BRegion& damage);
+			void				_BlitWorkspaceTransition(
+									RenderingBuffer* target);
+			void				_ScaleWorkspaceSnapshot(int32 targetWidth,
+									int32 targetHeight);
+			void				_ClearWorkspaceTransition();
 			bool				_StepLamp(Wobble* wobble, bigtime_t now,
 									BRegion& damage);
 			Wobble*				_WobbleFor(const Window* window) const;
@@ -297,6 +333,7 @@ private:
 			BLocker				fWobbleLock;
 			std::vector<Wobble*>
 								fWobbles;
+			WorkspaceTransition	fWorkspaceTransition;
 
 			uint8				fGlass;
 			uint8				fGlassOpacity;

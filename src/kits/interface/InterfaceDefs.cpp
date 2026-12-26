@@ -2138,6 +2138,22 @@ snap_window(int32 windowToken, BRect outerFrame)
 }
 
 
+status_t
+bounce_workspace_edge(int32 deltaX, int32 deltaY)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_BOUNCE_WORKSPACE_EDGE);
+	link.Attach<int32>(deltaX);
+	link.Attach<int32>(deltaY);
+
+	int32 code;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
+	return code;
+}
+
+
 }	// namespace BPrivate
 
 // These methods were marked with "Danger, will Robinson!" in
