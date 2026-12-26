@@ -212,7 +212,8 @@ TExpandoMenuBar::MessageReceived(BMessage* message)
 			int32 iconSize = app->Settings()->iconSize;
 			int32 itemCount = CountItems();
 			for (int32 i = 0; i < itemCount; i++) {
-				TTeamMenuItem* teamItem = dynamic_cast<TTeamMenuItem*>(ItemAt(i));
+				TTeamMenuItem* teamItem
+					= dynamic_cast<TTeamMenuItem*>(ItemAt(i));
 				if (teamItem != NULL && teamItem->Teams() != NULL
 					&& teamItem->Teams()->HasItem((void*)(addr_t)team)) {
 					BBitmap* icon = app->CopyTeamIcon(team, iconSize);

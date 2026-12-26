@@ -17,6 +17,8 @@
 #include "AutoconfigPolicy.h"
 #include <set>
 
+#include "AutoconfigPolicy.h"
+
 class AutoconfigClient;
 class DHCPv6Client;
 class SLAACClient;

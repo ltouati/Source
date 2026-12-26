@@ -69,8 +69,8 @@ static const uint32 kMsgExpand = 'sexp';
  *   transparent background) when scaled to Deskbar's icon size.
  *
  * Optional reply (B_REPLY):
- *   "error"  (B_INT32_TYPE, status_t): B_OK, B_BAD_VALUE, or
- *            B_ENTRY_NOT_FOUND.
+ *   "error"  (B_INT32_TYPE, status_t): B_OK, B_BAD_VALUE, B_ENTRY_NOT_FOUND,
+ *            or B_ERROR.
  */
 static const uint32 kMsgSetTeamIcon = 'stti';
 

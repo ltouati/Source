@@ -186,7 +186,7 @@ test_autojoin_not_started_clears_lockout_without_backoff()
 	// While in flight, another scan 1s later is suppressed.
 	CHECK(state.OnScan(8 * kSec, false, seq2) == false);
 
-	// NetServer reports no saved AP was found (B_NO_INIT): lockout clears
+	// NetServer reports no saved AP was found (B_ENTRY_NOT_FOUND): lockout clears
 	// immediately and timeout does NOT double.
 	state.OnAutoJoinNotStarted(seq1);
 	CHECK(state.Timeout() == kAutoJoinMinTimeout);
