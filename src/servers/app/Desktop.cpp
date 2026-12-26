@@ -26,9 +26,12 @@
 #include <string.h>
 #include <strings.h>
 #include <syslog.h>
+#include <time.h>
 
 #include <vector>
 
+#include <AutoDeleter.h>
+#include <AppearanceTheme.h>
 #include <Debug.h>
 #include <debugger.h>
 #include <DirectWindow.h>
@@ -526,6 +529,8 @@ Desktop::Init()
 		return fSharedReadOnlyArea;
 
 	fSettings.SetTo(new DesktopSettingsPrivate(fServerReadOnlyMemory));
+	if (fSettings->AppearanceMode() == B_APPEARANCE_AUTO)
+		_ApplyEffectiveAppearance(false, false);
 
 	for (int32 i = 0; i < kMaxWorkspaces; i++) {
 		_Windows(i).SetIndex(i);
@@ -3724,54 +3729,198 @@ Desktop::_Windows(int32 index)
 }
 
 
+static uint8
+current_local_hour()
+{
+	time_t now = time(NULL);
+	struct tm localTime;
+	if (localtime_r(&now, &localTime) != NULL)
+		return (uint8)(localTime.tm_hour % 24);
+	return 12;
+}
+
+
+static void
+build_palette_message(bool dark, rgb_color accent, BMessage& colors)
+{
+	rgb_color palette[kColorWhichCount];
+	BPrivate::AppearanceTheme::BuildPalette(dark, accent, palette);
+
+	for (int32 i = 0; i < kColorWhichCount; ++i) {
+		color_which which = index_to_color_which(i);
+		if (color_which_to_index(which) < 0)
+			continue;
+		const char* name = ui_color_name(which);
+		if (name != NULL)
+			colors.AddColor(name, palette[i]);
+	}
+}
+
+
 void
 Desktop::_FlushPendingColors()
 {
-	// Update all windows while we are holding the write lock.
-
 	int32 count = fPendingColors.CountNames(B_RGB_32_BIT_TYPE);
-	if (count == 0)
+	if (count <= 0)
 		return;
 
-	bool changed[count];
-	LockedDesktopSettings settings(this);
-	settings.SetUIColors(fPendingColors, &changed[0]);
+	ArrayDeleter<bool> changed(new(std::nothrow) bool[count]);
+	if (!changed.IsSet())
+		return;
+	memset(changed.Get(), 0, sizeof(bool) * count);
 
-	int32 index = 0;
-	char* name = NULL;
-	type_code type = B_RGB_32_BIT_TYPE;
-	rgb_color color;
-	color_which which = B_NO_COLOR;
-	BMessage clientMessage(B_COLORS_UPDATED);
-
-	while (fPendingColors.GetInfo(type, index, &name, &type) == B_OK) {
-		which = which_ui_color(name);
-		if (which == B_NO_COLOR || fPendingColors.FindColor(name,
-				&color) != B_OK || !changed[index]) {
-			++index;
-			continue;
-		}
-
-		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
-				window = window->NextWindow(kAllWindowList)) {
-			ColorUpdated(window, which, color);
-		}
-
-		// Ensure client only gets list of changed colors
-		clientMessage.AddColor(name, color);
-		++index;
+	{
+		LockedDesktopSettings settings(this);
+		settings.SetUIColors(fPendingColors, changed.Get());
 	}
 
-	// Notify client applications
-	BAutolock appListLock(fApplicationsLock);
-	for (int32 index = 0; index < fApplications.CountItems(); ++index) {
-		fApplications.ItemAt(index)->SendMessageToClient(&clientMessage);
-	}
-
+	_NotifyColorChanges(fPendingColors, changed.Get());
 	fPendingColors.MakeEmpty();
+}
 
-	// A window's shadow goes with how dark the colors are.
-	WindowShapesChanged();
+
+void
+Desktop::_NotifyColorChanges(const BMessage& colors, const bool* changed)
+{
+	BMessage clientMessage(B_COLORS_UPDATED);
+	{
+		AutoWriteLocker windowLocker(fWindowLock);
+		int32 index = 0;
+		char* name = NULL;
+		type_code type = B_RGB_32_BIT_TYPE;
+		rgb_color color;
+		color_which which = B_NO_COLOR;
+
+		while (colors.GetInfo(B_RGB_32_BIT_TYPE, index, &name, &type) == B_OK) {
+			which = which_ui_color(name);
+			if (which == B_NO_COLOR || colors.FindColor(name, &color) != B_OK
+				|| !changed[index]) {
+				++index;
+				continue;
+			}
+
+			for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+					window = window->NextWindow(kAllWindowList)) {
+				ColorUpdated(window, which, color);
+			}
+
+			// Ensure client only gets list of changed colors
+			clientMessage.AddColor(name, color);
+			++index;
+		}
+	}
+
+	if (clientMessage.CountNames(B_RGB_32_BIT_TYPE) > 0) {
+		BAutolock appListLock(fApplicationsLock);
+		for (int32 index = 0; index < fApplications.CountItems(); ++index) {
+			fApplications.ItemAt(index)->SendMessageToClient(&clientMessage);
+		}
+
+		// A window's shadow goes with how dark the colors are.
+		WindowShapesChanged();
+	}
+}
+
+
+void
+Desktop::_ApplyEffectiveAppearance(bool broadcast, bool forcePalette)
+{
+	uint8 localHour = current_local_hour();
+	BMessage colors;
+	ArrayDeleter<bool> changed;
+	bool applied = false;
+
+	{
+		LockedDesktopSettings settings(this);
+		bool dark = BPrivate::AppearanceTheme::ResolveEffectiveDark(
+			settings.AppearanceMode(), settings.AppearanceSchedule(),
+			localHour);
+
+		bool shouldApply = forcePalette;
+		if (!shouldApply) {
+			rgb_color panelBg = settings.UIColor(B_PANEL_BACKGROUND_COLOR);
+			rgb_color panelText = settings.UIColor(B_PANEL_TEXT_COLOR);
+			bool persistedValid = panelBg != B_TRANSPARENT_COLOR
+				&& panelText != B_TRANSPARENT_COLOR;
+			bool persistedDark = persistedValid
+				&& panelText.Brightness() > panelBg.Brightness();
+			shouldApply = !persistedValid || persistedDark != dark;
+		}
+
+		if (shouldApply) {
+			build_palette_message(dark, settings.AccentColor(), colors);
+			int32 count = colors.CountNames(B_RGB_32_BIT_TYPE);
+			if (count > 0) {
+				if (broadcast) {
+					changed.SetTo(new(std::nothrow) bool[count]);
+					if (changed.IsSet())
+						memset(changed.Get(), 0, sizeof(bool) * count);
+				}
+				settings.SetUIColors(colors, changed.Get());
+				applied = true;
+			}
+		}
+	}
+
+	if (applied && broadcast && changed.IsSet())
+		_NotifyColorChanges(colors, changed.Get());
+}
+
+
+status_t
+Desktop::SetAppearanceSettings(uint32 mask, appearance_mode mode,
+	rgb_color accent, const appearance_schedule& schedule)
+{
+	using namespace BPrivate::AppearanceTheme;
+
+	if (mask == 0 || (mask & ~kAppearanceMaskAll) != 0)
+		return B_BAD_VALUE;
+	if ((mask & kAppearanceMaskMode) != 0 && !IsValidMode(mode))
+		return B_BAD_VALUE;
+	if ((mask & kAppearanceMaskSchedule) != 0 && !IsValidSchedule(schedule))
+		return B_BAD_VALUE;
+
+	uint8 localHour = current_local_hour();
+	BMessage colors;
+	ArrayDeleter<bool> changed;
+	bool applied = false;
+
+	{
+		LockedDesktopSettings settings(this);
+		bool wasDark = ResolveEffectiveDark(settings.AppearanceMode(),
+			settings.AppearanceSchedule(), localHour);
+
+		appearance_mode newMode = (mask & kAppearanceMaskMode) != 0
+			? mode : settings.AppearanceMode();
+		appearance_schedule newSchedule
+			= (mask & kAppearanceMaskSchedule) != 0
+				? schedule : settings.AppearanceSchedule();
+		bool isDark = ResolveEffectiveDark(newMode, newSchedule, localHour);
+
+		bool applyPalette
+			= (mask & (kAppearanceMaskMode | kAppearanceMaskAccent)) != 0
+				|| (newMode == B_APPEARANCE_AUTO && isDark != wasDark);
+
+		settings.SetAppearanceSettings(mask, mode, accent, schedule,
+			!applyPalette);
+
+		if (applyPalette) {
+			build_palette_message(isDark, settings.AccentColor(), colors);
+			int32 count = colors.CountNames(B_RGB_32_BIT_TYPE);
+			if (count > 0) {
+				changed.SetTo(new(std::nothrow) bool[count]);
+				if (changed.IsSet())
+					memset(changed.Get(), 0, sizeof(bool) * count);
+				settings.SetUIColors(colors, changed.Get());
+				applied = true;
+			}
+		}
+	}
+
+	if (applied && changed.IsSet())
+		_NotifyColorChanges(colors, changed.Get());
+
+	return B_OK;
 }
 
 
