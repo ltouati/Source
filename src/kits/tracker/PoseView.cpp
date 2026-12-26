@@ -61,6 +61,7 @@ All rights reserved.
 #include <LongAndDragTrackingFilter.h>
 #include <MenuItem.h>
 #include <Messenger.h>
+#include <MimeType.h>
 #include <NodeMonitor.h>
 #include <Path.h>
 #include <PopUpMenu.h>
@@ -4209,6 +4210,12 @@ NotifyQuickLook(const BPose* pose, bool toggleOrLaunch)
 	if (!isRunning && !toggleOrLaunch)
 		return false;
 
+	if (!isRunning) {
+		BMimeType quickLookType(BPrivate::kQuickLookSignature);
+		if (quickLookType.InitCheck() != B_OK || !quickLookType.IsInstalled())
+			return false;
+	}
+
 	const Model* model = pose->TargetModel();
 	if (model == NULL || model->EntryRef() == NULL)
 		return false;
@@ -7051,6 +7058,7 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 			if (BPrivate::ShouldTriggerQuickLookOnKey(key, modifiers(),
 					ActivePose() != NULL, IsTypeAheadFiltering(),
 					fKeyRunner != NULL, fSelectionList->CountItems())) {
+				// Multi-item selection intentionally previews only the first selected item.
 				if (NotifyQuickLook(fSelectionList->FirstItem(), true))
 					break;
 			}
