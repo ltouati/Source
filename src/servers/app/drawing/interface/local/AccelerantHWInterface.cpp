@@ -2044,15 +2044,26 @@ AccelerantHWInterface::HasActiveCompositionLayers() const
 
 status_t
 AccelerantHWInterface::CaptureFrame(void* buffer, uint32 bytesPerRow,
-	uint32 width, uint32 height, color_space space)
+	const fill_rect_params& source, uint32 width, uint32 height,
+	color_space space)
 {
 	if (fAccCaptureFrame == NULL)
 		return B_NOT_SUPPORTED;
 
+	RenderingBuffer* front = FrontBuffer();
+	if (front == NULL)
+		return B_NO_INIT;
+
+	composition_rect srcRect;
+	srcRect.left = source.left;
+	srcRect.top = source.top;
+	srcRect.right = source.right;
+	srcRect.bottom = source.bottom;
+
 	bool supportedSpace = (space == B_RGB32 || space == B_RGBA32);
 	if (!composition_capture_request_valid(sizeof(accelerant_capture_request),
 			sizeof(accelerant_capture_request), buffer, bytesPerRow, width,
-			height, supportedSpace)) {
+			height, srcRect, front->Width(), front->Height(), supportedSpace)) {
 		return B_BAD_VALUE;
 	}
 
@@ -2064,6 +2075,7 @@ AccelerantHWInterface::CaptureFrame(void* buffer, uint32 bytesPerRow,
 	request.width = width;
 	request.height = height;
 	request.space = space;
+	request.source = source;
 	return fAccCaptureFrame(&request);
 }
 

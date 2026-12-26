@@ -188,18 +188,24 @@ composition_layers_commit(const composition_layer_caps* caps,
 
 
 /*!	Validates an on-demand screen capture request before invoking the
-	accelerant hook (checks struct version size, dimensions, stride, and
-	overflow-safe total byte count).
+	accelerant hook (checks struct version size, source rectangle bounds,
+	dimensions matching the source rectangle, stride, and overflow-safe
+	total byte count).
 */
 static inline bool
 composition_capture_request_valid(uint32_t reqSize, size_t minSize,
 	const void* buffer, uint32_t bytesPerRow, uint32_t width, uint32_t height,
+	composition_rect source, uint32_t screenWidth, uint32_t screenHeight,
 	bool supportedColorSpace)
 {
 	if ((size_t)reqSize < minSize || buffer == NULL || !supportedColorSpace)
 		return false;
-	if (width == 0U || height == 0U || width > RENKU_CAPTURE_MAX_WIDTH
-		|| height > RENKU_CAPTURE_MAX_HEIGHT) {
+	if (!composition_rect_valid(source, screenWidth, screenHeight))
+		return false;
+	uint32_t srcW = (uint32_t)(source.right - source.left) + 1U;
+	uint32_t srcH = (uint32_t)(source.bottom - source.top) + 1U;
+	if (width == 0U || height == 0U || width != srcW || height != srcH
+		|| width > RENKU_CAPTURE_MAX_WIDTH || height > RENKU_CAPTURE_MAX_HEIGHT) {
 		return false;
 	}
 	uint64_t minRow = (uint64_t)width * (uint64_t)4;

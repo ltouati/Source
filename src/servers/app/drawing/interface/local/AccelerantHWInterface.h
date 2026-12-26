@@ -110,6 +110,7 @@ public:
 	virtual bool				SupportsDeferredLayerPresent() const;
 	virtual bool				HasActiveCompositionLayers() const;
 	virtual status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
+									const fill_rect_params& source,
 									uint32 width, uint32 height,
 									color_space space);
 

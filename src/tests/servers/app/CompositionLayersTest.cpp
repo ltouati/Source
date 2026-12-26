@@ -258,28 +258,45 @@ static void
 TestCaptureRequestValidation()
 {
 	uint32_t dummyBuf[4] = {};
+	const composition_rect full1080 = { 0, 0, 1919, 1079 };
+	const composition_rect full8k = { 0, 0, 7679, 4319 };
+	const composition_rect subRect = { 100, 200, 131, 231 };
 
-	CHECK(composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
-		1920, 1080, true));
-	CHECK(composition_capture_request_valid(32, 32, dummyBuf, 7680 * 4,
-		7680, 4320, true));
+	CHECK(composition_capture_request_valid(40, 40, dummyBuf, 1920 * 4,
+		1920, 1080, full1080, 1920, 1080, true));
+	CHECK(composition_capture_request_valid(40, 40, dummyBuf, 7680 * 4,
+		7680, 4320, full8k, 7680, 4320, true));
+	/* Sub-rectangle capture (e.g. Magnify reading a 32x32 region). */
+	CHECK(composition_capture_request_valid(40, 40, dummyBuf, 32 * 4,
+		32, 32, subRect, 2880, 1800, true));
 
-	CHECK(!composition_capture_request_valid(16, 32, dummyBuf, 1920 * 4,
-		1920, 1080, true));
-	CHECK(!composition_capture_request_valid(32, 32, NULL, 1920 * 4,
-		1920, 1080, true));
-	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
-		0, 1080, true));
-	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
-		1920, 0, true));
-	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
-		7681, 1080, true));
-	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4 - 4,
-		1920, 1080, true));
-	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 0xFFFFFFFFU,
-		1920, 1080, true));
-	CHECK(!composition_capture_request_valid(32, 32, dummyBuf, 1920 * 4,
-		1920, 1080, false));
+	/* Mismatched width/height or out-of-bounds source rectangle rejected. */
+	CHECK(!composition_capture_request_valid(40, 40, dummyBuf, 32 * 4,
+		64, 32, subRect, 2880, 1800, true));
+	const composition_rect oobRect = { 1900, 0, 1920, 31 };
+	CHECK(!composition_capture_request_valid(40, 40, dummyBuf, 21 * 4,
+		21, 32, oobRect, 1920, 1080, true));
+	const composition_rect invertedRect = { 200, 100, 100, 200 };
+	CHECK(!composition_capture_request_valid(40, 40, dummyBuf, 32 * 4,
+		32, 32, invertedRect, 2880, 1800, true));
+
+	CHECK(!composition_capture_request_valid(16, 40, dummyBuf, 1920 * 4,
+		1920, 1080, full1080, 1920, 1080, true));
+	CHECK(!composition_capture_request_valid(40, 40, NULL, 1920 * 4,
+		1920, 1080, full1080, 1920, 1080, true));
+	CHECK(!composition_capture_request_valid(40, 40, dummyBuf, 1920 * 4,
+		0, 1080, full1080, 1920, 1080, true));
+	CHECK(!composition_capture_request_valid(40, 40, dummyBuf, 1920 * 4,
+		1920, 0, full1080, 1920, 1080, true));
+	const composition_rect tooWide = { 0, 0, 7680, 1079 };
+	CHECK(!composition_capture_request_valid(40, 40, dummyBuf, 7681 * 4,
+		7681, 1080, tooWide, 8192, 4320, true));
+	CHECK(!composition_capture_request_valid(40, 40, dummyBuf, 1920 * 4 - 4,
+		1920, 1080, full1080, 1920, 1080, true));
+	CHECK(!composition_capture_request_valid(40, 40, dummyBuf, 0xFFFFFFFFU,
+		1920, 1080, full1080, 1920, 1080, true));
+	CHECK(!composition_capture_request_valid(40, 40, dummyBuf, 1920 * 4,
+		1920, 1080, full1080, 1920, 1080, false));
 }
 
 

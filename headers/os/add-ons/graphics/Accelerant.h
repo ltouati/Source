@@ -427,7 +427,8 @@ typedef struct {
 	fill_rect_params			destination;/* inclusive, in screen pixels */
 	const fill_rect_params*		visible;	/* optional clip rects */
 	uint32						visible_count;
-	uint32						z_order;	/* above the frame buffer */
+	uint32						z_order;	/* order among layers (above or below
+												   the frame buffer) */
 	uint8						alpha;		/* 255 = opaque */
 	uint32						flags;
 } accelerant_layer;
@@ -445,19 +446,24 @@ typedef status_t (*accelerant_commit_layers)(const accelerant_layer* layers,
 	/* Atomically replaces the active layer set; count == 0 clears all. */
 
 typedef struct {
-	uint32		size;				/* sizeof(accelerant_capture_request) */
-	void*		buffer;				/* caller pixel buffer (B_RGB32/B_RGBA32) */
-	uint32		bytes_per_row;
-	uint32		width;
-	uint32		height;
-	color_space	space;
+	uint32				size;			/* sizeof(accelerant_capture_request) */
+	void*				buffer;			/* caller pixel buffer (B_RGB32/B_RGBA32) */
+	uint32				bytes_per_row;
+	uint32				width;			/* source width in pixels */
+	uint32				height;			/* source height in pixels */
+	color_space			space;
+	fill_rect_params	source;			/* inclusive, in screen pixels */
 } accelerant_capture_request;
 	/* Versioned by size: callers set size = sizeof(*request); drivers must
 	   check size before reading fields added in future revisions. */
 
 typedef status_t (*accelerant_capture_frame)(
 	const accelerant_capture_request* request);
-	/* On-demand readback of the fully composited scanout (including layers). */
+	/* On-demand readback of the requested source rectangle from the composited
+	   desktop frame buffer and active hardware layers, excluding the hardware
+	   cursor (app_server composites it separately when requested). Must reflect
+	   frame buffer updates already completed before the call (such as hidden
+	   floating overlays), not a previously scanned-out frame. */
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);
