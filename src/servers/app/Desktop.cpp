@@ -3906,17 +3906,22 @@ Desktop::_StartAppearanceScheduler()
 		return;
 
 	atomic_set(&fAppearanceScheduleQuit, 0);
-	fAppearanceScheduleSem = create_sem(0, "appearance schedule");
-	if (fAppearanceScheduleSem < 0)
+	sem_id sem = create_sem(0, "appearance schedule");
+	if (sem < 0)
 		return;
+	atomic_set(&fAppearanceScheduleSem, sem);
 
 	fAppearanceScheduleThread = spawn_thread(_AppearanceScheduleThread,
 		"appearance schedule", B_DISPLAY_PRIORITY, this);
-	if (fAppearanceScheduleThread >= 0) {
-		resume_thread(fAppearanceScheduleThread);
-	} else {
-		delete_sem(fAppearanceScheduleSem);
-		fAppearanceScheduleSem = -1;
+	if (fAppearanceScheduleThread < 0
+		|| resume_thread(fAppearanceScheduleThread) != B_OK) {
+		if (fAppearanceScheduleThread >= 0) {
+			kill_thread(fAppearanceScheduleThread);
+			fAppearanceScheduleThread = -1;
+		}
+		sem_id oldSem = atomic_get_and_set(&fAppearanceScheduleSem, -1);
+		if (oldSem >= 0)
+			delete_sem(oldSem);
 	}
 }
 
@@ -3925,13 +3930,14 @@ void
 Desktop::_StopAppearanceScheduler()
 {
 	atomic_set(&fAppearanceScheduleQuit, 1);
-	if (fAppearanceScheduleSem >= 0) {
-		delete_sem(fAppearanceScheduleSem);
-		fAppearanceScheduleSem = -1;
-	}
+	sem_id sem = atomic_get_and_set(&fAppearanceScheduleSem, -1);
+	if (sem >= 0)
+		delete_sem(sem);
 	if (fAppearanceScheduleThread >= 0) {
 		status_t unused;
-		wait_for_thread(fAppearanceScheduleThread, &unused);
+		while (wait_for_thread(fAppearanceScheduleThread, &unused)
+			== B_INTERRUPTED) {
+		}
 		fAppearanceScheduleThread = -1;
 	}
 }
@@ -3940,12 +3946,13 @@ Desktop::_StopAppearanceScheduler()
 void
 Desktop::_WakeAppearanceScheduler()
 {
-	if (fAppearanceScheduleSem < 0)
+	sem_id sem = atomic_get(&fAppearanceScheduleSem);
+	if (sem < 0)
 		return;
 
 	int32 count = 0;
-	if (get_sem_count(fAppearanceScheduleSem, &count) == B_OK && count < 1)
-		release_sem_etc(fAppearanceScheduleSem, 1, B_DO_NOT_RESCHEDULE);
+	if (get_sem_count(sem, &count) == B_OK && count < 1)
+		release_sem_etc(sem, 1, B_DO_NOT_RESCHEDULE);
 }
 
 
@@ -3989,8 +3996,11 @@ Desktop::_AppearanceScheduleLoop()
 			}
 		}
 
-		status_t status = acquire_sem_etc(fAppearanceScheduleSem, 1,
-			flags, timeout);
+		sem_id sem = atomic_get(&fAppearanceScheduleSem);
+		if (sem < 0)
+			break;
+
+		status_t status = acquire_sem_etc(sem, 1, flags, timeout);
 		if (atomic_get(&fAppearanceScheduleQuit) != 0
 			|| status == B_BAD_SEM_ID) {
 			break;
