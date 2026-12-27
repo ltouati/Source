@@ -760,17 +760,12 @@ b43ac_getradiocaps(struct ieee80211com *ic, int maxchans, int *nchans,
 }
 
 static void
-b43ac_set_channel(struct ieee80211com *ic)
+b43ac_extract_chan_params(const struct ieee80211_channel *c,
+	int *freq_out, int *bw_out, int *cf1_out)
 {
-	struct b43ac_softc *sc = ic->ic_softc;
-	struct ieee80211_channel *c = ic->ic_curchan;
 	int bw = 20;
-	int cf1;
+	int cf1 = c->ic_freq;
 
-	if (sc->sc_core == NULL || c == NULL)
-		return;
-
-	cf1 = c->ic_freq;
 	if (IEEE80211_IS_CHAN_VHT80(c)) {
 		bw = 80;
 		cf1 = (int)ieee80211_get_channel_center_freq1(c);
@@ -782,7 +777,23 @@ b43ac_set_channel(struct ieee80211com *ic)
 		cf1 = c->ic_freq - 10;
 	}
 
-	b43ac_core_set_channel(sc->sc_core, c->ic_freq, bw, cf1);
+	*freq_out = c->ic_freq;
+	*bw_out = bw;
+	*cf1_out = cf1;
+}
+
+static void
+b43ac_set_channel(struct ieee80211com *ic)
+{
+	struct b43ac_softc *sc = ic->ic_softc;
+	struct ieee80211_channel *c = ic->ic_curchan;
+	int freq, bw, cf1;
+
+	if (sc->sc_core == NULL || c == NULL)
+		return;
+
+	b43ac_extract_chan_params(c, &freq, &bw, &cf1);
+	b43ac_core_set_channel(sc->sc_core, freq, bw, cf1);
 }
 
 static void
@@ -1031,15 +1042,23 @@ b43ac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	}
 
 	if (do_assoc || do_teardown) {
+		void *core = sc->sc_core;
+		bool have_chan = do_assoc && (ic->ic_curchan != NULL);
+		int freq = 0, bw = 20, cf1 = 0;
+
+		if (have_chan)
+			b43ac_extract_chan_params(ic->ic_curchan, &freq, &bw, &cf1);
+
 		/* Drop IEEE80211_LOCK around blocking HW flush / wl->mutex calls
 		 * so the RX/TX-completion path never deadlocks against newstate. */
 		IEEE80211_UNLOCK(ic);
 		if (do_assoc) {
-			b43ac_set_channel(ic);
-			b43ac_core_set_assoc(sc->sc_core, &ap);
+			if (have_chan)
+				b43ac_core_set_channel(core, freq, bw, cf1);
+			b43ac_core_set_assoc(core, &ap);
 		} else {
 			b43ac_drain_txq_drop(sc);
-			b43ac_core_set_assoc(sc->sc_core, NULL);
+			b43ac_core_set_assoc(core, NULL);
 		}
 		IEEE80211_LOCK(ic);
 	}
