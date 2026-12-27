@@ -15,16 +15,59 @@ extern "C" {
 #endif
 
 #if defined(__cplusplus) && __cplusplus >= 201103L
-#define VENUS_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#define VENUS_STATIC_ASSERT_TAG(tag, cond, msg) static_assert((cond), msg)
 #elif !defined(__cplusplus) && defined(__STDC_VERSION__) \
 	&& __STDC_VERSION__ >= 201112L
-#define VENUS_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#define VENUS_STATIC_ASSERT_TAG(tag, cond, msg) _Static_assert((cond), msg)
+#elif defined(__COUNTER__)
+#define _VENUS_SA_JOIN3_INNER(a, b, c) a##b##_##c
+#define _VENUS_SA_JOIN3(a, b, c) _VENUS_SA_JOIN3_INNER(a, b, c)
+#define VENUS_STATIC_ASSERT_TAG(tag, cond, msg) \
+	typedef char _VENUS_SA_JOIN3(venus_sa_, tag, __COUNTER__)[(cond) ? 1 : -1]
 #else
-#define _VENUS_SA_JOIN2(a, b) a##b
-#define _VENUS_SA_JOIN(a, b) _VENUS_SA_JOIN2(a, b)
-#define VENUS_STATIC_ASSERT(cond, msg) \
-	typedef char _VENUS_SA_JOIN(venus_static_assert_, __LINE__)[(cond) ? 1 : -1]
+/* Pre-C11/C++11 without __COUNTER__ (e.g. GCC 2.95): tag prevents collisions */
+#define _VENUS_SA_JOIN3_INNER(a, b, c) a##b##_##c
+#define _VENUS_SA_JOIN3(a, b, c) _VENUS_SA_JOIN3_INNER(a, b, c)
+#define VENUS_STATIC_ASSERT_TAG(tag, cond, msg) \
+	typedef char _VENUS_SA_JOIN3(venus_sa_, tag, __LINE__)[(cond) ? 1 : -1]
 #endif
+
+#define _VENUS_PROTO_ASSERT(cond, msg) \
+	VENUS_STATIC_ASSERT_TAG(proto, (cond), msg)
+#define VENUS_STATIC_ASSERT(cond, msg) \
+	VENUS_STATIC_ASSERT_TAG(ext, (cond), msg)
+
+/* -------------------------------------------------------------------------- */
+/* Byte Order, Versioning & Untrusted Peer Validation Rules                   */
+/* -------------------------------------------------------------------------- */
+/*
+ * Endianness & Versioning:
+ * - All multi-byte fields, BAR0 registers, SHM ring/directory fields, and
+ *   wire payloads are little-endian (x86_64 host / Linux microVM guest).
+ *   ASCII FourCC magic constants ("VENU"=0x554E4556, "VMSG"=0x47534D56,
+ *   "RCDR"=0x52434452, "RVCT"=0x52564354) are encoded in little-endian order.
+ * - On protocol_version mismatch in VENUS_CMD_HELLO / VENUS_CTRL_ATTACH_REQ,
+ *   the peer rejects the handshake with VENUS_ERR_PROTONOSUPPORT.
+ *
+ * Untrusted-Peer & TOCTOU Validation Rules (mandatory for both sides):
+ * 1. Copy-before-validate: BAR2/BAR4 shared memory is concurrently writable by
+ *    the peer. Receivers MUST copy the venus_msg_header, fixed payload struct,
+ *    and any inline bytes from the ring/SHM into private local storage BEFORE
+ *    validating any field, and MUST NOT re-read validated fields from SHM.
+ * 2. Message framing: payload_size MUST be <= VENUS_MAX_MSG_PAYLOAD, MUST fit
+ *    within the available contiguous/wrapped ring payload bytes, and MUST match
+ *    the opcode's expected struct size (or sizeof(venus_cmd_submit_cs) +
+ *    inline_size for inline CS submission).
+ * 3. Fixed-size strings: client_name, device_name, backend_name, driver_name,
+ *    igpu_name, and dgpu_name MUST be NUL-terminated within their array bounds;
+ *    receivers MUST copy locally and force field[sizeof(field) - 1] = '\0'
+ *    before reading. In venus_cmd_ctx_create, name_len MUST be < sizeof(name)
+ *    with name[name_len] == '\0' after local copy.
+ * 4. SHM (offset, size) ranges: for every SHM reference (blob_create,
+ *    submit_cs, present_blit, video_session_create, video_decode), receivers
+ *    MUST check size <= region_size && offset <= region_size - size in 64-bit
+ *    arithmetic (no wrap-around) within the caller's channel arena/slot.
+ */
 
 /* -------------------------------------------------------------------------- */
 /* Portable Wire & API Status Codes (OS-independent across RenkuOS & Linux)   */
@@ -87,6 +130,10 @@ venus_strerror(int status)
 /* PCI Device Identity & BAR0 MMIO Register Map                               */
 /* -------------------------------------------------------------------------- */
 
+/*
+ * Virtual PCI Identity (internal microVM bus only; unassigned device ID
+ * 0x5645 "VE" under QEMU/Qumranet vendor space 0x1B36).
+ */
 #define RENKU_VENUS_PCI_VENDOR_ID	0x1B36U
 #define RENKU_VENUS_PCI_DEVICE_ID	0x5645U	/* "VE" */
 #define RENKU_VENUS_PCI_SUBSYS_VID	0x1B36U
@@ -94,12 +141,12 @@ venus_strerror(int status)
 #define RENKU_VENUS_PCI_CLASS_CODE	0x038000U /* Display: Other */
 #define RENKU_VENUS_PCI_REVISION	0x01U
 
-#define VENUS_SHM_MAGIC			0x554E4556U	/* "VENU" */
-#define VENUS_MSG_MAGIC			0x47534D56U	/* "VMSG" */
+#define VENUS_SHM_MAGIC			0x554E4556U	/* LE "VENU" */
+#define VENUS_MSG_MAGIC			0x47534D56U	/* LE "VMSG" */
 #define VENUS_PROTOCOL_VERSION		1U
 
 #define VENUS_BAR0_SIZE			0x1000U		/* 4 KiB MMIO */
-#define VENUS_DEFAULT_SHM_SIZE		(64ULL * 1024ULL * 1024ULL)
+#define VENUS_DEFAULT_SHM_SIZE		((uint64_t)64U * 1024U * 1024U)
 
 /* BAR0 MMIO Register Offsets */
 #define VENUS_REG_MAGIC			0x000U	/* R:  VENUS_SHM_MAGIC */
@@ -149,11 +196,13 @@ venus_strerror(int status)
 #define VENUS_FEAT_HYBRID_PRIME		(1U << 17) /* Unified hybrid iGPU+dGPU PRIME offload */
 
 /* Multi-Client Channel & BAR4 Aperture Constants */
-#define VENUS_MAX_CHANNELS		16U	/* ch 0 = KMS_REALTIME, 1..15 = clients */
+#define VENUS_MAX_CHANNELS		5U	/* ch 0 = KMS_REALTIME, 1..4 = clients */
 #define VENUS_MAX_CLIENT_CHANNELS	(VENUS_MAX_CHANNELS - 1U)
-#define VENUS_CLIENT_SLOT_SIZE		(32ULL * 1024ULL * 1024ULL) /* 32 MiB/client */
+#define VENUS_CLIENT_SLOT_SIZE		((uint64_t)128U * 1024U * 1024U) /* 128 MiB/client */
 #define VENUS_CLIENT_RING_SIZE		(64U * 1024U)
-#define VENUS_BAR4_APERTURE_SIZE	(512ULL * 1024ULL * 1024ULL) /* 512 MiB */
+#define VENUS_BAR4_APERTURE_SIZE	((uint64_t)512U * 1024U * 1024U) /* 512 MiB */
+#define VENUS_CACHELINE_SIZE		64U
+#define VENUS_PAGE_SIZE			4096U
 
 /* Channel Priority Classes (requested in VENUS_CTRL_ATTACH_REQ) */
 enum venus_channel_class {
@@ -180,6 +229,124 @@ enum venus_channel_class {
 #define VENUS_SHM_HEADER_SIZE		4096U
 #define VENUS_DEFAULT_RING_SIZE		(256U * 1024U)
 #define VENUS_MAX_MSG_PAYLOAD		(60U * 1024U)
+
+/* -------------------------------------------------------------------------- */
+/* Shared-Memory Control Page & Channel Directory Layout (4096 bytes)         */
+/* -------------------------------------------------------------------------- */
+/*
+ * Concurrent fields (state, generation, active_mask, g2h_notify_mask, head,
+ * tail, waiting, status, completed_fence, seq) MUST use acquire/release atomic
+ * loads/stores. H2G/G2H rings store 8-byte-aligned (venus_msg_header + payload)
+ * frames indexed modulo ring size (`head - tail <= size`).
+ */
+
+struct venus_channel_slot {
+	uint32_t host_state;		/* Atomic: VENUS_CHAN_STATE_* (broker writes) */
+	uint32_t guest_state;		/* Atomic: VENUS_CHAN_GUEST_* (guestd writes) */
+	uint32_t generation;		/* Atomic: incremented on each attach */
+	uint32_t guest_gen;		/* Atomic: generation detached by guest */
+	uint32_t channel_id;		/* 0..VENUS_MAX_CHANNELS - 1 */
+	uint32_t flags;			/* VENUS_CHAN_FLAG_* (broker only) */
+	uint64_t bar4_offset;		/* Byte offset inside BAR4 (0 for ch 0) */
+	uint64_t shm_size;		/* Channel private SHM size */
+	uint64_t shm_gpa;		/* Guest physical address */
+	uint32_t peer_pid;		/* Authenticated host PID */
+	uint32_t peer_uid;		/* Authenticated host UID */
+	uint8_t _pad[8];
+};
+_VENUS_PROTO_ASSERT(sizeof(struct venus_channel_slot) == VENUS_CACHELINE_SIZE,
+	"venus_channel_slot must be 64 bytes");
+
+struct venus_channel_dir {
+	uint32_t magic;			/* VENUS_CHAN_DIR_MAGIC */
+	uint32_t version;		/* VENUS_PROTOCOL_VERSION */
+	uint32_t max_channels;		/* VENUS_MAX_CHANNELS */
+	uint32_t active_mask;		/* Atomic: bitmask of active channels */
+	uint32_t g2h_notify_mask;	/* Atomic: channels with pending G2H IRQs */
+	uint8_t _pad[VENUS_CACHELINE_SIZE - 20];
+	struct venus_channel_slot slots[VENUS_MAX_CHANNELS];
+};
+_VENUS_PROTO_ASSERT(sizeof(struct venus_channel_dir)
+	== VENUS_CACHELINE_SIZE + (VENUS_MAX_CHANNELS * VENUS_CACHELINE_SIZE),
+	"venus_channel_dir size mismatch");
+
+struct venus_kdl_scanout_info {
+	uint32_t seq;			/* Atomic seqlock (odd=updating, even=stable) */
+	uint32_t valid;			/* Atomic: 1=active scanout, 0=none */
+	uint32_t bar_index;		/* Primary GPU PCI BAR index (0..5) */
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;		/* Row stride in bytes */
+	uint32_t depth;			/* 15, 16, 24, 30, or 32 */
+	uint32_t flags;			/* Reserved (0) */
+	uint64_t bar_offset;		/* Page-aligned byte offset in PCI BAR */
+	uint8_t _pad[24];
+};
+_VENUS_PROTO_ASSERT(sizeof(struct venus_kdl_scanout_info)
+	== VENUS_CACHELINE_SIZE, "venus_kdl_scanout_info must be 64 bytes");
+
+struct venus_shm_header {
+	/* Cacheline 0: static layout metadata */
+	uint32_t magic;			/* VENUS_SHM_MAGIC */
+	uint32_t version;		/* VENUS_PROTOCOL_VERSION */
+	uint64_t shm_size;		/* Total BAR2 or slot SHM size */
+	uint32_t h2g_offset;		/* Byte offset of H2G ring buffer */
+	uint32_t h2g_size;		/* Power-of-two H2G capacity in bytes */
+	uint32_t g2h_offset;		/* Byte offset of G2H ring buffer */
+	uint32_t g2h_size;		/* Power-of-two G2H capacity in bytes */
+	uint64_t arena_offset;		/* Page-aligned data arena byte offset */
+	uint64_t arena_size;		/* Data arena byte capacity */
+	uint32_t features;		/* VENUS_FEAT_* */
+	uint32_t epoch;			/* Incremented on reset */
+	uint8_t _pad0[8];
+
+	/* Cachelines 1..4: separated SPSC producer/consumer heads & tails */
+	uint32_t h2g_head;		/* Host writes (release) */
+	uint32_t host_status;
+	uint8_t _pad1[VENUS_CACHELINE_SIZE - 8];
+
+	uint32_t h2g_tail;		/* Guest writes (release) */
+	uint32_t guest_waiting;
+	uint32_t guest_status;
+	uint8_t _pad2[VENUS_CACHELINE_SIZE - 12];
+
+	uint32_t g2h_head;		/* Guest writes (release) */
+	uint8_t _pad3[VENUS_CACHELINE_SIZE - 4];
+
+	uint32_t g2h_tail;		/* Host writes (release) */
+	uint32_t host_waiting;
+	uint8_t _pad4[VENUS_CACHELINE_SIZE - 8];
+
+	/* Cacheline 5: fast-path fence & telemetry counters */
+	uint64_t completed_fence;
+	uint64_t h2g_doorbells;
+	uint64_t g2h_doorbells;
+	uint64_t h2g_messages;
+	uint64_t g2h_messages;
+	uint8_t _pad5[VENUS_CACHELINE_SIZE - 40];
+
+	/* Cacheline 6: channel coordination & IDs */
+	uint32_t host_ring_lock;
+	uint32_t client_slot_mask;
+	uint32_t next_ctx_id;
+	uint32_t next_resource_id;
+	uint64_t next_request_id;
+	uint8_t _pad6[VENUS_CACHELINE_SIZE - 24];
+
+	/* Channel Directory (BAR2 ch0 only) + KDL & heartbeat telemetry */
+	struct venus_channel_dir channel_dir;
+
+	uint64_t kms_hotplug_seq;
+	uint64_t guest_heartbeat;
+	uint8_t _pad_kms[VENUS_CACHELINE_SIZE - 16];
+
+	struct venus_kdl_scanout_info kdl_scanout;
+
+	uint8_t _reserved[VENUS_SHM_HEADER_SIZE - (9U * VENUS_CACHELINE_SIZE)
+		- sizeof(struct venus_channel_dir)];
+};
+_VENUS_PROTO_ASSERT(sizeof(struct venus_shm_header) == VENUS_SHM_HEADER_SIZE,
+	"venus_shm_header must be 4096 bytes");
 
 /* -------------------------------------------------------------------------- */
 /* Wire Protocol Opcodes                                                      */
@@ -219,6 +386,7 @@ enum venus_opcode {
 	VENUS_CMD_AUDIO_WRITE		= 0x001E, /* Write interleaved PCM frames */
 	VENUS_CMD_AUDIO_CLOSE		= 0x001F, /* Close PCM playback stream */
 	VENUS_CMD_GPU_POLICY		= 0x0020, /* Query / set hybrid dGPU PRIME policy */
+	VENUS_CMD_BLOB_RELEASE_SCANOUT	= 0x0027, /* Release exported scanout token */
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -266,7 +434,11 @@ enum venus_opcode {
 #define VENUS_PIXEL_FORMAT_BGRA8888	1U	/* Native Haiku B_RGBA32 */
 #define VENUS_PIXEL_FORMAT_RGBA8888	2U
 
-/* Capset IDs (matches virglrenderer VIRGL_RENDERER_CAPSET_VENUS = 4) */
+/*
+ * Capset IDs & Blob Constants: numeric wire IDs match virglrenderer ABI
+ * (VIRGL_RENDERER_CAPSET_VENUS = 4, VIRGL_RENDERER_BLOB_MEM_* = 1..3,
+ * VIRGL_RENDERER_BLOB_FLAG_* = 1U<<0..2) for 1:1 guest daemon passthrough.
+ */
 #define VENUS_CAPSET_ID_VENUS		4U
 
 /* -------------------------------------------------------------------------- */
@@ -277,12 +449,12 @@ struct venus_msg_header {
 	uint32_t magic;		/* VENUS_MSG_MAGIC */
 	uint32_t opcode;	/* enum venus_opcode */
 	uint32_t flags;		/* VENUS_MSG_FLAG_* */
-	uint32_t payload_size;	/* bytes following header */
-	uint64_t request_id;	/* host-assigned correlation ID */
-	uint32_t ctx_id;	/* virgl/venus context ID (0 = global) */
-	int32_t status;		/* 0 or negative errno in replies */
+	uint32_t payload_size;	/* Bytes after header (<= VENUS_MAX_MSG_PAYLOAD) */
+	uint64_t request_id;	/* Host-assigned correlation ID */
+	uint32_t ctx_id;	/* Virgl/Venus context ID (0 = global) */
+	int32_t status;		/* VENUS_OK (0) or negative VENUS_ERR_* code */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_msg_header) == 32,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_msg_header) == 32,
 	"venus_msg_header must be 32 bytes");
 
 /* -------------------------------------------------------------------------- */
@@ -292,9 +464,9 @@ VENUS_STATIC_ASSERT(sizeof(struct venus_msg_header) == 32,
 struct venus_cmd_hello {
 	uint32_t protocol_version;
 	uint32_t client_features;
-	char client_name[64];
+	char client_name[64];	/* NUL-terminated within array bounds */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_hello) == 72,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_hello) == 72,
 	"venus_cmd_hello size mismatch");
 
 struct venus_rsp_hello {
@@ -306,17 +478,17 @@ struct venus_rsp_hello {
 	uint32_t vk_vendor_id;
 	uint32_t vk_device_id;
 	uint32_t vk_device_type;
-	char device_name[128];
-	char backend_name[32];
+	char device_name[128];	/* NUL-terminated within array bounds */
+	char backend_name[32];	/* NUL-terminated within array bounds */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_hello) == 192,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_hello) == 192,
 	"venus_rsp_hello size mismatch");
 
 struct venus_cmd_get_capset {
 	uint32_t capset_id;
 	uint32_t capset_version;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_get_capset) == 8,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_get_capset) == 8,
 	"venus_cmd_get_capset size mismatch");
 
 #define VENUS_CAPSET_MAX_DATA	1024U
@@ -324,11 +496,11 @@ VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_get_capset) == 8,
 struct venus_rsp_get_capset {
 	uint32_t capset_id;
 	uint32_t capset_version;
-	uint32_t data_size;
+	uint32_t data_size;	/* <= VENUS_CAPSET_MAX_DATA */
 	uint32_t reserved;
 	uint8_t data[VENUS_CAPSET_MAX_DATA];
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_get_capset) == 1040,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_get_capset) == 1040,
 	"venus_rsp_get_capset size mismatch");
 
 /* Context Creation Flags (venus_cmd_ctx_create.flags) */
@@ -338,17 +510,17 @@ struct venus_cmd_ctx_create {
 	uint32_t ctx_id;
 	uint32_t capset_id;
 	uint32_t flags;
-	uint32_t name_len;
-	char name[64];
+	uint32_t name_len;	/* Validated < sizeof(name) with NUL at name_len */
+	char name[64];		/* NUL-terminated within array bounds */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_ctx_create) == 80,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_ctx_create) == 80,
 	"venus_cmd_ctx_create size mismatch");
 
 struct venus_cmd_ctx_destroy {
 	uint32_t ctx_id;
 	uint32_t reserved;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_ctx_destroy) == 8,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_ctx_destroy) == 8,
 	"venus_cmd_ctx_destroy size mismatch");
 
 struct venus_cmd_blob_create {
@@ -357,17 +529,17 @@ struct venus_cmd_blob_create {
 	uint32_t blob_flags;	/* VENUS_BLOB_FLAG_* */
 	uint32_t reserved;
 	uint64_t blob_id;	/* Venus blob ID (0 for guest shmem) */
-	uint64_t shm_offset;	/* Offset inside BAR2 SHM arena */
-	uint64_t size;		/* Byte size (page-aligned) */
+	uint64_t shm_offset;	/* Arena-bounded offset in channel SHM */
+	uint64_t size;		/* Byte size (page-aligned, overflow-checked) */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_create) == 40,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_blob_create) == 40,
 	"venus_cmd_blob_create size mismatch");
 
 struct venus_cmd_blob_op {
 	uint32_t resource_id;
 	uint32_t reserved;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_op) == 8,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_blob_op) == 8,
 	"venus_cmd_blob_op size mismatch");
 
 #define VENUS_BLOB_SYNC_TO_DEVICE	1U
@@ -387,7 +559,7 @@ struct venus_cmd_blob_sync {
 	uint64_t offset;	/* Byte offset inside blob */
 	uint64_t size;		/* Byte length to sync */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_sync) == 24,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_blob_sync) == 24,
 	"venus_cmd_blob_sync size mismatch");
 
 struct venus_rsp_blob_map_info {
@@ -395,9 +567,19 @@ struct venus_rsp_blob_map_info {
 	uint32_t map_info;	/* VENUS_MAP_CACHE_* */
 	uint64_t mapped_size;	/* 0 if unmapped */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_blob_map_info) == 16,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_blob_map_info) == 16,
 	"venus_rsp_blob_map_info size mismatch");
 
+/*
+ * Scanout Token Lifetime & Ownership:
+ * - Tokens exported by VENUS_CMD_BLOB_EXPORT_SCANOUT stay valid until
+ *   VENUS_CMD_BLOB_RELEASE_SCANOUT, re-export, VENUS_CMD_BLOB_DESTROY, or
+ *   owning channel close.
+ * - Tokens returned by VENUS_CMD_VIDEO_DECODE (FLAG_EXPORT_SCANOUT) come from
+ *   a bounded per-session 2-slot ping-pong pool: each slot token is reused on
+ *   subsequent frames of matching geometry and invalidated on resolution/format
+ *   change, VENUS_CMD_VIDEO_SESSION_DESTROY, or channel detach.
+ */
 struct venus_cmd_blob_export_scanout {
 	uint32_t resource_id;
 	uint32_t width;
@@ -406,7 +588,7 @@ struct venus_cmd_blob_export_scanout {
 	uint32_t drm_format;
 	uint32_t flags;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_blob_export_scanout) == 24,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_blob_export_scanout) == 24,
 	"venus_cmd_blob_export_scanout size mismatch");
 
 struct venus_rsp_blob_export_scanout {
@@ -415,14 +597,22 @@ struct venus_rsp_blob_export_scanout {
 	uint32_t fd_type;	/* 1=DMABUF, 2=OPAQUE, 3=SHM */
 	uint32_t reserved;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_blob_export_scanout) == 16,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_blob_export_scanout) == 16,
 	"venus_rsp_blob_export_scanout size mismatch");
+
+struct venus_cmd_blob_release_scanout {
+	uint32_t resource_id;
+	uint32_t scanout_token;	/* 0 = release any token bound to resource_id */
+};
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_blob_release_scanout) == 8,
+	"venus_cmd_blob_release_scanout size mismatch");
 
 /*
  * Submit a Venus command stream.
- * If inline_size > 0, the command stream bytes immediately follow this struct.
- * Otherwise, the command stream resides zero-copy in BAR2 SHM at
- * (cs_shm_offset, cs_size) associated with cs_resource_id.
+ * If inline_size > 0, payload_size MUST equal sizeof(*cmd) + inline_size
+ * (<= VENUS_MAX_MSG_PAYLOAD) and cs_size MUST equal inline_size; bytes follow
+ * immediately. Otherwise (cs_shm_offset, cs_size > 0) MUST fit inside the
+ * caller's channel SHM arena (overflow-checked).
  */
 struct venus_cmd_submit_cs {
 	uint32_t cs_resource_id;
@@ -432,7 +622,7 @@ struct venus_cmd_submit_cs {
 	uint32_t inline_size;
 	uint64_t fence_id;	/* Non-zero to create/signal fence */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_submit_cs) == 32,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_submit_cs) == 32,
 	"venus_cmd_submit_cs size mismatch");
 
 struct venus_cmd_fence_create {
@@ -440,12 +630,13 @@ struct venus_cmd_fence_create {
 	uint32_t ring_idx;
 	uint32_t flags;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_fence_create) == 16,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_fence_create) == 16,
 	"venus_cmd_fence_create size mismatch");
 
 /*
  * Mode-A present blit / Milestone 1 test render:
- * Renders or blits a frame into the shared-memory framebuffer at dst_shm_offset.
+ * Renders or blits a frame into the shared-memory framebuffer at dst_shm_offset
+ * (dst_shm_offset + stride * height bounded inside caller's SHM arena).
  */
 struct venus_cmd_present_blit {
 	uint32_t src_resource_id; /* 0 = built-in Vulkan/lavapipe test scene */
@@ -459,7 +650,7 @@ struct venus_cmd_present_blit {
 	uint32_t flags;
 	uint64_t fence_id;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_present_blit) == 48,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_present_blit) == 48,
 	"venus_cmd_present_blit size mismatch");
 
 struct venus_rsp_present_blit {
@@ -471,7 +662,7 @@ struct venus_rsp_present_blit {
 	uint32_t used_vulkan;	/* 1 if rendered via real Vulkan/lavapipe */
 	uint32_t reserved;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_present_blit) == 32,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_present_blit) == 32,
 	"venus_rsp_present_blit size mismatch");
 
 struct venus_evt_fence_signal {
@@ -479,7 +670,7 @@ struct venus_evt_fence_signal {
 	uint32_t ring_idx;
 	uint32_t flags;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_evt_fence_signal) == 16,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_evt_fence_signal) == 16,
 	"venus_evt_fence_signal size mismatch");
 
 /* -------------------------------------------------------------------------- */
@@ -512,7 +703,14 @@ enum venus_video_decode_status {
 	VENUS_VIDEO_STATUS_EOF			= 2,
 };
 
+/*
+ * Bounded against the 128 MiB BAR4 client slot (47.5 MiB 8K NV12 and 31.6 MiB
+ * 4K BGRA32 fit inside 64 MiB leaving >= 64 MiB for rings/bitstream/blobs).
+ * Requests/frames exceeding VENUS_VIDEO_MAX_FRAME_BYTES or out_shm_size fail
+ * cleanly with VENUS_ERR_MSGSIZE (or VENUS_ERR_INVALID for bad SHM bounds).
+ */
 #define VENUS_VIDEO_MAX_DIMENSION	8192U
+#define VENUS_VIDEO_MAX_FRAME_BYTES	(64U * 1024U * 1024U)
 #define VENUS_VIDEO_MAX_EXTRADATA	65536U
 #define VENUS_VIDEO_MAX_PACKET_SIZE	(16U * 1024U * 1024U)
 
@@ -523,9 +721,9 @@ struct venus_rsp_video_query_caps {
 	uint32_t max_height;
 	uint32_t pixfmt_mask;	/* Bitmask of (1U << VENUS_VIDEO_PIXFMT_*) */
 	uint32_t flags;		/* Bit 0: Mode-B scanout export supported */
-	char driver_name[40];	/* VA-API vendor string (NUL-terminated) */
+	char driver_name[40];	/* NUL-terminated VA-API vendor string */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_video_query_caps) == 64,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_video_query_caps) == 64,
 	"venus_rsp_video_query_caps size mismatch");
 
 struct venus_cmd_video_session_create {
@@ -537,7 +735,7 @@ struct venus_cmd_video_session_create {
 	uint32_t extradata_size;	/* Bytes (<= VENUS_VIDEO_MAX_EXTRADATA) */
 	uint32_t flags;			/* Reserved (0) */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_session_create) == 32,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_video_session_create) == 32,
 	"venus_cmd_video_session_create size mismatch");
 
 struct venus_rsp_video_session_create {
@@ -546,20 +744,20 @@ struct venus_rsp_video_session_create {
 	uint32_t out_pixfmt;
 	uint32_t reserved;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_video_session_create) == 16,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_video_session_create) == 16,
 	"venus_rsp_video_session_create size mismatch");
 
 struct venus_cmd_video_decode {
 	uint32_t session_id;
 	uint32_t flags;			/* VENUS_VIDEO_DECODE_FLAG_* */
 	uint64_t bitstream_shm_offset;	/* Client BAR4 SHM offset */
-	uint32_t bitstream_size;	/* Bytes (0 allowed for FLUSH/RESET) */
+	uint32_t bitstream_size;	/* <= VENUS_VIDEO_MAX_PACKET_SIZE */
 	uint32_t out_pixfmt;		/* 0 = session default, or override */
 	int64_t pts;			/* Presentation timestamp (microseconds) */
 	uint64_t out_shm_offset;	/* Client BAR4 SHM offset for decoded frame */
-	uint64_t out_shm_size;		/* Capacity of output SHM buffer in bytes */
+	uint64_t out_shm_size;		/* Output capacity (<= VENUS_VIDEO_MAX_FRAME_BYTES) */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_decode) == 48,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_video_decode) == 48,
 	"venus_cmd_video_decode size mismatch");
 
 struct venus_rsp_video_decode {
@@ -570,19 +768,19 @@ struct venus_rsp_video_decode {
 	uint32_t uv_offset;		/* Byte offset to UV plane (NV12 only) */
 	uint32_t uv_stride;		/* UV row stride in bytes (NV12 only) */
 	uint32_t out_pixfmt;		/* enum venus_video_pixfmt */
-	uint32_t scanout_token;		/* Non-zero if EXPORT_SCANOUT succeeded */
+	uint32_t scanout_token;		/* Ping-pong slot token if EXPORT_SCANOUT */
 	int64_t pts;			/* Reordered output frame PTS */
-	uint32_t frame_bytes;		/* Total bytes written to out_shm_offset */
+	uint32_t frame_bytes;		/* Bytes written (<= request out_shm_size) */
 	uint32_t interlaced;		/* 1 if interlaced frame */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_video_decode) == 48,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_video_decode) == 48,
 	"venus_rsp_video_decode size mismatch");
 
 struct venus_cmd_video_session_destroy {
 	uint32_t session_id;
 	uint32_t reserved;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_video_session_destroy) == 8,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_video_session_destroy) == 8,
 	"venus_cmd_video_session_destroy size mismatch");
 
 /* -------------------------------------------------------------------------- */
@@ -595,7 +793,7 @@ struct venus_cmd_gpu_policy {
 	uint32_t on_ac;		/* 1 = AC online, 0 = battery */
 	uint32_t reserved;
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_cmd_gpu_policy) == 16,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_gpu_policy) == 16,
 	"venus_cmd_gpu_policy size mismatch");
 
 struct venus_rsp_gpu_policy {
@@ -605,10 +803,10 @@ struct venus_rsp_gpu_policy {
 	uint32_t policy;		/* Current active venus_dgpu_policy */
 	uint32_t on_ac;			/* Last reported AC power state */
 	uint32_t dgpu_runtime_pm;	/* 1 if dGPU PCI runtime PM is auto/D3cold */
-	char igpu_name[64];
-	char dgpu_name[64];
+	char igpu_name[64];		/* NUL-terminated within array bounds */
+	char dgpu_name[64];		/* NUL-terminated within array bounds */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_gpu_policy) == 152,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_gpu_policy) == 152,
 	"venus_rsp_gpu_policy size mismatch");
 
 /* -------------------------------------------------------------------------- */
@@ -620,7 +818,7 @@ VENUS_STATIC_ASSERT(sizeof(struct venus_rsp_gpu_policy) == 152,
 #define VENUS_CTRL_BOOT_MARKER		"/var/run/venus/renku-venus.booting"
 #define VENUS_CTRL_PID_FILE		"/var/run/venus/gpu_microvm.pid"
 #define VENUS_CTRL_SHM_XFER_NAME	"venus_shm_xfer"
-#define VENUS_CTRL_MAGIC		0x52564354U	/* "RVCT" */
+#define VENUS_CTRL_MAGIC		0x52564354U	/* LE "RVCT" */
 
 enum venus_ctrl_msg_type {
 	VENUS_CTRL_ATTACH_REQ	= 1,
@@ -632,14 +830,14 @@ enum venus_ctrl_msg_type {
 struct venus_ctrl_msg {
 	uint32_t magic;		/* VENUS_CTRL_MAGIC */
 	uint32_t type;		/* enum venus_ctrl_msg_type */
-	int32_t status;		/* RSP: 0 or negative VENUS_ERR_* */
+	int32_t status;		/* RSP: VENUS_OK (0) or negative VENUS_ERR_* */
 	int32_t area_id;	/* RSP: Haiku area_id (or -1 on POSIX SCM_RIGHTS) */
 	uint64_t shm_size;	/* RSP: Private channel SHM size */
 	uint64_t shm_gpa;	/* RSP: Guest physical address of channel SHM */
-	uint32_t channel_id;	/* RSP/KICK/EVT: Assigned channel ID (0..15) */
+	uint32_t channel_id;	/* RSP/KICK/EVT: Assigned channel ID (0..4) */
 	uint32_t channel_class;	/* REQ: enum venus_channel_class; RSP: VENUS_CHAN_FLAG_* */
 };
-VENUS_STATIC_ASSERT(sizeof(struct venus_ctrl_msg) == 40,
+_VENUS_PROTO_ASSERT(sizeof(struct venus_ctrl_msg) == 40,
 	"venus_ctrl_msg must be 40 bytes");
 
 #ifdef __cplusplus
