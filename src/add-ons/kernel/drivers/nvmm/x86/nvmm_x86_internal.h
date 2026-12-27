@@ -382,6 +382,7 @@ extern const struct nvmm_x86_cpuid_mask nvmm_cpuid_80000008;
 
 bool nvmm_x86_pat_validate(uint64_t);
 uint32_t nvmm_x86_xsave_size(uint64_t);
+uint64_t nvmm_x86_handle_hypercall(uint64_t);
 
 /* -------------------------------------------------------------------------- */
 

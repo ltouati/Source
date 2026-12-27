@@ -187,4 +187,45 @@ struct nvmm_ioc_vlapic_msi {
 /* Stub: validates/accepts MSI until backend interrupt routing consumes it. */
 #define NVMM_IOC_VLAPIC_MSI		_IOW ('N', 26, struct nvmm_ioc_vlapic_msi)
 
+struct nvmm_ioc_ioapic_ctrl {
+	nvmm_machid_t machid;
+	uint32_t reg;
+	uint64_t val;
+	bool write;
+};
+
+struct nvmm_ioc_lapic_ctrl {
+	nvmm_machid_t machid;
+	nvmm_cpuid_t cpuid;
+	uint32_t reg;
+	uint64_t val;
+	bool write;
+};
+
+struct nvmm_ioc_pic_ctrl {
+	nvmm_machid_t machid;
+	uint32_t port;
+	uint8_t val;
+	bool write;
+};
+
+struct nvmm_ioc_irq_line {
+	nvmm_machid_t machid;
+	int irq;
+	int level;
+};
+
+struct nvmm_ioc_vlapic_msi {
+	nvmm_machid_t machid;
+	uint64_t addr;
+	uint32_t data;
+};
+
+#define NVMM_IOC_IOAPIC_CTRL		_IOWR('N', 21, struct nvmm_ioc_ioapic_ctrl)
+#define NVMM_IOC_LAPIC_CTRL		_IOWR('N', 22, struct nvmm_ioc_lapic_ctrl)
+#define NVMM_IOC_PIC_CTRL		_IOWR('N', 23, struct nvmm_ioc_pic_ctrl)
+#define NVMM_IOC_IOAPIC_SET_IRQ		_IOW ('N', 24, struct nvmm_ioc_irq_line)
+#define NVMM_IOC_PIC_SET_IRQ		_IOW ('N', 25, struct nvmm_ioc_irq_line)
+#define NVMM_IOC_VLAPIC_MSI		_IOW ('N', 26, struct nvmm_ioc_vlapic_msi)
+
 #endif /* _NVMM_IOCTL_H_ */
