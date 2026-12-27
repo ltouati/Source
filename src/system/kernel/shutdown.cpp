@@ -5,11 +5,13 @@
  */
 
 
+#include <interrupts.h>
 #include <kernel.h>
 #include <smp.h>
 #include <syscalls.h>
 #include <team.h>
 #include <util/AutoLock.h>
+#include <vfs.h>
 
 
 #define MAX_SHUTDOWN_HOOKS	16
@@ -177,7 +179,24 @@ system_shutdown(bool reboot)
 		}
 	}
 	
+	// Best-effort non-blocking TCP teardown before syncing disks so queued FIN
+	// segments can leave the NIC while filesystems flush.
+	size_t closedConnections = 0;
+	bigtime_t shutdownStart = 0;
+	if (are_interrupts_enabled()) {
+		closedConnections = socket_shutdown_connections();
+		if (closedConnections > 0)
+			shutdownStart = system_time();
+	}
+
 	sync();
+
+	if (closedConnections > 0 && are_interrupts_enabled()) {
+		const bigtime_t kTcpShutdownDrainTime = 200000;
+		bigtime_t elapsed = system_time() - shutdownStart;
+		if (elapsed >= 0 && elapsed < kTcpShutdownDrainTime)
+			snooze(kTcpShutdownDrainTime - elapsed);
+	}
 
 	// Give kernel drivers a chance to quiesce hardware DMA and device state
 	// before ACPI/firmware reset or power-off.
