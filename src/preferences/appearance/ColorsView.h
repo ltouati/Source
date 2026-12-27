@@ -88,10 +88,8 @@ private:
 			BRadioButton*		fAutoRadio;
 			AccentSwatchButton*	fAccentSwatches[
 									BPrivate::AppearanceTheme::kAccentPresetCount];
-			BStringView*		fScheduleLabel;
 			BMenuField*			fDarkStartField;
 			BMenuField*			fDarkEndField;
-			BStringView*		fScheduleToLabel;
 			BLayoutItem*		fScheduleLabelItem;
 			BLayoutItem*		fScheduleControlsItem;
 
@@ -117,8 +115,6 @@ private:
 			BMessage			fDefaultColors;
 			BMessage			fCurrentColors;
 
-			rgb_color			fLastPickerColor;
-			bigtime_t			fLastPickerColorTime;
 			bool				fOpenedEffectiveDark;
 			bool				fOpenedStandardPalette;
 };

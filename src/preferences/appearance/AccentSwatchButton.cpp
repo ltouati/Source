@@ -44,7 +44,7 @@ AccentSwatchButton::AttachedToWindow()
 
 
 void
-AccentSwatchButton::Draw(BRect updateRect)
+AccentSwatchButton::Draw(BRect /*updateRect*/)
 {
 	BRect bounds = Bounds();
 	SetLowUIColor(B_PANEL_BACKGROUND_COLOR);
@@ -109,7 +109,7 @@ AccentSwatchButton::Draw(BRect updateRect)
 
 
 void
-AccentSwatchButton::MouseDown(BPoint where)
+AccentSwatchButton::MouseDown(BPoint /*where*/)
 {
 	if (!IsEnabled())
 		return;
@@ -135,7 +135,7 @@ AccentSwatchButton::MouseUp(BPoint where)
 
 void
 AccentSwatchButton::MouseMoved(BPoint where, uint32 transit,
-	const BMessage* dragMessage)
+	const BMessage* /*dragMessage*/)
 {
 	bool hover = (transit == B_ENTERED_VIEW || transit == B_INSIDE_VIEW)
 		&& Bounds().Contains(where);
@@ -161,7 +161,7 @@ AccentSwatchButton::KeyDown(const char* bytes, int32 numBytes)
 BSize
 AccentSwatchButton::MinSize()
 {
-	float dim = _SwatchDimension();
+	float dim = ceilf(max_c(22.0f, be_plain_font->Size() * 2.0f));
 	return BSize(dim, dim);
 }
 
@@ -177,12 +177,4 @@ BSize
 AccentSwatchButton::PreferredSize()
 {
 	return MinSize();
-}
-
-
-float
-AccentSwatchButton::_SwatchDimension() const
-{
-	float fontSize = be_plain_font->Size();
-	return ceilf(max_c(22.0f, fontSize * 2.0f));
 }

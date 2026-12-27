@@ -28,11 +28,7 @@ public:
 	virtual	BSize				MaxSize();
 	virtual	BSize				PreferredSize();
 
-			rgb_color			SwatchColor() const { return fColor; }
-
 private:
-			float				_SwatchDimension() const;
-
 			rgb_color			fColor;
 			bool				fHover;
 			bool				fTracking;

@@ -24,14 +24,13 @@
 #include <Entry.h>
 #include <File.h>
 #include <GridView.h>
-#include <GroupView.h>
 #include <HSL.h>
 #include <LayoutBuilder.h>
 #include <Locale.h>
+#include <MessageQueue.h>
 #include <Messenger.h>
 #include <Path.h>
 #include <SeparatorView.h>
-#include <SpaceLayoutItem.h>
 
 #include "AccentSwatchButton.h"
 #include "AppearanceWindow.h"
@@ -72,10 +71,8 @@ ColorsView::ColorsView(const char* name)
 	fLightRadio(NULL),
 	fDarkRadio(NULL),
 	fAutoRadio(NULL),
-	fScheduleLabel(NULL),
 	fDarkStartField(NULL),
 	fDarkEndField(NULL),
-	fScheduleToLabel(NULL),
 	fScheduleLabelItem(NULL),
 	fScheduleControlsItem(NULL),
 	fSavedMode(B_APPEARANCE_LIGHT),
@@ -85,8 +82,6 @@ ColorsView::ColorsView(const char* name)
 	fSavedSchedule(BPrivate::AppearanceTheme::DefaultSchedule()),
 	fCurrentSchedule(BPrivate::AppearanceTheme::DefaultSchedule()),
 	fWhich(B_PANEL_BACKGROUND_COLOR),
-	fLastPickerColor(make_color(0, 0, 0)),
-	fLastPickerColorTime(0),
 	fOpenedEffectiveDark(false),
 	fOpenedStandardPalette(true)
 {
@@ -114,47 +109,30 @@ ColorsView::ColorsView(const char* name)
 	fPicker = new BColorControl(B_ORIGIN, B_CELLS_32x8, 8.0,
 		"picker", new BMessage(UPDATE_COLOR));
 
-	BStringView* themeLabel = make_aligned_label("themeLabel",
-		B_TRANSLATE("Theme:"), B_ALIGN_RIGHT);
-	BStringView* accentLabel = make_aligned_label("accentLabel",
-		B_TRANSLATE("Accent:"), B_ALIGN_RIGHT);
-	fScheduleLabel = make_aligned_label("scheduleLabel",
-		B_TRANSLATE("Dark hours:"), B_ALIGN_RIGHT);
-	fScheduleToLabel = make_aligned_label("scheduleToLabel",
-		B_TRANSLATE("to"), B_ALIGN_CENTER);
-
-	BGroupView* modeRow = new BGroupView(B_HORIZONTAL, B_USE_DEFAULT_SPACING);
-	modeRow->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
-	BLayoutBuilder::Group<>(modeRow)
-		.Add(fLightRadio)
-		.Add(fDarkRadio)
-		.Add(fAutoRadio)
-		.AddGlue();
-
-	BGroupView* swatchRow = new BGroupView(B_HORIZONTAL, B_USE_SMALL_SPACING);
-	swatchRow->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
-	for (int32 i = 0; i < BPrivate::AppearanceTheme::kAccentPresetCount; ++i)
-		swatchRow->GroupLayout()->AddView(fAccentSwatches[i]);
-	swatchRow->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
-
-	BGroupView* scheduleRow = new BGroupView(B_HORIZONTAL, B_USE_SMALL_SPACING);
-	scheduleRow->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
-	BLayoutBuilder::Group<>(scheduleRow)
-		.Add(fDarkStartField)
-		.Add(fScheduleToLabel)
-		.Add(fDarkEndField)
-		.AddGlue();
-
 	BGridView* themeBar = new BGridView(B_USE_DEFAULT_SPACING,
 		B_USE_SMALL_SPACING);
 	themeBar->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+	BLayoutBuilder::Grid<>(themeBar)
+		.Add(make_aligned_label("themeLabel", B_TRANSLATE("Theme:"),
+			B_ALIGN_RIGHT), 0, 0)
+		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING, 1, 0)
+			.Add(fLightRadio).Add(fDarkRadio).Add(fAutoRadio).AddGlue().End()
+		.Add(make_aligned_label("accentLabel", B_TRANSLATE("Accent:"),
+			B_ALIGN_RIGHT), 0, 1)
+		.AddGroup(B_HORIZONTAL, B_USE_SMALL_SPACING, 1, 1)
+			.Add(fAccentSwatches[0]).Add(fAccentSwatches[1])
+			.Add(fAccentSwatches[2]).Add(fAccentSwatches[3])
+			.Add(fAccentSwatches[4]).AddGlue().End()
+		.Add(make_aligned_label("scheduleLabel", B_TRANSLATE("Dark hours:"),
+			B_ALIGN_RIGHT), 0, 2)
+		.AddGroup(B_HORIZONTAL, B_USE_SMALL_SPACING, 1, 2)
+			.Add(fDarkStartField)
+			.Add(make_aligned_label("scheduleToLabel", B_TRANSLATE("to"),
+				B_ALIGN_CENTER))
+			.Add(fDarkEndField).AddGlue().End();
 	BGridLayout* themeGrid = themeBar->GridLayout();
-	themeGrid->AddView(themeLabel, 0, 0);
-	themeGrid->AddView(modeRow, 1, 0);
-	themeGrid->AddView(accentLabel, 0, 1);
-	themeGrid->AddView(swatchRow, 1, 1);
-	fScheduleLabelItem = themeGrid->AddView(fScheduleLabel, 0, 2);
-	fScheduleControlsItem = themeGrid->AddView(scheduleRow, 1, 2);
+	fScheduleLabelItem = themeGrid->ItemAt(0, 2);
+	fScheduleControlsItem = themeGrid->ItemAt(1, 2);
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL)
 		.Add(themeBar)
@@ -235,8 +213,17 @@ ColorsView::MessageReceived(BMessage* message)
 		case UPDATE_COLOR:
 		{
 			// Received from the color fPicker when its color changes
+			rgb_color color;
+			int32 value = 0;
+			if (message->FindInt32("be:value", &value) == B_OK) {
+				uint32 raw = (uint32)value;
+				color.red = (uint8)((raw >> 24) & 0xff);
+				color.green = (uint8)((raw >> 16) & 0xff);
+				color.blue = (uint8)((raw >> 8) & 0xff);
+				color.alpha = 255;
+			} else
+				color = fPicker->ValueAsColor();
 
-			rgb_color color = fPicker->ValueAsColor();
 			_SetCurrentColor(color);
 			Window()->PostMessage(kMsgUpdate);
 			break;
@@ -253,7 +240,6 @@ ColorsView::MessageReceived(BMessage* message)
 			BColorItem* item = dynamic_cast<BColorItem*>(fAttrList->ItemAt(index));
 			if (item != NULL) {
 				fWhich = item->ColorWhich();
-				fLastPickerColorTime = 0;
 				rgb_color color = ui_color(fWhich);
 				_SetCurrentColor(color);
 			}
@@ -287,24 +273,16 @@ ColorsView::MessageReceived(BMessage* message)
 		}
 
 		case AUTO_START_CHANGED:
-		{
-			int32 hour = 0;
-			if (message->FindInt32("hour", &hour) == B_OK
-				&& hour >= 0 && hour < 24) {
-				appearance_schedule next = fCurrentSchedule;
-				next.dark_start_hour = (uint8)hour;
-				_ApplySchedule(next);
-			}
-			break;
-		}
-
 		case AUTO_END_CHANGED:
 		{
 			int32 hour = 0;
 			if (message->FindInt32("hour", &hour) == B_OK
 				&& hour >= 0 && hour < 24) {
 				appearance_schedule next = fCurrentSchedule;
-				next.dark_end_hour = (uint8)hour;
+				if (message->what == AUTO_START_CHANGED)
+					next.dark_start_hour = (uint8)hour;
+				else
+					next.dark_end_hour = (uint8)hour;
 				_ApplySchedule(next);
 			}
 			break;
@@ -312,6 +290,9 @@ ColorsView::MessageReceived(BMessage* message)
 
 		case B_COLORS_UPDATED:
 		{
+			using namespace BPrivate::AppearanceTheme;
+
+			bool wasRevertable = IsRevertable();
 			fCurrentMode = ui_appearance_mode();
 			fCurrentAccent = ui_accent_color();
 			appearance_schedule sched = fCurrentSchedule;
@@ -319,6 +300,19 @@ ColorsView::MessageReceived(BMessage* message)
 				fCurrentSchedule = sched;
 			_SyncThemeControls();
 			_RefreshFromSystemColors();
+			if (!wasRevertable && fOpenedStandardPalette
+				&& fSavedMode == B_APPEARANCE_AUTO && fCurrentMode == fSavedMode
+				&& ColorsMatchRGB(fCurrentAccent, fSavedAccent)
+				&& SchedulesEqual(fCurrentSchedule, fSavedSchedule)) {
+				bool nowDark = ResolveEffectiveDark(fCurrentMode,
+					fCurrentSchedule, _CurrentLocalHour());
+				if (nowDark != fOpenedEffectiveDark
+					&& _ColorsMatchStandardPalette(fCurrentColors, nowDark,
+						fCurrentAccent)) {
+					fOpenedEffectiveDark = nowDark;
+					fPrevColors = fCurrentColors;
+				}
+			}
 			if (Window() != NULL)
 				Window()->PostMessage(kMsgUpdate);
 			BView::MessageReceived(message);
@@ -363,7 +357,6 @@ ColorsView::SetDefaults()
 {
 	using namespace BPrivate::AppearanceTheme;
 
-	fLastPickerColorTime = 0;
 	_ApplyThemeSettings(B_APPEARANCE_LIGHT, DefaultAccent(),
 		DefaultSchedule());
 	if (!fDefaultColors.HasSameData(fCurrentColors))
@@ -388,14 +381,17 @@ ColorsView::Revert()
 {
 	using namespace BPrivate::AppearanceTheme;
 
-	fLastPickerColorTime = 0;
 	_ApplyThemeSettings(fSavedMode, fSavedAccent, fSavedSchedule);
 
+	const bool nowEffectiveDark = ResolveEffectiveDark(fSavedMode, fSavedSchedule,
+		_CurrentLocalHour());
 	if (fSavedMode == B_APPEARANCE_AUTO && fOpenedStandardPalette
-		&& ResolveEffectiveDark(fSavedMode, fSavedSchedule, _CurrentLocalHour())
-			!= fOpenedEffectiveDark) {
-		set_ui_appearance_mode(fCurrentMode);
-		_RefreshFromSystemColors();
+		&& nowEffectiveDark != fOpenedEffectiveDark) {
+		if (set_ui_appearance_mode(fCurrentMode) == B_OK) {
+			_RefreshFromSystemColors();
+			fOpenedEffectiveDark = nowEffectiveDark;
+			fPrevColors = fCurrentColors;
+		}
 	} else {
 		if (!fPrevColors.HasSameData(fCurrentColors))
 			_SetUIColors(fPrevColors);
@@ -455,13 +451,22 @@ ColorsView::_BuildThemeBar()
 	autoMsg->AddInt32("mode", B_APPEARANCE_AUTO);
 	fAutoRadio = new BRadioButton("autoMode", B_TRANSLATE("Auto"), autoMsg);
 
+	static const char* const kAccentNames[] = {
+		B_TRANSLATE_MARK("Renku Blue"),
+		B_TRANSLATE_MARK("Amber"),
+		B_TRANSLATE_MARK("Forest"),
+		B_TRANSLATE_MARK("Graphite"),
+		B_TRANSLATE_MARK("Plum")
+	};
 	for (int32 i = 0; i < kAccentPresetCount; ++i) {
 		BMessage* msg = new BMessage(ACCENT_COLOR_CHANGED);
 		msg->AddInt32("accent_index", i);
 		char swatchName[24];
 		snprintf(swatchName, sizeof(swatchName), "accent_%" B_PRId32, i);
-		fAccentSwatches[i] = new AccentSwatchButton(swatchName,
-			B_TRANSLATE_NOCOLLECT(kAccentPresets[i].name),
+		const char* label = i < (int32)B_COUNT_OF(kAccentNames)
+			? B_TRANSLATE_NOCOLLECT(kAccentNames[i])
+			: kAccentPresets[i].name;
+		fAccentSwatches[i] = new AccentSwatchButton(swatchName, label,
 			kAccentPresets[i].color, msg);
 	}
 
@@ -536,20 +541,21 @@ ColorsView::_RefreshFromSystemColors()
 	get_current_colors(&fCurrentColors);
 	_UpdatePreviews(fCurrentColors);
 
-	rgb_color color = ui_color(fWhich);
-	bigtime_t now = system_time();
 	uint32 buttons = 0;
 	BPoint where;
 	fPicker->GetMouse(&where, &buttons, false);
 
-	bool skipPickerSync = (buttons != 0 && fLastPickerColorTime > 0
-			&& (now - fLastPickerColorTime) < 1000000)
-		|| (fLastPickerColorTime > 0 && (now - fLastPickerColorTime) < 300000
-			&& color != fLastPickerColor
-			&& fPicker->ValueAsColor() == fLastPickerColor);
-	if (fLastPickerColorTime > 0 && color == fLastPickerColor)
-		fLastPickerColorTime = 0;
-	if (!skipPickerSync) {
+	bool hasPendingUpdate = false;
+	if (Window() != NULL && Window()->MessageQueue() != NULL) {
+		BMessageQueue* queue = Window()->MessageQueue();
+		if (queue->Lock()) {
+			hasPendingUpdate = queue->FindMessage(UPDATE_COLOR, 0) != NULL;
+			queue->Unlock();
+		}
+	}
+
+	if (buttons == 0 && !hasPendingUpdate) {
+		rgb_color color = ui_color(fWhich);
 		fPicker->SetValue(color);
 		fColorPreview->SetColor(color);
 		fColorPreview->Invalidate();
@@ -594,17 +600,16 @@ void
 ColorsView::_ApplyThemeSettings(appearance_mode mode, rgb_color accent,
 	const appearance_schedule& schedule)
 {
-	if (!BPrivate::AppearanceTheme::SchedulesEqual(fCurrentSchedule, schedule)) {
+	if (!BPrivate::AppearanceTheme::SchedulesEqual(fCurrentSchedule, schedule)
+		&& set_ui_appearance_schedule(schedule) == B_OK) {
 		fCurrentSchedule = schedule;
-		set_ui_appearance_schedule(fCurrentSchedule);
 	}
-	if (!BPrivate::AppearanceTheme::ColorsMatchRGB(fCurrentAccent, accent)) {
+	if (!BPrivate::AppearanceTheme::ColorsMatchRGB(fCurrentAccent, accent)
+		&& set_ui_accent_color(accent) == B_OK) {
 		fCurrentAccent = accent;
-		set_ui_accent_color(fCurrentAccent);
 	}
-	if (fCurrentMode != mode) {
+	if (fCurrentMode != mode && set_ui_appearance_mode(mode) == B_OK) {
 		fCurrentMode = mode;
-		set_ui_appearance_mode(fCurrentMode);
 	}
 }
 
@@ -618,7 +623,7 @@ ColorsView::_ConfirmPaletteReset()
 		return true;
 
 	BAlert* alert = new BAlert(B_TRANSLATE("Replace custom colors?"),
-		B_TRANSLATE("Changing the theme mode or accent will replace your customized colors."),
+		B_TRANSLATE("Changing the theme mode, accent, or dark hours will replace your customized colors."),
 		B_TRANSLATE("Cancel"), B_TRANSLATE("Replace"), NULL,
 		B_WIDTH_AS_USUAL, B_WARNING_ALERT);
 	alert->SetShortcut(0, B_ESCAPE);
@@ -629,7 +634,6 @@ ColorsView::_ConfirmPaletteReset()
 void
 ColorsView::_FinishThemeChange()
 {
-	fLastPickerColorTime = 0;
 	_SyncThemeControls();
 	_RefreshFromSystemColors();
 	Window()->PostMessage(kMsgUpdate);
@@ -641,12 +645,11 @@ ColorsView::_ApplyMode(appearance_mode mode)
 {
 	if (mode == fCurrentMode)
 		return;
-	if (!_ConfirmPaletteReset()) {
+	if (!_ConfirmPaletteReset() || set_ui_appearance_mode(mode) != B_OK) {
 		_SyncThemeControls();
 		return;
 	}
 	fCurrentMode = mode;
-	set_ui_appearance_mode(mode);
 	_FinishThemeChange();
 }
 
@@ -656,12 +659,11 @@ ColorsView::_ApplyAccent(rgb_color accent)
 {
 	if (BPrivate::AppearanceTheme::ColorsMatchRGB(accent, fCurrentAccent))
 		return;
-	if (!_ConfirmPaletteReset()) {
+	if (!_ConfirmPaletteReset() || set_ui_accent_color(accent) != B_OK) {
 		_SyncThemeControls();
 		return;
 	}
 	fCurrentAccent = accent;
-	set_ui_accent_color(accent);
 	_FinishThemeChange();
 }
 
@@ -669,10 +671,19 @@ ColorsView::_ApplyAccent(rgb_color accent)
 void
 ColorsView::_ApplySchedule(const appearance_schedule& schedule)
 {
-	if (BPrivate::AppearanceTheme::SchedulesEqual(schedule, fCurrentSchedule))
+	using namespace BPrivate::AppearanceTheme;
+
+	if (SchedulesEqual(schedule, fCurrentSchedule))
 		return;
+	const uint8 hour = _CurrentLocalHour();
+	bool flipsDark = ResolveEffectiveDark(fCurrentMode, schedule, hour)
+		!= ResolveEffectiveDark(fCurrentMode, fCurrentSchedule, hour);
+	if ((flipsDark && !_ConfirmPaletteReset())
+		|| set_ui_appearance_schedule(schedule) != B_OK) {
+		_SyncThemeControls();
+		return;
+	}
 	fCurrentSchedule = schedule;
-	set_ui_appearance_schedule(schedule);
 	_FinishThemeChange();
 }
 
@@ -734,8 +745,6 @@ ColorsView::_SetUIColors(const BMessage& colors)
 void
 ColorsView::_SetCurrentColor(rgb_color color)
 {
-	fLastPickerColor = color;
-	fLastPickerColorTime = system_time();
 	_SetColor(fAttrList->CurrentSelection(), color);
 	fPicker->SetValue(color);
 	fColorPreview->SetColor(color);
