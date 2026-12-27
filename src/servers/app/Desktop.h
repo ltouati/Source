@@ -138,6 +138,7 @@ public:
 			status_t			SetAppearanceSettings(uint32 mask,
 									appearance_mode mode, rgb_color accent,
 									const appearance_schedule& schedule);
+			status_t			SetNightShift(bool enabled, uint32 kelvin);
 
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
@@ -336,6 +337,8 @@ private:
 			void				_WakeAppearanceScheduler();
 	static	status_t			_AppearanceScheduleThread(void* cookie);
 			void				_AppearanceScheduleLoop();
+			void				_ApplyNightShiftLUT(bool enabled,
+									uint32 kelvin);
 			void				_UpdateDamageReporting();
 
 			void				_LaunchInputServer();
