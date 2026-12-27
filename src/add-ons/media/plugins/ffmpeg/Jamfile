@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src add-ons media plugins ffmpeg ;
 
-UsePrivateHeaders media shared ;
+UsePrivateHeaders media shared graphics ;
 UsePrivateHeaders [ FDirName media experimental ] ;
 
 SubDirC++Flags -D__STDC_CONSTANT_MACROS -Wdeprecated ;
