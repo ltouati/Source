@@ -211,6 +211,26 @@ test_timed_dnd_and_per_app_muting()
 	CHECK(store.SetMuted("System", false, &changed) && changed,
 		"unmuting System succeeds");
 
+	// Record() normalizes empty group onto outRecorded so delivery suppression
+	// and group-based muting agree on the resolved key.
+	NotificationHistoryEntry emptyGroupRaw;
+	emptyGroupRaw.timestamp = 101;
+	emptyGroupRaw.title = "Battery";
+	emptyGroupRaw.content = "Low";
+	emptyGroupRaw.sourceSignature = "app/powerstatus";
+	emptyGroupRaw.sourceName = "PowerStatus";
+	NotificationHistoryEntry emptyGroupRecorded;
+	store.Record(emptyGroupRaw, &emptyGroupRecorded);
+	CHECK(emptyGroupRecorded.group == "PowerStatus",
+		"Record fills outRecorded.group when source group is empty");
+	CHECK(store.SetMuted("PowerStatus", true, &changed) && changed,
+		"muting normalized group succeeds");
+	CHECK(store.ShouldSuppressDelivery(101, emptyGroupRecorded.sourceSignature,
+			emptyGroupRecorded.group),
+		"delivery checks match normalized group returned by Record()");
+	CHECK(store.SetMuted("PowerStatus", false, &changed) && changed,
+		"unmuting normalized group succeeds");
+
 	// Clear() preserves muted apps
 	store.Record(make_entry("Mail", "M1", "Body", "app/mail", "", 100));
 	store.Clear();

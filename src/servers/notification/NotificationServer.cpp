@@ -397,21 +397,22 @@ NotificationServer::_LoadAppMutesFromSettings(bool startMonitor)
 		startMonitor ? (B_READ_ONLY | B_CREATE_FILE) : B_READ_ONLY);
 	if (file.InitCheck() == B_OK) {
 		BMessage settings;
-		settings.Unflatten(&file);
-		fHistory.ClearMuted();
+		if (settings.Unflatten(&file) == B_OK) {
+			fHistory.ClearMuted();
 
-		type_code type;
-		int32 count = 0;
-		if (settings.GetInfo("app_usage", &type, &count) == B_OK) {
-			for (int32 i = 0; i < count; i++) {
-				AppUsage app;
-				if (settings.FindFlat("app_usage", i, &app) == B_OK
-					&& !app.Allowed()) {
-					const char* key = (app.Signature() != NULL
-						&& app.Signature()[0] != '\0')
-						? app.Signature() : app.AppName();
-					if (key != NULL && key[0] != '\0')
-						fHistory.SetMuted(key, true);
+			type_code type;
+			int32 count = 0;
+			if (settings.GetInfo("app_usage", &type, &count) == B_OK) {
+				for (int32 i = 0; i < count; i++) {
+					AppUsage app;
+					if (settings.FindFlat("app_usage", i, &app) == B_OK
+						&& !app.Allowed()) {
+						const char* key = (app.Signature() != NULL
+							&& app.Signature()[0] != '\0')
+							? app.Signature() : app.AppName();
+						if (key != NULL && key[0] != '\0')
+							fHistory.SetMuted(key, true);
+					}
 				}
 			}
 		}
@@ -467,11 +468,6 @@ NotificationServer::_SaveAppMuteToSettings(const char* appKey, bool muted)
 				matched = app;
 				break;
 			}
-			if (matchIndex < 0 && app.AppName() != NULL
-				&& strcmp(app.AppName(), appKey) == 0) {
-				matchIndex = i;
-				matched = app;
-			}
 		}
 	}
 
@@ -487,13 +483,13 @@ NotificationServer::_SaveAppMuteToSettings(const char* appKey, bool muted)
 	if (status != B_OK)
 		return status;
 
-	status = file.SetSize(0);
-	if (status != B_OK)
-		return status;
 	status = file.Seek(0, SEEK_SET);
 	if (status != B_OK)
 		return status;
-	return settings.Flatten(&file);
+	status = settings.Flatten(&file);
+	if (status != B_OK)
+		return status;
+	return file.SetSize(file.Position());
 }
 
 
@@ -599,8 +595,7 @@ NotificationServer::_RecordNotification(const BMessage* message,
 	if (notification.OnClickApp() != NULL)
 		entry.onClickApp = notification.OnClickApp();
 
-	fHistory.Record(entry);
-	outEntry = entry;
+	fHistory.Record(entry, &outEntry);
 	_SaveHistory();
 	_NotifySubscribers();
 	return true;

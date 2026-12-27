@@ -62,7 +62,8 @@ public:
 	{
 	}
 
-	int64 Record(const NotificationHistoryEntry& raw)
+	int64 Record(const NotificationHistoryEntry& raw,
+		NotificationHistoryEntry* outRecorded = NULL)
 	{
 		NotificationHistoryEntry entry = raw;
 		_NormalizeGroup(entry);
@@ -78,6 +79,8 @@ public:
 					entry.id = it->id;
 					fEntries.erase(it);
 					fEntries.push_front(entry);
+					if (outRecorded != NULL)
+						*outRecorded = entry;
 					return entry.id;
 				}
 			}
@@ -87,6 +90,8 @@ public:
 		fEntries.push_front(entry);
 		while (fEntries.size() > fCapacity)
 			fEntries.pop_back();
+		if (outRecorded != NULL)
+			*outRecorded = entry;
 		return entry.id;
 	}
 
