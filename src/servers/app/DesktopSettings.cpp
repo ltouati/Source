@@ -136,6 +136,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedGlassOpacity = COMPOSITED_GLASS_OPACITY_DEFAULT;
 	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
 	fCompositedWindowSnapping = COMPOSITED_WINDOW_SNAPPING_DEFAULT;
+	fCompositedWorkspaceSlide = COMPOSITED_WORKSPACE_SLIDE_DEFAULT;
 	fAppearanceMode = B_APPEARANCE_LIGHT;
 	fAccentColor = BPrivate::AppearanceTheme::DefaultAccent();
 	fAppearanceSchedule = BPrivate::AppearanceTheme::DefaultSchedule();
@@ -411,6 +412,12 @@ DesktopSettingsPrivate::_Load()
 				fCompositedWindowSnapping = windowSnapping;
 			}
 
+			bool workspaceSlide;
+			if (settings.FindBool("composited workspace slide",
+					&workspaceSlide) == B_OK) {
+				fCompositedWorkspaceSlide = workspaceSlide;
+			}
+
 			int8 averageWeight;
 			if (settings.FindInt8("subpixel average weight", &averageWeight)
 					== B_OK) {
@@ -654,6 +661,8 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddBool("composited lamp effect", fCompositedLampEffect);
 			settings.AddBool("composited window snapping",
 				fCompositedWindowSnapping);
+			settings.AddBool("composited workspace slide",
+				fCompositedWorkspaceSlide);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
 			settings.AddBool("subpixel ordering", gSubpixelOrderingRGB);
 
@@ -1203,6 +1212,21 @@ DesktopSettingsPrivate::CompositedWindowSnapping() const
 
 
 void
+DesktopSettingsPrivate::SetCompositedWorkspaceSlide(bool slide)
+{
+	fCompositedWorkspaceSlide = slide;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedWorkspaceSlide() const
+{
+	return fCompositedWorkspaceSlide;
+}
+
+
+void
 DesktopSettingsPrivate::SetSubpixelAntialiasing(bool subpix)
 {
 	gSubpixelAntialiasing = subpix;
@@ -1490,6 +1514,13 @@ DesktopSettings::CompositedWindowSnapping() const
 
 
 bool
+DesktopSettings::CompositedWorkspaceSlide() const
+{
+	return fSettings->CompositedWorkspaceSlide();
+}
+
+
+bool
 DesktopSettings::SubpixelAntialiasing() const
 {
 	return fSettings->SubpixelAntialiasing();
@@ -1720,6 +1751,13 @@ void
 LockedDesktopSettings::SetCompositedWindowSnapping(bool snap)
 {
 	fSettings->SetCompositedWindowSnapping(snap);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedWorkspaceSlide(bool slide)
+{
+	fSettings->SetCompositedWorkspaceSlide(slide);
 }
 
 

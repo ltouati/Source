@@ -36,6 +36,7 @@ static const int32 kMsgWobbly = 'cmpo';
 static const int32 kMsgWobbliness = 'cmpl';
 static const int32 kMsgLamp = 'cmpm';
 static const int32 kMsgSnapping = 'cmpn';
+static const int32 kMsgWorkspaceSlide = 'cmpz';
 static const int32 kMsgGlass = 'cmpg';
 static const int32 kMsgGlassOpacity = 'cmpa';
 
@@ -48,6 +49,7 @@ static const bool kDefaultWobbly = false;
 static const int32 kDefaultWobbliness = 50;
 static const bool kDefaultLamp = false;
 static const bool kDefaultSnapping = false;
+static const bool kDefaultWorkspaceSlide = false;
 static const int32 kDefaultGlass = 0;
 static const int32 kDefaultGlassOpacity = 70;
 
@@ -66,6 +68,8 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 	fSavedWobbliness = _GetWobbliness();
 	fSavedLamp = _Get(AS_GET_COMPOSITED_LAMP_EFFECT, kDefaultLamp);
 	fSavedSnapping = _Get(AS_GET_COMPOSITED_WINDOW_SNAPPING, kDefaultSnapping);
+	fSavedWorkspaceSlide = _Get(AS_GET_COMPOSITED_WORKSPACE_SLIDE,
+		kDefaultWorkspaceSlide);
 	fSavedGlass = _GetValue(AS_GET_COMPOSITED_GLASS, kDefaultGlass);
 	fSavedGlassOpacity = _GetValue(AS_GET_COMPOSITED_GLASS_OPACITY,
 		kDefaultGlassOpacity);
@@ -96,6 +100,9 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 	fSnappingCheckBox = new BCheckBox("window snapping",
 		B_TRANSLATE("Edge window snapping"),
 		new BMessage(kMsgSnapping));
+	fWorkspaceSlideCheckBox = new BCheckBox("workspace slide",
+		B_TRANSLATE("Slide between workspaces"),
+		new BMessage(kMsgWorkspaceSlide));
 
 	// In the order of the values app_server takes
 	BPopUpMenu* glassMenu = new BPopUpMenu("glass");
@@ -126,6 +133,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 	fWobblinessSlider->SetValue(fSavedWobbliness);
 	fLampCheckBox->SetValue(fSavedLamp);
 	fSnappingCheckBox->SetValue(fSavedSnapping);
+	fWorkspaceSlideCheckBox->SetValue(fSavedWorkspaceSlide);
 	if (BMenuItem* item = glassMenu->ItemAt(fSavedGlass))
 		item->SetMarked(true);
 	fGlassOpacitySlider->SetValue(fSavedGlassOpacity);
@@ -144,6 +152,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 				.End()
 			.Add(fLampCheckBox)
 			.Add(fSnappingCheckBox)
+			.Add(fWorkspaceSlideCheckBox)
 			.AddGroup(B_HORIZONTAL)
 				.Add(fGlassMenuField)
 				.AddGlue()
@@ -177,6 +186,7 @@ CompositorSettingsView::AttachedToWindow()
 	fWobblinessSlider->SetTarget(this);
 	fLampCheckBox->SetTarget(this);
 	fSnappingCheckBox->SetTarget(this);
+	fWorkspaceSlideCheckBox->SetTarget(this);
 	fGlassMenuField->Menu()->SetTargetForItems(this);
 	fGlassOpacitySlider->SetTarget(this);
 }
@@ -236,6 +246,12 @@ CompositorSettingsView::MessageReceived(BMessage* message)
 			Window()->PostMessage(kMsgUpdate);
 			break;
 
+		case kMsgWorkspaceSlide:
+			_Set(AS_SET_COMPOSITED_WORKSPACE_SLIDE,
+				fWorkspaceSlideCheckBox->Value() == B_CONTROL_ON);
+			Window()->PostMessage(kMsgUpdate);
+			break;
+
 		case kMsgGlass:
 		{
 			int32 glass;
@@ -272,6 +288,8 @@ CompositorSettingsView::IsDefaultable()
 		|| fWobblinessSlider->Value() != kDefaultWobbliness
 		|| (fLampCheckBox->Value() == B_CONTROL_ON) != kDefaultLamp
 		|| (fSnappingCheckBox->Value() == B_CONTROL_ON) != kDefaultSnapping
+		|| (fWorkspaceSlideCheckBox->Value() == B_CONTROL_ON)
+			!= kDefaultWorkspaceSlide
 		|| fGlassMenuField->Menu()->FindMarkedIndex() != kDefaultGlass
 		|| fGlassOpacitySlider->Value() != kDefaultGlassOpacity;
 }
@@ -294,6 +312,8 @@ CompositorSettingsView::SetDefaults()
 	_SetOption(fLampCheckBox, AS_SET_COMPOSITED_LAMP_EFFECT, kDefaultLamp);
 	_SetOption(fSnappingCheckBox, AS_SET_COMPOSITED_WINDOW_SNAPPING,
 		kDefaultSnapping);
+	_SetOption(fWorkspaceSlideCheckBox, AS_SET_COMPOSITED_WORKSPACE_SLIDE,
+		kDefaultWorkspaceSlide);
 	_SetGlass(kDefaultGlass);
 	_SetGlassOpacity(kDefaultGlassOpacity);
 }
@@ -312,6 +332,8 @@ CompositorSettingsView::IsRevertable()
 		|| fWobblinessSlider->Value() != fSavedWobbliness
 		|| (fLampCheckBox->Value() == B_CONTROL_ON) != fSavedLamp
 		|| (fSnappingCheckBox->Value() == B_CONTROL_ON) != fSavedSnapping
+		|| (fWorkspaceSlideCheckBox->Value() == B_CONTROL_ON)
+			!= fSavedWorkspaceSlide
 		|| fGlassMenuField->Menu()->FindMarkedIndex() != fSavedGlass
 		|| fGlassOpacitySlider->Value() != fSavedGlassOpacity;
 }
@@ -337,6 +359,8 @@ CompositorSettingsView::Revert()
 	_SetOption(fLampCheckBox, AS_SET_COMPOSITED_LAMP_EFFECT, fSavedLamp);
 	_SetOption(fSnappingCheckBox, AS_SET_COMPOSITED_WINDOW_SNAPPING,
 		fSavedSnapping);
+	_SetOption(fWorkspaceSlideCheckBox, AS_SET_COMPOSITED_WORKSPACE_SLIDE,
+		fSavedWorkspaceSlide);
 	_SetGlass(fSavedGlass);
 	_SetGlassOpacity(fSavedGlassOpacity);
 }
@@ -369,6 +393,7 @@ CompositorSettingsView::_SetComposited(bool composited)
 	fWobblyCheckBox->SetEnabled(composited);
 	fLampCheckBox->SetEnabled(composited);
 	fSnappingCheckBox->SetEnabled(composited);
+	fWorkspaceSlideCheckBox->SetEnabled(composited);
 	fGlassMenuField->SetEnabled(composited);
 	_UpdateWobbliness();
 	_UpdateGlass();

@@ -54,6 +54,7 @@ private:
 			BSlider*			fWobblinessSlider;
 			BCheckBox*			fLampCheckBox;
 			BCheckBox*			fSnappingCheckBox;
+			BCheckBox*			fWorkspaceSlideCheckBox;
 			BMenuField*			fGlassMenuField;
 			BSlider*			fGlassOpacitySlider;
 
@@ -65,6 +66,7 @@ private:
 			int32				fSavedWobbliness;
 			bool				fSavedLamp;
 			bool				fSavedSnapping;
+			bool				fSavedWorkspaceSlide;
 			int32				fSavedGlass;
 			int32				fSavedGlassOpacity;
 };
