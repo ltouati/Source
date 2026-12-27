@@ -46,11 +46,13 @@
 static const bigtime_t kStateCacheDuration = 1000000;
 static const bigtime_t kInfoCacheDuration = 60000000;
 static const bigtime_t kWatchPollInterval = 5000000;
+static const bigtime_t kErrorRetryInterval = 5000000;
 
 struct acpi_sbs_device {
 	device_node*				node;
 	mutex						lock;
 	ConditionVariable			watchCondition;
+	acpi_handle					ecHandle;
 	acpi_ec_handle				activeEc;
 	int32						pathID;
 	uint8						ecBase;
@@ -59,6 +61,8 @@ struct acpi_sbs_device {
 	sbs_ec_ops					ecOps;
 	bigtime_t					lastStateUpdate;
 	bigtime_t					lastInfoUpdate;
+	bigtime_t					lastErrorTime;
+	status_t					lastErrorStatus;
 	acpi_battery_info			cachedState;
 	acpi_extended_battery_info	cachedInfo;
 	uint16						cachedMode;
@@ -74,6 +78,7 @@ struct acpi_sbs_handle {
 };
 
 static device_manager_info* sDeviceManager = NULL;
+static acpi_module_info* sAcpi = NULL;
 static acpi_ec_module_info* sAcpiEc = NULL;
 
 
@@ -81,7 +86,7 @@ static status_t
 sbs_ec_lock(void* context)
 {
 	acpi_sbs_device* device = (acpi_sbs_device*)context;
-	return sAcpiEc->acquire(NULL, &device->activeEc);
+	return sAcpiEc->acquire(device->ecHandle, &device->activeEc);
 }
 
 
@@ -169,8 +174,15 @@ sbs_select_battery_locked(acpi_sbs_device* device)
 		SBS_MGR_CMD_SYSTEM_STATE, &sysState);
 	if (status != B_OK)
 		return status;
-	if ((sysState & SBS_MGR_BATTERY_A_PRESENT) == 0)
+	if ((sysState & SBS_MGR_BATTERY_A_PRESENT) == 0) {
+		device->hasCachedState = false;
+		device->hasCachedInfo = false;
+		device->cachedMode = 0;
+		device->cachedSpec = 0;
+		memset(&device->cachedInfo, 0, sizeof(device->cachedInfo));
+		memset(&device->cachedState, 0, sizeof(device->cachedState));
 		return B_DEV_NOT_READY;
+	}
 
 	if ((sysState & SBS_MGR_SELECT_MASK) != SBS_MGR_SELECT_BATTERY_A) {
 		uint16 desired = (uint16)((sysState & ~SBS_MGR_SELECT_MASK)
@@ -212,8 +224,17 @@ sbs_refresh_info_locked(acpi_sbs_device* device, bool force)
 	if (status != B_OK)
 		return status;
 
-	sbs_read_word(device, SBS_ADDR_BATTERY, SBS_CMD_BATTERY_MODE, &raw.mode);
-	sbs_read_word(device, SBS_ADDR_BATTERY, SBS_CMD_SPEC_INFO, &raw.spec);
+	if (status == B_OK) {
+		status = sbs_read_word(device, SBS_ADDR_BATTERY, SBS_CMD_BATTERY_MODE,
+			&raw.mode);
+	}
+	if (status == B_OK) {
+		status = sbs_read_word(device, SBS_ADDR_BATTERY, SBS_CMD_SPEC_INFO,
+			&raw.spec);
+	}
+	if (status != B_OK)
+		return status;
+
 	sbs_read_word(device, SBS_ADDR_BATTERY, SBS_CMD_DESIGN_VOLTAGE,
 		&raw.design_voltage);
 	sbs_read_word(device, SBS_ADDR_BATTERY, SBS_CMD_ALARM_CAPACITY,
@@ -246,12 +267,33 @@ sbs_refresh_state_locked(acpi_sbs_device* device, bool force)
 		&& now - device->lastStateUpdate < kStateCacheDuration) {
 		return B_OK;
 	}
-	if (!device->hasCachedInfo)
-		sbs_refresh_info_locked(device, false);
+	if (!force && device->lastErrorStatus != B_OK
+		&& device->lastErrorStatus != B_DEV_NOT_READY
+		&& now - device->lastErrorTime < kErrorRetryInterval) {
+		return device->lastErrorStatus;
+	}
+
+	status_t infoStatus = sbs_refresh_info_locked(device, force);
+	if (infoStatus != B_OK && !device->hasCachedInfo) {
+		if (infoStatus != B_DEV_NOT_READY) {
+			device->lastErrorTime = now;
+			device->lastErrorStatus = infoStatus;
+		} else {
+			device->lastErrorStatus = B_OK;
+		}
+		return infoStatus;
+	}
 
 	status_t status = sbs_select_battery_locked(device);
-	if (status != B_OK)
+	if (status != B_OK) {
+		if (status != B_DEV_NOT_READY) {
+			device->lastErrorTime = now;
+			device->lastErrorStatus = status;
+		} else {
+			device->lastErrorStatus = B_OK;
+		}
 		return status;
+	}
 
 	sbs_raw_state raw;
 	memset(&raw, 0, sizeof(raw));
@@ -268,8 +310,15 @@ sbs_refresh_state_locked(acpi_sbs_device* device, bool force)
 		status = sbs_read_word(device, SBS_ADDR_BATTERY,
 			SBS_CMD_BATTERY_STATUS, &raw.battery_status);
 	}
-	if (status != B_OK)
+	if (status != B_OK) {
+		if (status != B_DEV_NOT_READY) {
+			device->lastErrorTime = now;
+			device->lastErrorStatus = status;
+		} else {
+			device->lastErrorStatus = B_OK;
+		}
 		return status;
+	}
 
 	uint16 currentWord = 0;
 	if (sbs_read_word(device, SBS_ADDR_BATTERY, SBS_CMD_CURRENT,
@@ -289,6 +338,7 @@ sbs_refresh_state_locked(acpi_sbs_device* device, bool force)
 	device->cachedState = state;
 	device->lastStateUpdate = now;
 	device->hasCachedState = true;
+	device->lastErrorStatus = B_OK;
 	return B_OK;
 }
 
@@ -542,11 +592,14 @@ acpi_sbs_init_driver(device_node* node, void** _driverCookie)
 	device_node* sbsNode = sDeviceManager->get_parent_node(node);
 	device_node* smbNode = sbsNode != NULL
 		? sDeviceManager->get_parent_node(sbsNode) : NULL;
+	device_node* ecNode = smbNode != NULL
+		? sDeviceManager->get_parent_node(smbNode) : NULL;
 
 	acpi_device_module_info* sbsAcpi = NULL;
 	acpi_device sbsCookie = NULL;
 	acpi_device_module_info* smbAcpi = NULL;
 	acpi_device smbCookie = NULL;
+	const char* ecPath = NULL;
 	uint64 ecValue = 0;
 	uint64 sbsValue = 0;
 	uint8 proto = 0;
@@ -566,7 +619,15 @@ acpi_sbs_init_driver(device_node* node, void** _driverCookie)
 		&& acpi_eval_integer(sbsAcpi, sbsCookie, "_SBS", &sbsValue) == B_OK) {
 		device->maxBatteries = (uint32)sbsValue;
 	}
+	if (ecNode != NULL
+		&& sDeviceManager->get_attr_string(ecNode, ACPI_DEVICE_PATH_ITEM,
+			&ecPath, false) == B_OK
+		&& ecPath != NULL) {
+		sAcpi->get_handle(NULL, ecPath, &device->ecHandle);
+	}
 
+	if (ecNode != NULL)
+		sDeviceManager->put_node(ecNode);
 	if (smbNode != NULL)
 		sDeviceManager->put_node(smbNode);
 	if (sbsNode != NULL)
@@ -589,8 +650,8 @@ acpi_sbs_init_driver(device_node* node, void** _driverCookie)
 	device->ecOps.unlock = sbs_ec_unlock;
 	device->ecOps.context = device;
 
-	status = sAcpiEc->read(NULL, (uint8)(device->ecBase + SBS_REG_PROTOCOL),
-		&proto);
+	status = sAcpiEc->read(device->ecHandle,
+		(uint8)(device->ecBase + SBS_REG_PROTOCOL), &proto);
 	if (status != B_OK) {
 		dprintf("acpi_sbs: ACPI EC probe failed (%s)\n", strerror(status));
 		goto error;
@@ -661,6 +722,7 @@ acpi_sbs_register_child_devices(void* driverCookie)
 
 module_dependency module_dependencies[] = {
 	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&sDeviceManager },
+	{ B_ACPI_MODULE_NAME, (module_info**)&sAcpi },
 	{ ACPI_EC_MODULE_NAME, (module_info**)&sAcpiEc },
 	{ NULL }
 };
