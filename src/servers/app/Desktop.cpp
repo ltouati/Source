@@ -4244,6 +4244,7 @@ Desktop::_FlushPendingColors()
 		return;
 	memset(changed.Get(), 0, sizeof(bool) * count);
 
+	BAutolock appearanceLocker(fAppearanceLock);
 	{
 		LockedDesktopSettings settings(this);
 		settings.SetUIColors(fPendingColors, changed.Get());
@@ -4389,7 +4390,10 @@ Desktop::SetAppearanceSettings(uint32 mask, appearance_mode mode,
 		appearance_schedule curSched = DefaultSchedule();
 		settings.GetAppearanceSettings(&curMode, &curAccent, &curSched);
 
-		bool wasDark = ResolveEffectiveDark(curMode, curSched, localHour);
+		bool wasDark = (curMode == B_APPEARANCE_AUTO
+			&& fLastAutoScheduleDark >= 0)
+			? (fLastAutoScheduleDark != 0)
+			: ResolveEffectiveDark(curMode, curSched, localHour);
 		appearance_mode newMode = (mask & kAppearanceMaskMode) != 0
 			? mode : curMode;
 		rgb_color newAccent = (mask & kAppearanceMaskAccent) != 0
