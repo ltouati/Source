@@ -118,11 +118,12 @@ public:
 									rgb_color accent,
 									const Window* matchWindow);
 
-			// Fluid macOS-style workspace slide transition.
+			// Fluid macOS-style workspace slide and elastic boundary bounce.
 			bool				CaptureWorkspaceSnapshot();
 			void				DiscardWorkspaceSnapshot();
 			void				StartWorkspaceTransition(int32 fromIndex,
 									int32 toIndex, int32 columns, int32 rows);
+			void				StartWorkspaceBounce(int32 dirX, int32 dirY);
 			void				CancelWorkspaceTransition();
 private:
 			struct Wobble;
@@ -161,6 +162,7 @@ private:
 
 			struct WorkspaceTransition {
 				bool				active;
+				bool				bouncing;
 				bigtime_t			startTime;
 				int32				dirX;
 				int32				dirY;
@@ -176,7 +178,7 @@ private:
 				size_t				preparedSize;
 
 				WorkspaceTransition()
-					: active(false), startTime(0), dirX(0),
+					: active(false), bouncing(false), startTime(0), dirX(0),
 					  dirY(0), fromWidth(0), fromHeight(0), fromPixels(NULL),
 					  fromSize(0), scratchPixels(NULL), scratchSize(0),
 					  preparedWidth(0), preparedHeight(0), preparedPixels(NULL),
