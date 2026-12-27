@@ -67,6 +67,13 @@ job x-vnd.Haiku-cddb_lookup {
 	on volume_mounted
 }
 
+job x-vnd.Renku-gpu_microvm {
+	launch /system/bin/venus-microvm-launch
+	if file_exists /system/bin/venus-microvm-launch
+	no_safemode
+	legacy
+}
+
 # target login
 job x-vnd.Haiku-autologin {
 	launch /system/bin/autologin
