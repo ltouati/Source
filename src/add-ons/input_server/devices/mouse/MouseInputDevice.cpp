@@ -28,6 +28,7 @@
 #include <File.h>
 #include <FindDirectory.h>
 #include <Looper.h>
+#include <MessageQueue.h>
 #include <Messenger.h>
 #include <NodeMonitor.h>
 #include <Path.h>
@@ -124,7 +125,6 @@ SwitchWorkspaceOnAppServer(int32 deltaX, int32 deltaY)
 				return;
 		}
 	}
-
 	int32 total = columns * rows;
 	int32 current = current_workspace();
 	if (current < 0 || current >= total)
@@ -148,10 +148,31 @@ class WorkspaceSwitchLooper : public BLooper {
 public:
 	WorkspaceSwitchLooper()
 		:
-		BLooper("touchpad workspace switcher")
+		BLooper("touchpad workspace switcher"),
+		fPendingSwitch(0)
 	{
 	}
 
+	bool TryBeginSwitch()
+	{
+		return atomic_test_and_set(&fPendingSwitch, 1, 0) == 0;
+	}
+
+	void CancelPendingSwitch()
+	{
+		atomic_set(&fPendingSwitch, 0);
+	}
+
+	void ClearQueuedSwitches()
+	{
+		BMessageQueue* queue = MessageQueue();
+		if (queue != NULL && queue->Lock()) {
+			while (BMessage* queued = queue->NextMessage())
+				delete queued;
+			queue->Unlock();
+		}
+		atomic_set(&fPendingSwitch, 0);
+	}
 	virtual void MessageReceived(BMessage* message)
 	{
 		if (message->what == kMsgSwitchWorkspace) {
@@ -161,11 +182,15 @@ public:
 				&& message->FindInt32("dy", &deltaY) == B_OK) {
 				SwitchWorkspaceOnAppServer(deltaX, deltaY);
 			}
+			atomic_set(&fPendingSwitch, 0);
 			return;
 		}
 
 		BLooper::MessageReceived(message);
 	}
+
+private:
+	int32 fPendingSwitch;
 };
 
 
@@ -335,6 +360,7 @@ MouseDevice::Stop()
 	}
 
 	if (fWorkspaceLooper != NULL) {
+		fWorkspaceLooper->ClearQueuedSwitches();
 		if (fWorkspaceLooper->Lock())
 			fWorkspaceLooper->Quit();
 		fWorkspaceLooper = NULL;
@@ -362,16 +388,17 @@ MouseDevice::UpdateTouchpadSettings(const BMessage* message)
 {
 	if (!fIsTouchpad)
 		return B_BAD_TYPE;
-	if (fThread < 0)
-		return B_ERROR;
+	if (message == NULL)
+		return B_BAD_VALUE;
 
 	BAutolock _(fTouchpadSettingsLock);
 
-	// trigger updating the settings in the control thread
+	// Preserve and flag pending settings even while stopped so the next
+	// Start() applies them cleanly.
 	fUpdateSettings = true;
 
 	delete fTouchpadSettingsMessage;
-	fTouchpadSettingsMessage = new BMessage(*message);
+	fTouchpadSettingsMessage = new(std::nothrow) BMessage(*message);
 	if (fTouchpadSettingsMessage == NULL)
 		return B_NO_MEMORY;
 
@@ -900,18 +927,22 @@ MouseDevice::_RemapButtons(uint32 buttons) const
 void
 MouseDevice::_PostWorkspaceSwitch(int32 deltaX, int32 deltaY) const
 {
-	if (fWorkspaceLooper == NULL)
+	if (fWorkspaceLooper == NULL || !fWorkspaceLooper->TryBeginSwitch())
 		return;
 
 	BMessage message(kMsgSwitchWorkspace);
 	if (message.AddInt32("dx", deltaX) != B_OK
 		|| message.AddInt32("dy", deltaY) != B_OK) {
+		fWorkspaceLooper->CancelPendingSwitch();
 		return;
 	}
 
 	// Non-blocking send (0 timeout) so _ControlThread() never stalls on
 	// app_server or be_roster->Launch() while reading hardware events.
-	BMessenger(fWorkspaceLooper).SendMessage(&message, (BHandler*)NULL, 0);
+	if (BMessenger(fWorkspaceLooper).SendMessage(&message, (BHandler*)NULL, 0)
+			!= B_OK) {
+		fWorkspaceLooper->CancelPendingSwitch();
+	}
 }
 
 
