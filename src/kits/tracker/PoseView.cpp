@@ -4248,7 +4248,7 @@ IsQuickLookAvailable(entry_ref* _appRef)
 		return false;
 
 	entry_ref appRef;
-	if (be_roster->FindApp(BPrivate::kQuickLookSignature, &appRef) == B_OK) {
+	if (BMimeType(BPrivate::kQuickLookSignature).GetAppHint(&appRef) == B_OK) {
 		BEntry appEntry(&appRef, true);
 		if (appEntry.InitCheck() == B_OK && appEntry.IsFile()) {
 			if (_appRef != NULL)

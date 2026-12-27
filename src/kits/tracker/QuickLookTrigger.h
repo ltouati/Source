@@ -91,17 +91,6 @@ ClassifyQuickLookKeyAction(char key, uint32 modifiers, bool isEditingPose,
 
 
 inline bool
-ShouldTriggerQuickLookOnKey(char key, uint32 modifiers, bool isEditingPose,
-	bool isTypeAheadFiltering, bool isClassicTypeAheadActive,
-	int32 selectedCount, bool isKeyRepeat = false)
-{
-	return ClassifyQuickLookKeyAction(key, modifiers, isEditingPose,
-		isTypeAheadFiltering, isClassicTypeAheadActive, selectedCount,
-		isKeyRepeat) == kQuickLookKeyToggle;
-}
-
-
-inline bool
 ShouldNotifyQuickLookOnSelection(int32 selectedCount)
 {
 	return selectedCount == 1;
