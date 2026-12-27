@@ -13,6 +13,8 @@ root = (Path(os.environ['SOURCE_ROOT']) if 'SOURCE_ROOT' in os.environ
 ccmp_src = (
     root / 'src/libs/compat/freebsd_wlan/net80211/ieee80211_crypto_ccmp.c'
 ).read_text()
+max_start = ccmp_src.index('static uint64_t\nccmp_key_max_rsc(')
+max_func = ccmp_src[max_start:ccmp_src.index('\n}\n', max_start) + 3]
 pn_start = ccmp_src.index('static bool\nccmp_pn_jump_is_anomalous(')
 pn_func = ccmp_src[pn_start:ccmp_src.index('\n}\n', pn_start) + 3]
 
@@ -27,13 +29,29 @@ fixture = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 typedef int64_t bigtime_t;
+#define IEEE80211_TID_SIZE 17
+struct ieee80211_key {
+	uint64_t wk_keyrsc[IEEE80211_TID_SIZE];
+};
 '''
 
 checks = r'''
 int
 main(void)
 {
+	/* Cross-TID PN progression (common AP PN space) must not flag false jumps */
+	struct ieee80211_key key;
+	memset(&key, 0, sizeof(key));
+	key.wk_keyrsc[6] = 1000;
+	key.wk_keyrsc[0] = 101500;
+	uint64_t prev_rsc = ccmp_key_max_rsc(&key);
+	assert(prev_rsc == 101500);
+	assert(!ccmp_pn_jump_is_anomalous(prev_rsc, 101505));
+	assert(!ccmp_pn_jump_is_anomalous(prev_rsc, 201500));
+	assert(ccmp_pn_jump_is_anomalous(prev_rsc, 201501));
+
 	/* Normal PN progression must not flag anomalous jumps */
 	assert(!ccmp_pn_jump_is_anomalous(0, 0));
 	assert(!ccmp_pn_jump_is_anomalous(0, 1));
@@ -98,7 +116,7 @@ main(void)
 
 with tempfile.TemporaryDirectory() as directory:
     c = Path(directory) / 'ccmp_replay_diag.c'
-    c.write_text(fixture + pn_func + '\n' + rl_func + '\n' + checks)
+    c.write_text(fixture + max_func + '\n' + pn_func + '\n' + rl_func + '\n' + checks)
     exe = c.with_suffix('')
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', '-Wall', '-Werror',
         '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)

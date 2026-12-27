@@ -926,6 +926,14 @@ ieee80211_notify_scan_done(struct ieee80211vap* vap)
 }
 
 
+struct ReplayLogLimiter {
+	spinlock	lock;
+	uint32_t	logged;
+	uint32_t	suppressed;
+	bigtime_t	last_log;
+};
+
+
 static bool
 ieee80211_replay_log_allow(bigtime_t now, bigtime_t interval,
 	uint32_t initial_burst, uint32_t* logged, uint32_t* suppressed,
@@ -941,6 +949,20 @@ ieee80211_replay_log_allow(bigtime_t now, bigtime_t interval,
 	}
 	(*suppressed)++;
 	return false;
+}
+
+
+static bool
+ieee80211_replay_log_check(ReplayLogLimiter* limiter, uint32_t* suppressed_out)
+{
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&limiter->lock);
+	bool shouldLog = ieee80211_replay_log_allow(system_time(), 5000000, 10,
+		&limiter->logged, &limiter->suppressed, &limiter->last_log,
+		suppressed_out);
+	release_spinlock(&limiter->lock);
+	restore_interrupts(state);
+	return shouldLog;
 }
 
 
@@ -985,20 +1007,10 @@ ieee80211_notify_pn_jump(struct ieee80211vap* vap,
 	const struct ieee80211_frame* wh, const struct ieee80211_key* k,
 	uint64_t prev_rsc, uint64_t pn, int tid)
 {
-	static spinlock sPnJumpLogLock = B_SPINLOCK_INITIALIZER;
-	static uint32_t sLogged = 0;
-	static uint32_t sSuppressed = 0;
-	static bigtime_t sLastLog = 0;
+	static ReplayLogLimiter sLimiter = { B_SPINLOCK_INITIALIZER, 0, 0, 0 };
 
 	uint32_t suppressed = 0;
-	cpu_status state = disable_interrupts();
-	acquire_spinlock(&sPnJumpLogLock);
-	bool shouldLog = ieee80211_replay_log_allow(system_time(), 5000000, 10,
-		&sLogged, &sSuppressed, &sLastLog, &suppressed);
-	release_spinlock(&sPnJumpLogLock);
-	restore_interrupts(state);
-
-	if (!shouldLog)
+	if (!ieee80211_replay_log_check(&sLimiter, &suppressed))
 		return;
 
 	char detail[128];
@@ -1017,20 +1029,10 @@ ieee80211_notify_replay_failure(struct ieee80211vap* vap,
 	const struct ieee80211_frame* wh, const struct ieee80211_key* k,
 	u_int64_t rsc, int tid)
 {
-	static spinlock sReplayLogLock = B_SPINLOCK_INITIALIZER;
-	static uint32_t sLogged = 0;
-	static uint32_t sSuppressed = 0;
-	static bigtime_t sLastLog = 0;
+	static ReplayLogLimiter sLimiter = { B_SPINLOCK_INITIALIZER, 0, 0, 0 };
 
 	uint32_t suppressed = 0;
-	cpu_status state = disable_interrupts();
-	acquire_spinlock(&sReplayLogLock);
-	bool shouldLog = ieee80211_replay_log_allow(system_time(), 5000000, 10,
-		&sLogged, &sSuppressed, &sLastLog, &suppressed);
-	release_spinlock(&sReplayLogLock);
-	restore_interrupts(state);
-
-	if (!shouldLog)
+	if (!ieee80211_replay_log_check(&sLimiter, &suppressed))
 		return;
 
 	uint64_t expected = (k != NULL && tid >= 0 && tid < IEEE80211_TID_SIZE)

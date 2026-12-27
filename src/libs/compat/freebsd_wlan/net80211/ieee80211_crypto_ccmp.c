@@ -346,9 +346,18 @@ READ_6(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5)
 	return (((uint64_t)iv16) << 32) | iv32;
 }
 
-extern void ieee80211_notify_pn_jump(struct ieee80211vap *vap,
-	const struct ieee80211_frame *wh, const struct ieee80211_key *k,
-	uint64_t prev_rsc, uint64_t pn, int tid);
+static uint64_t
+ccmp_key_max_rsc(const struct ieee80211_key *k)
+{
+	uint64_t max_rsc = 0;
+	int i;
+
+	for (i = 0; i < IEEE80211_TID_SIZE; i++) {
+		if (k->wk_keyrsc[i] > max_rsc)
+			max_rsc = k->wk_keyrsc[i];
+	}
+	return max_rsc;
+}
 
 
 static bool
@@ -447,7 +456,7 @@ finish:
 		 * not prepared for at all).
 		 */
 		if (pn > k->wk_keyrsc[tid]) {
-			uint64_t prev_rsc = k->wk_keyrsc[tid];
+			uint64_t prev_rsc = ccmp_key_max_rsc(k);
 			if (ccmp_pn_jump_is_anomalous(prev_rsc, pn)) {
 				ieee80211_notify_pn_jump(vap,
 				    mtod(m, const struct ieee80211_frame *),
