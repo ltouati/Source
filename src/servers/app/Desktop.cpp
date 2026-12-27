@@ -489,7 +489,9 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fKeepWindowPreviews(0),
 	fAppearanceScheduleSem(-1),
 	fAppearanceScheduleThread(-1),
-	fAppearanceScheduleQuit(0)
+	fAppearanceScheduleQuit(0),
+	fAppearanceLock("appearance lock"),
+	fLastAutoScheduleDark(-1)
 {
 	memset(fLastWorkspaceFocus, 0, sizeof(fLastWorkspaceFocus));
 
@@ -4319,12 +4321,15 @@ Desktop::_ApplyPaletteLocked(LockedDesktopSettings& settings, bool dark,
 
 
 void
-Desktop::_ApplyAutoAppearance(bool broadcast)
+Desktop::_ApplyAutoAppearance(bool broadcast, int32 localHour)
 {
+	if (localHour < 0)
+		localHour = current_local_hour();
+
+	BAutolock appearanceLocker(fAppearanceLock);
 	BMessage colors;
 	ArrayDeleter<bool> changed;
 	bool applied = false;
-
 	{
 		LockedDesktopSettings settings(this);
 		appearance_mode curMode = B_APPEARANCE_LIGHT;
@@ -4332,18 +4337,28 @@ Desktop::_ApplyAutoAppearance(bool broadcast)
 		appearance_schedule curSched
 			= BPrivate::AppearanceTheme::DefaultSchedule();
 		settings.GetAppearanceSettings(&curMode, &curAccent, &curSched);
-		if (curMode != B_APPEARANCE_AUTO)
+		if (curMode != B_APPEARANCE_AUTO) {
+			fLastAutoScheduleDark = -1;
 			return;
+		}
 
 		bool dark = BPrivate::AppearanceTheme::ResolveEffectiveDark(curMode,
-			curSched, current_local_hour());
+			curSched, (uint8)localHour);
+		int8 scheduleState = dark ? 1 : 0;
 
-		rgb_color bg = settings.UIColor(B_PANEL_BACKGROUND_COLOR);
-		rgb_color fg = settings.UIColor(B_PANEL_TEXT_COLOR);
-		bool valid = bg != B_TRANSPARENT_COLOR && fg != B_TRANSPARENT_COLOR;
-		if (!valid || (fg.Brightness() > bg.Brightness()) != dark) {
+		if (fLastAutoScheduleDark < 0) {
+			rgb_color bg = settings.UIColor(B_PANEL_BACKGROUND_COLOR);
+			rgb_color fg = settings.UIColor(B_PANEL_TEXT_COLOR);
+			bool valid = bg != B_TRANSPARENT_COLOR && fg != B_TRANSPARENT_COLOR;
+			if (!valid || (fg.Brightness() > bg.Brightness()) != dark) {
+				applied = _ApplyPaletteLocked(settings, dark, curAccent, colors,
+					changed, broadcast);
+			}
+			fLastAutoScheduleDark = scheduleState;
+		} else if (fLastAutoScheduleDark != scheduleState) {
 			applied = _ApplyPaletteLocked(settings, dark, curAccent, colors,
 				changed, broadcast);
+			fLastAutoScheduleDark = scheduleState;
 		}
 	}
 
@@ -4361,6 +4376,7 @@ Desktop::SetAppearanceSettings(uint32 mask, appearance_mode mode,
 	if (!IsValidAppearanceSettings(mask, mode, schedule))
 		return B_BAD_VALUE;
 
+	BAutolock appearanceLocker(fAppearanceLock);
 	uint8 localHour = current_local_hour();
 	BMessage colors;
 	ArrayDeleter<bool> changed;
@@ -4388,6 +4404,8 @@ Desktop::SetAppearanceSettings(uint32 mask, appearance_mode mode,
 
 		settings.SetAppearanceSettings(mask, mode, accent, schedule,
 			!applyPalette);
+		fLastAutoScheduleDark = (newMode == B_APPEARANCE_AUTO)
+			? (isDark ? 1 : 0) : -1;
 		if (applyPalette) {
 			applied = _ApplyPaletteLocked(settings, isDark, newAccent, colors,
 				changed, true);
@@ -4398,6 +4416,43 @@ Desktop::SetAppearanceSettings(uint32 mask, appearance_mode mode,
 		_NotifyColorChanges(colors, changed.Get());
 
 	_WakeAppearanceScheduler();
+	return B_OK;
+}
+
+
+void
+Desktop::_ApplyNightShiftLUT(bool enabled, uint32 kelvin)
+{
+	::HWInterface* hw = fVirtualScreen.HWInterface();
+	if (hw == NULL)
+		return;
+
+	AutoWriteLocker screenLocker(fScreenLock);
+	if (!enabled) {
+		hw->SetGammaLUT(NULL, NULL, NULL, 0);
+		return;
+	}
+
+	uint16 red[256];
+	uint16 green[256];
+	uint16 blue[256];
+	if (color_build_temperature_lut_256(kelvin, red, green, blue))
+		hw->SetGammaLUT(red, green, blue, 256);
+}
+
+
+status_t
+Desktop::SetNightShift(bool enabled, uint32 kelvin)
+{
+	if (!color_night_shift_kelvin_valid(kelvin))
+		return B_BAD_VALUE;
+
+	{
+		LockedDesktopSettings settings(this);
+		settings.SetNightShift(enabled, kelvin);
+	}
+
+	_ApplyNightShiftLUT(enabled, kelvin);
 	return B_OK;
 }
 
@@ -4414,7 +4469,7 @@ Desktop::_StartAppearanceScheduler()
 		return;
 
 	fAppearanceScheduleThread = spawn_thread(_AppearanceScheduleThread,
-		"appearance schedule", B_LOW_PRIORITY, this);
+		"appearance schedule", B_DISPLAY_PRIORITY, this);
 	if (fAppearanceScheduleThread >= 0) {
 		resume_thread(fAppearanceScheduleThread);
 	} else {
@@ -4464,6 +4519,13 @@ void
 Desktop::_AppearanceScheduleLoop()
 {
 	while (atomic_get(&fAppearanceScheduleQuit) == 0) {
+		time_t now = time(NULL);
+		struct tm localTime;
+		bool haveLocalTime = localtime_r(&now, &localTime) != NULL;
+
+		if (haveLocalTime)
+			_ApplyAutoAppearance(true, localTime.tm_hour);
+
 		appearance_mode mode = B_APPEARANCE_LIGHT;
 		appearance_schedule schedule
 			= BPrivate::AppearanceTheme::DefaultSchedule();
@@ -4474,18 +4536,14 @@ Desktop::_AppearanceScheduleLoop()
 
 		bigtime_t timeout = B_INFINITE_TIMEOUT;
 		uint32 flags = 0;
-		if (mode == B_APPEARANCE_AUTO) {
-			time_t now = time(NULL);
-			struct tm localTime;
-			if (localtime_r(&now, &localTime) != NULL) {
-				int64 waitUs
-					= BPrivate::AppearanceTheme::AutoSchedulerWaitMicroseconds(
-						mode, schedule, localTime.tm_hour, localTime.tm_min,
-						localTime.tm_sec);
-				if (waitUs > 0) {
-					timeout = waitUs;
-					flags = B_RELATIVE_TIMEOUT;
-				}
+		if (mode == B_APPEARANCE_AUTO && haveLocalTime) {
+			int64 waitUs
+				= BPrivate::AppearanceTheme::AutoSchedulerWaitMicroseconds(
+					mode, schedule, localTime.tm_hour, localTime.tm_min,
+					localTime.tm_sec);
+			if (waitUs > 0) {
+				timeout = waitUs;
+				flags = B_RELATIVE_TIMEOUT;
 			}
 		}
 
@@ -4495,47 +4553,7 @@ Desktop::_AppearanceScheduleLoop()
 			|| status == B_BAD_SEM_ID) {
 			break;
 		}
-
-		if (status == B_TIMED_OUT || status == B_OK)
-			_ApplyAutoAppearance(true);
 	}
-}
-
-
-void
-Desktop::_ApplyNightShiftLUT(bool enabled, uint32 kelvin)
-{
-	::HWInterface* hw = fVirtualScreen.HWInterface();
-	if (hw == NULL)
-		return;
-
-	AutoWriteLocker screenLocker(fScreenLock);
-	if (!enabled) {
-		hw->SetGammaLUT(NULL, NULL, NULL, 0);
-		return;
-	}
-
-	uint16 red[256];
-	uint16 green[256];
-	uint16 blue[256];
-	if (color_build_temperature_lut_256(kelvin, red, green, blue))
-		hw->SetGammaLUT(red, green, blue, 256);
-}
-
-
-status_t
-Desktop::SetNightShift(bool enabled, uint32 kelvin)
-{
-	if (!color_night_shift_kelvin_valid(kelvin))
-		return B_BAD_VALUE;
-
-	{
-		LockedDesktopSettings settings(this);
-		settings.SetNightShift(enabled, kelvin);
-	}
-
-	_ApplyNightShiftLUT(enabled, kelvin);
-	return B_OK;
 }
 
 

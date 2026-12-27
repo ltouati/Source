@@ -144,7 +144,6 @@ test_schedule_and_modes()
 		FormatScheduleHour(kHours[i].h, buf, sizeof(buf));
 		CHECK(strcmp(buf, kHours[i].s) == 0, "format schedule hour");
 	}
-
 	// Transition timing and Auto scheduler wait durations
 	CHECK(SecondsUntilNextTransition(overnight, 18, 30, 0) == 1800
 		&& SecondsUntilNextTransition(overnight, 23, 59, 30) == 7 * 3600 + 30

@@ -338,7 +338,8 @@ private:
 									BMessage& colors,
 									ArrayDeleter<bool>& changed,
 									bool trackChanged);
-			void				_ApplyAutoAppearance(bool broadcast);
+			void				_ApplyAutoAppearance(bool broadcast,
+									int32 localHour = -1);
 			void				_StartAppearanceScheduler();
 			void				_StopAppearanceScheduler();
 			void				_WakeAppearanceScheduler();
@@ -477,6 +478,8 @@ private:
 			sem_id				fAppearanceScheduleSem;
 			thread_id			fAppearanceScheduleThread;
 			int32				fAppearanceScheduleQuit;
+			BLocker				fAppearanceLock;
+			int8				fLastAutoScheduleDark;
 };
 
 #endif	// DESKTOP_H
