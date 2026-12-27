@@ -431,6 +431,9 @@ sta_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 			ieee80211_scan_assoc_success(vap, ni->ni_macaddr);
 			ieee80211_notify_node_join(ni, 
 			    arg == IEEE80211_FC0_SUBTYPE_ASSOC_RESP);
+#ifdef __HAIKU__
+			vap->iv_bmiss_proberesp = 0;
+#endif
 			break;
 		case IEEE80211_S_SLEEP:
 			/* Wake up from sleep */
@@ -1493,14 +1496,16 @@ sta_recv_mgmt(struct ieee80211_node *ni, struct mbuf *m0, int subtype,
 				vap->iv_bmiss_count = 0;
 				vap->iv_bmiss_proberesp = 0;
 			} else if (vap->iv_bmiss_count > 0
-				&& vap->iv_bmiss_proberesp
-				< IEEE80211_BMISS_PROBERESP_MAX) {
+				&& ((vap->iv_flags_ext & IEEE80211_FEXT_SWBMISS) == 0
+					|| vap->iv_bmiss_proberesp
+					< IEEE80211_BMISS_PROBERESP_MAX)) {
 				/*
 				 * Allow a bounded number of probe-response
-				 * recoveries for occasional spurious bmiss,
-				 * but do not mask missing beacons when healthy
-				 * or stay stuck in RUN forever when real
-				 * beacons have stopped arriving.
+				 * recoveries on SWBMISS drivers (~11s total
+				 * across 3 rescues, counting each rescue once
+				 * toward iv_swbmiss_count) so real beacons
+				 * returning resets recovery while lost beacons
+				 * trigger reconnect instead of an endless loop.
 				 */
 				vap->iv_bmiss_proberesp++;
 				vap->iv_swbmiss_count++;
@@ -1699,8 +1704,11 @@ sta_recv_mgmt(struct ieee80211_node *ni, struct mbuf *m0, int subtype,
 			} else if (subtype == IEEE80211_FC0_SUBTYPE_BEACON
 				&& contbgscan(vap)) {
 				ieee80211_bg_scan(vap, 0);
-			} else if (subtype == IEEE80211_FC0_SUBTYPE_BEACON
-				&& startbgscan(vap)) {
+			} else if (
+#ifdef __HAIKU__
+				subtype == IEEE80211_FC0_SUBTYPE_BEACON &&
+#endif
+				startbgscan(vap)) {
 				vap->iv_stats.is_scan_bg++;
 #if 0
 				/* wakeup if we are sleeing */
