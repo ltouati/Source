@@ -16,6 +16,7 @@
 #include <Buffer.h>
 #include <BufferGroup.h>
 #include <TimeSource.h>
+#include <graphics/venus/venus_video_overlay.h>
 
 #include "NodeManager.h"
 #include "VideoSupplier.h"
@@ -757,10 +758,22 @@ VideoProducer::_FrameGeneratorThread()
 					// Fill in a frame
 					TRACE("_FrameGeneratorThread: frame: %lld, "
 						"playlistFrame: %lld\n", fFrame, playlistFrame);
+					renku_video_overlay_io overlayIo;
+					memset(&overlayIo, 0, sizeof(overlayIo));
+					overlayIo.magic = RENKU_VIDEO_OVERLAY_MAGIC;
+					overlayIo.req_flags = RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT;
+					if (!forceSendingBuffer
+						&& fManager->IsModeBVideoZeroCopyActive()) {
+						overlayIo.req_flags
+							|= RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY;
+					}
 					bool wasCached = false;
 					err = fSupplier->FillBuffer(playlistFrame,
 						buffer->Data(), fConnectedFormat, forceSendingBuffer,
-						wasCached);
+						wasCached, &overlayIo);
+					renku_video_overlay_pack_reserved(
+						h->u.raw_video._reserved_,
+						(err == B_OK && !wasCached) ? &overlayIo : NULL);
 					if (err == B_TIMED_OUT) {
 						// Don't send the buffer if there was insufficient
 						// time for rendering, this will leave the last
