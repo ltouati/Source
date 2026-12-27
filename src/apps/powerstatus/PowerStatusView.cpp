@@ -974,7 +974,7 @@ PowerStatusReplicant::_DiscreteGpuMenu()
 	} items[] = {
 		{ VENUS_DGPU_POLICY_AUTO, B_TRANSLATE("Auto (AC only)") },
 		{ VENUS_DGPU_POLICY_ALWAYS_ON, B_TRANSLATE("Always on") },
-		{ VENUS_DGPU_POLICY_IGPU_ONLY, B_TRANSLATE("iGPU only") },
+		{ VENUS_DGPU_POLICY_IGPU_ONLY, B_TRANSLATE("Integrated GPU only") },
 	};
 
 	for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
@@ -992,7 +992,7 @@ PowerStatusReplicant::_DiscreteGpuMenu()
 void
 PowerStatusReplicant::_SetDiscreteGpuPolicy(uint32 policy)
 {
-	if (!venus_dgpu_is_present() || !venus_dgpu_policy_valid(policy))
+	if (!venus_dgpu_policy_valid(policy))
 		return;
 
 	int err = venus_dgpu_write_policy_file(VENUS_DGPU_CONF_PATH,
