@@ -1,14 +1,15 @@
 /*
  * SPDX-License-Identifier: MIT
- * Copyright (c) 2026 RenkuOS Contributors.
+ * Copyright (c) 2026 RenkuOS Contributors
  * All rights reserved.
  *
- * Hybrid Multi-GPU (PRIME Offload) & Battery-Aware dGPU Policy helper shared
- * across gpu_microvm, venus_guestd, venus-gpu CLI, and Deskbar PowerStatus.
+ * Hybrid Multi-GPU (PRIME Offload) & Battery-Aware dGPU Power Policy helpers
+ * shared across gpu_microvm, venus_guestd, venus-gpu CLI, and Deskbar PowerStatus.
  */
 #ifndef _RENKU_VENUS_HYBRID_POLICY_H_
 #define _RENKU_VENUS_HYBRID_POLICY_H_
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -18,16 +19,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+
+#ifdef __HAIKU__
+#include <OS.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define VENUS_DGPU_CONF_DIR	"/boot/system/settings/venus"
-#define VENUS_DGPU_CONF_PATH	"/boot/system/settings/venus/dgpu.conf"
-#define VENUS_DGPU_STATE_PATH	"/var/run/venus/dgpu"
-#define VENUS_ACPI_AC_PATH	"/dev/power/acpi_ac/0"
+#define VENUS_DGPU_CONF_DIR		"/boot/system/settings/venus"
+#define VENUS_DGPU_CONF_PATH		"/boot/system/settings/venus/dgpu.conf"
+#define VENUS_DGPU_STATE_PATH		"/var/run/venus/dgpu"
+#define VENUS_ACPI_AC_DIR		"/dev/power/acpi_ac"
+#define VENUS_ACPI_AC_PATH		"/dev/power/acpi_ac/0"
+#define VENUS_DGPU_CONF_MAX_BYTES	16384
 
 enum venus_dgpu_policy {
 	VENUS_DGPU_POLICY_AUTO		= 0,	/* AC only (default) */
@@ -40,28 +48,63 @@ enum venus_gpu_policy_action {
 	VENUS_GPU_POLICY_ACTION_SET	= 1,
 };
 
+/* Return negative errno without -INT32_MIN UB on Haiku (negative errnos). */
+static inline int
+venus_policy_errno_neg(int err)
+{
+	if (err == 0)
+		return (EIO < 0) ? EIO : -EIO;
+	return (err < 0) ? err : -err;
+}
+
+static inline const char *
+venus_policy_strerror(int err)
+{
+	if (err == 0)
+		return strerror(0);
+	if (EINVAL < 0)
+		return strerror(err < 0 ? err : -err);
+	if (err > 0)
+		return strerror(err);
+	return strerror(err == INT_MIN ? ENOMEM : -err);
+}
+
+static inline int64_t
+venus_policy_current_boot_time_sec(void)
+{
+#ifdef __HAIKU__
+	system_info info;
+	if (get_system_info(&info) == B_OK && info.boot_time > 0)
+		return (int64_t)(info.boot_time / 1000000LL);
+	return 0;
+#else
+	struct timespec mono;
+	time_t now;
+	if (clock_gettime(CLOCK_MONOTONIC, &mono) == 0) {
+		now = time(NULL);
+		if (now != (time_t)-1)
+			return (int64_t)now - (int64_t)mono.tv_sec;
+	}
+	return 0;
+#endif
+}
+
 static inline bool
 venus_dgpu_policy_valid(uint32_t policy)
 {
 	return policy <= VENUS_DGPU_POLICY_IGPU_ONLY;
 }
 
-
 static inline const char *
 venus_dgpu_policy_name(enum venus_dgpu_policy policy)
 {
 	switch (policy) {
+		case VENUS_DGPU_POLICY_ALWAYS_ON:	return "on";
+		case VENUS_DGPU_POLICY_IGPU_ONLY:	return "off";
 		case VENUS_DGPU_POLICY_AUTO:
-			return "auto";
-		case VENUS_DGPU_POLICY_ALWAYS_ON:
-			return "on";
-		case VENUS_DGPU_POLICY_IGPU_ONLY:
-			return "off";
-		default:
-			return "auto";
+		default:				return "auto";
 	}
 }
-
 
 static inline bool
 venus_dgpu_policy_parse(const char *str, enum venus_dgpu_policy *out)
@@ -86,14 +129,6 @@ venus_dgpu_policy_parse(const char *str, enum venus_dgpu_policy *out)
 	return false;
 }
 
-
-/*
- * Core battery-aware policy decision:
- *   - No dGPU present -> false
- *   - iGPU Only       -> false
- *   - Always On       -> true
- *   - Auto (AC only)  -> on_ac
- */
 static inline bool
 venus_dgpu_should_enable(enum venus_dgpu_policy policy, bool on_ac,
 	bool has_dgpu)
@@ -101,106 +136,78 @@ venus_dgpu_should_enable(enum venus_dgpu_policy policy, bool on_ac,
 	if (!has_dgpu)
 		return false;
 	switch (policy) {
-		case VENUS_DGPU_POLICY_ALWAYS_ON:
-			return true;
-		case VENUS_DGPU_POLICY_IGPU_ONLY:
-			return false;
+		case VENUS_DGPU_POLICY_ALWAYS_ON:	return true;
+		case VENUS_DGPU_POLICY_IGPU_ONLY:	return false;
 		case VENUS_DGPU_POLICY_AUTO:
-		default:
-			return on_ac;
+		default:				return on_ac;
 	}
 }
 
+static inline void
+venus_dgpu_parse_policy_line(char *line, enum venus_dgpu_policy *result)
+{
+	size_t len = strlen(line);
+	while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'
+		|| line[len - 1] == ' ' || line[len - 1] == '\t')) {
+		line[--len] = '\0';
+	}
+	if (strncmp(line, "MODE=", 5) == 0) {
+		enum venus_dgpu_policy parsed;
+		if (venus_dgpu_policy_parse(line + 5, &parsed))
+			*result = parsed;
+	}
+}
 
-/*
- * Read persisted dGPU policy from path (symlink-safe, bounded).
- * Absent or malformed settings fail safe to VENUS_DGPU_POLICY_AUTO (AC only).
- */
+/* Read persisted dGPU policy (symlink-safe, line-streaming, bounded). */
 static inline enum venus_dgpu_policy
 venus_dgpu_read_policy_file(const char *path)
 {
+	int fd;
+	struct stat st;
+	FILE *fp;
+	enum venus_dgpu_policy result;
+	char line[512];
+
 	if (path == NULL || path[0] == '\0')
 		path = VENUS_DGPU_CONF_PATH;
-
-	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return VENUS_DGPU_POLICY_AUTO;
 
-	struct stat st;
-	char buf[256];
-	ssize_t n = -1;
-	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0
-		&& st.st_size < (off_t)sizeof(buf)
-		&& (st.st_uid == 0 || st.st_uid == geteuid())) {
-		do {
-			n = read(fd, buf, sizeof(buf) - 1);
-		} while (n < 0 && errno == EINTR);
-	}
-	close(fd);
-	if (n <= 0)
+	result = VENUS_DGPU_POLICY_AUTO;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0
+		|| st.st_size > VENUS_DGPU_CONF_MAX_BYTES
+		|| (st.st_uid != 0 && st.st_uid != geteuid())) {
+		close(fd);
 		return VENUS_DGPU_POLICY_AUTO;
-	buf[n] = '\0';
-
-	enum venus_dgpu_policy result = VENUS_DGPU_POLICY_AUTO;
-	char *cursor = buf;
-	while (*cursor != '\0') {
-		char *line = cursor;
-		char *nl = strchr(cursor, '\n');
-		if (nl != NULL) {
-			*nl = '\0';
-			cursor = nl + 1;
-		} else {
-			cursor += strlen(cursor);
-		}
-		size_t len = strlen(line);
-		while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' '
-			|| line[len - 1] == '\t')) {
-			line[--len] = '\0';
-		}
-		if (strncmp(line, "MODE=", 5) == 0) {
-			enum venus_dgpu_policy parsed;
-			if (venus_dgpu_policy_parse(line + 5, &parsed))
-				result = parsed;
-		}
 	}
+
+	fp = fdopen(fd, "r");
+	if (fp == NULL) {
+		close(fd);
+		return VENUS_DGPU_POLICY_AUTO;
+	}
+	while (fgets(line, sizeof(line), fp) != NULL) {
+		size_t len = strlen(line);
+		if ((len == 0 || line[len - 1] != '\n') && !feof(fp)) {
+			int ch;
+			while ((ch = fgetc(fp)) != '\n' && ch != EOF)
+				;
+		}
+		venus_dgpu_parse_policy_line(line, &result);
+	}
+	fclose(fp);
 	return result;
 }
-
-
-/*
- * Portable negative-error helper: Haiku defines POSIX errno constants as
- * negative status_t values (including ENOMEM == INT32_MIN), whereas Linux
- * defines them positive. Always return a negative error without -INT32_MIN UB.
- */
-static inline int
-venus_policy_errno_neg(int err)
-{
-	if (err == 0)
-		return (EIO < 0) ? EIO : -EIO;
-	return (err < 0) ? err : -err;
-}
-
-
-static inline const char *
-venus_policy_strerror(int err)
-{
-	if (err == 0)
-		return strerror(0);
-	if (EINVAL < 0)
-		return strerror(err < 0 ? err : -err);
-	if (err > 0)
-		return strerror(err);
-	return strerror(err == INT_MIN ? ENOMEM : -err);
-}
-
 
 static inline int
 venus_policy_write_all(int fd, const char *buf, size_t len)
 {
 	size_t off = 0;
 	while (off < len) {
+		ssize_t wn;
 		errno = 0;
-		ssize_t wn = write(fd, buf + off, len - off);
+		wn = write(fd, buf + off, len - off);
 		if (wn < 0) {
 			if (errno == EINTR)
 				continue;
@@ -213,29 +220,45 @@ venus_policy_write_all(int fd, const char *buf, size_t len)
 	return 0;
 }
 
-
 static inline void
 venus_policy_sanitize_str(const char *src, char *dst, size_t cap)
 {
+	size_t i;
 	if (dst == NULL || cap == 0)
 		return;
 	if (src == NULL) {
 		dst[0] = '\0';
 		return;
 	}
-	size_t i = 0;
-	for (; i + 1 < cap && src[i] != '\0'; i++) {
+	for (i = 0; i + 1 < cap && src[i] != '\0'; i++) {
 		unsigned char c = (unsigned char)src[i];
 		dst[i] = (c >= 0x20U && c < 0x7fU) ? (char)c : ' ';
 	}
 	dst[i] = '\0';
 }
 
+static inline int
+venus_policy_mkdir_p(const char *dir, mode_t mode)
+{
+	char tmp[512];
+	size_t len = strlen(dir);
+	size_t i;
 
-/*
- * Open and verify the parent directory of path without following symlinks,
- * checking that it is a real directory owned by root or the effective UID.
- */
+	if (len == 0 || len >= sizeof(tmp))
+		return venus_policy_errno_neg(ENAMETOOLONG);
+	memcpy(tmp, dir, len + 1);
+	for (i = 1; i <= len; i++) {
+		if (tmp[i] == '/' || tmp[i] == '\0') {
+			char saved = tmp[i];
+			tmp[i] = '\0';
+			if (mkdir(tmp, mode) != 0 && errno != EEXIST)
+				return venus_policy_errno_neg(errno);
+			tmp[i] = saved;
+		}
+	}
+	return 0;
+}
+
 static inline int
 venus_policy_open_parent_dir(const char *path, const char **out_base,
 	bool create)
@@ -243,6 +266,8 @@ venus_policy_open_parent_dir(const char *path, const char **out_base,
 	const char *slash = strrchr(path, '/');
 	char dir[512];
 	const char *dir_path;
+	int dirfd;
+	struct stat dst;
 
 	if (slash == NULL) {
 		dir_path = ".";
@@ -256,8 +281,11 @@ venus_policy_open_parent_dir(const char *path, const char **out_base,
 				return venus_policy_errno_neg(ENAMETOOLONG);
 			memcpy(dir, path, dlen);
 			dir[dlen] = '\0';
-			if (create)
-				(void)mkdir(dir, 0755);
+			if (create) {
+				int merr = venus_policy_mkdir_p(dir, 0755);
+				if (merr != 0)
+					return merr;
+			}
 			dir_path = dir;
 		}
 		*out_base = slash + 1;
@@ -267,22 +295,16 @@ venus_policy_open_parent_dir(const char *path, const char **out_base,
 		|| strcmp(*out_base, "..") == 0) {
 		return venus_policy_errno_neg(EINVAL);
 	}
-
-	int dirfd = open(dir_path,
-		O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	dirfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	if (dirfd < 0)
 		return venus_policy_errno_neg(errno);
-
-	struct stat dst;
 	if (fstat(dirfd, &dst) != 0 || !S_ISDIR(dst.st_mode)
 		|| (dst.st_uid != 0 && dst.st_uid != geteuid())) {
-		int err = venus_policy_errno_neg(EACCES);
 		close(dirfd);
-		return err;
+		return venus_policy_errno_neg(EACCES);
 	}
 	return dirfd;
 }
-
 
 static inline int
 venus_policy_atomic_write_file(const char *path, const char *content,
@@ -290,12 +312,13 @@ venus_policy_atomic_write_file(const char *path, const char *content,
 {
 	const char *base = NULL;
 	int dirfd = venus_policy_open_parent_dir(path, &base, true);
-	if (dirfd < 0)
-		return dirfd;
-
 	char tmpname[256];
 	int fd = -1;
 	unsigned int attempt;
+	int werr;
+
+	if (dirfd < 0)
+		return dirfd;
 	for (attempt = 0; attempt < 64; attempt++) {
 		int tlen = snprintf(tmpname, sizeof(tmpname), ".%s.tmp.%lu.%u",
 			base, (unsigned long)getpid(), attempt);
@@ -318,100 +341,114 @@ venus_policy_atomic_write_file(const char *path, const char *content,
 		return venus_policy_errno_neg(EEXIST);
 	}
 
-	int werr = venus_policy_write_all(fd, content, len);
+	werr = venus_policy_write_all(fd, content, len);
 	if (werr == 0 && do_fsync && fsync(fd) != 0)
 		werr = venus_policy_errno_neg(errno);
 	if (close(fd) != 0 && werr == 0)
 		werr = venus_policy_errno_neg(errno);
-	if (werr != 0) {
+	if (werr == 0 && renameat(dirfd, tmpname, dirfd, base) != 0)
+		werr = venus_policy_errno_neg(errno);
+	if (werr != 0)
 		(void)unlinkat(dirfd, tmpname, 0);
-		close(dirfd);
-		return werr;
-	}
-	if (renameat(dirfd, tmpname, dirfd, base) != 0) {
-		int rerr = venus_policy_errno_neg(errno);
-		(void)unlinkat(dirfd, tmpname, 0);
-		close(dirfd);
-		return rerr;
-	}
 	close(dirfd);
-	return 0;
+	return werr;
 }
 
-
-/*
- * Atomically persist dGPU policy to path (creates parent directory if needed).
- */
 static inline int
 venus_dgpu_write_policy_file(const char *path, enum venus_dgpu_policy policy)
 {
+	char content[128];
+	int clen;
+
 	if (!venus_dgpu_policy_valid((uint32_t)policy))
 		return venus_policy_errno_neg(EINVAL);
 	if (path == NULL || path[0] == '\0')
 		path = VENUS_DGPU_CONF_PATH;
-
-	char content[128];
-	int clen = snprintf(content, sizeof(content),
+	clen = snprintf(content, sizeof(content),
 		"# RenkuOS Reverse Venus hybrid dGPU policy (auto|on|off)\n"
 		"MODE=%s\n", venus_dgpu_policy_name(policy));
 	if (clen <= 0 || (size_t)clen >= sizeof(content))
 		return venus_policy_errno_neg(EINVAL);
-	return venus_policy_atomic_write_file(path, content, (size_t)clen, true);
+	return venus_policy_atomic_write_file(path, content, (size_t)clen, false);
 }
 
-
-/*
- * Query host ACPI AC-adapter status from dev_path (default /dev/power/acpi_ac/0).
- * Returns true if on AC power or if no ACPI AC device exists (desktop/workstation).
- */
+/* Returns true if AC is online or device is absent (ENOENT); false on error. */
 static inline bool
 venus_host_query_ac_online_at(const char *dev_path)
 {
+	int fd;
+	uint8_t status;
+	ssize_t n;
+
 	if (dev_path == NULL || dev_path[0] == '\0')
 		dev_path = VENUS_ACPI_AC_PATH;
-
-	int fd = open(dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-	if (fd < 0) {
-		/* No ACPI AC adapter (desktop / VM without battery): assume AC. */
-		return true;
-	}
-	uint8_t status = 1;
-	ssize_t n;
+	fd = open(dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return errno == ENOENT;
+	status = 0;
 	do {
 		n = read(fd, &status, sizeof(status));
 	} while (n < 0 && errno == EINTR);
 	close(fd);
-	if (n != (ssize_t)sizeof(status))
-		return true;
-	return status != 0;
+	return n == (ssize_t)sizeof(status) && status != 0;
 }
 
+static inline bool
+venus_host_query_ac_online_in(const char *dir_path)
+{
+	DIR *dir;
+	struct dirent *ent;
+	int adapter_count = 0;
+	bool any_online = false;
+
+	if (dir_path == NULL || dir_path[0] == '\0')
+		dir_path = VENUS_ACPI_AC_DIR;
+	dir = opendir(dir_path);
+	if (dir == NULL)
+		return errno == ENOENT;
+	while ((ent = readdir(dir)) != NULL) {
+		char entry_path[512];
+		int plen;
+		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+			continue;
+		plen = snprintf(entry_path, sizeof(entry_path), "%s/%s", dir_path,
+			ent->d_name);
+		if (plen <= 0 || (size_t)plen >= sizeof(entry_path))
+			continue;
+		adapter_count++;
+		if (venus_host_query_ac_online_at(entry_path))
+			any_online = true;
+	}
+	closedir(dir);
+	return adapter_count == 0 || any_online;
+}
 
 static inline bool
 venus_host_query_ac_online(void)
 {
-	return venus_host_query_ac_online_at(VENUS_ACPI_AC_PATH);
+	return venus_host_query_ac_online_in(VENUS_ACPI_AC_DIR);
 }
 
-
-/*
- * Publish or remove live hybrid dGPU presence state for UI consumers
- * (e.g. Deskbar PowerStatus hides the Discrete GPU menu when no dGPU exists).
- */
+/* Publish or remove dGPU state; stamps host boot time to detect stale files. */
 static inline int
 venus_dgpu_write_state_file(const char *path, bool has_dgpu, bool dgpu_active,
 	const char *igpu_name, const char *dgpu_name)
 {
+	char safe_igpu[64];
+	char safe_dgpu[64];
+	char content[288];
+	int64_t boot_sec;
+	int clen;
+
 	if (path == NULL || path[0] == '\0')
 		path = VENUS_DGPU_STATE_PATH;
-
 	if (!has_dgpu) {
 		const char *base = NULL;
 		int dirfd = venus_policy_open_parent_dir(path, &base, false);
-		if (dirfd < 0)
-			return (dirfd == venus_policy_errno_neg(ENOENT)) ? 0 : dirfd;
 		struct stat st;
 		int uerr = 0;
+		if (dirfd < 0)
+			return (dirfd == venus_policy_errno_neg(ENOENT)) ? 0 : dirfd;
 		if (fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0) {
 			if (S_ISREG(st.st_mode)
 				&& (st.st_uid == 0 || st.st_uid == geteuid())) {
@@ -425,38 +462,35 @@ venus_dgpu_write_state_file(const char *path, bool has_dgpu, bool dgpu_active,
 		return uerr;
 	}
 
-	char safe_igpu[64];
-	char safe_dgpu[64];
 	venus_policy_sanitize_str(igpu_name, safe_igpu, sizeof(safe_igpu));
 	venus_policy_sanitize_str(dgpu_name, safe_dgpu, sizeof(safe_dgpu));
-
-	char content[256];
-	int clen = snprintf(content, sizeof(content),
-		"HAS_DGPU=1\nACTIVE=%u\nIGPU=%s\nDGPU=%s\n",
-		dgpu_active ? 1U : 0U, safe_igpu, safe_dgpu);
+	boot_sec = venus_policy_current_boot_time_sec();
+	clen = snprintf(content, sizeof(content),
+		"HAS_DGPU=1\nACTIVE=%u\nBOOT_TIME=%lld\nIGPU=%s\nDGPU=%s\n",
+		dgpu_active ? 1U : 0U, (long long)boot_sec, safe_igpu, safe_dgpu);
 	if (clen <= 0 || (size_t)clen >= sizeof(content))
 		return venus_policy_errno_neg(EINVAL);
 	return venus_policy_atomic_write_file(path, content, (size_t)clen, false);
 }
 
-
-/*
- * Check whether the live GPU microVM reported a physical discrete GPU.
- * Symlink-safe, bounded, non-blocking; returns false if absent or untrusted.
- */
 static inline bool
 venus_dgpu_is_present_at(const char *path)
 {
-	if (path == NULL || path[0] == '\0')
-		path = VENUS_DGPU_STATE_PATH;
-
-	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-	if (fd < 0)
-		return false;
-
+	int fd;
 	struct stat st;
 	char buf[512];
 	ssize_t n = -1;
+	bool has_dgpu = false;
+	bool has_boot_time = false;
+	int64_t file_boot_sec = 0;
+	int64_t cur_boot_sec;
+	char *cursor;
+
+	if (path == NULL || path[0] == '\0')
+		path = VENUS_DGPU_STATE_PATH;
+	fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return false;
 	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
 		&& (st.st_uid == 0 || st.st_uid == geteuid())
 		&& st.st_size > 0 && st.st_size < (off_t)sizeof(buf)) {
@@ -467,7 +501,7 @@ venus_dgpu_is_present_at(const char *path)
 		return false;
 	buf[n] = '\0';
 
-	char *cursor = buf;
+	cursor = buf;
 	while (*cursor != '\0') {
 		char *line = cursor;
 		char *nl = strchr(cursor, '\n');
@@ -477,12 +511,30 @@ venus_dgpu_is_present_at(const char *path)
 		} else {
 			cursor += strlen(cursor);
 		}
-		if (strcmp(line, "HAS_DGPU=1") == 0)
-			return true;
+		if (strcmp(line, "HAS_DGPU=1") == 0) {
+			has_dgpu = true;
+		} else if (strncmp(line, "BOOT_TIME=", 10) == 0) {
+			char *endp = NULL;
+			long long parsed = strtoll(line + 10, &endp, 10);
+			if (endp != line + 10 && *endp == '\0' && parsed >= 0) {
+				file_boot_sec = (int64_t)parsed;
+				has_boot_time = true;
+			}
+		}
 	}
-	return false;
+	if (!has_dgpu)
+		return false;
+	cur_boot_sec = venus_policy_current_boot_time_sec();
+	if (cur_boot_sec > 0) {
+		int64_t diff;
+		if (!has_boot_time || file_boot_sec <= 0)
+			return false;
+		diff = cur_boot_sec - file_boot_sec;
+		if (diff < -5 || diff > 5)
+			return false;
+	}
+	return true;
 }
-
 
 static inline bool
 venus_dgpu_is_present(void)
