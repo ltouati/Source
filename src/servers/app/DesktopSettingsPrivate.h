@@ -177,6 +177,7 @@ private:
 			appearance_schedule	fAppearanceSchedule;
 			bool				fNightShiftEnabled;
 			uint32				fNightShiftKelvin;
+	mutable	BLocker				fAppearanceLock;
 			BString				fControlLook;
 
 			server_read_only_memory& fShared;
