@@ -128,7 +128,7 @@ AccentSwatchButton::MouseUp(BPoint where)
 
 	fTracking = false;
 	Invalidate();
-	if (Bounds().Contains(where) && IsEnabled())
+	if (Bounds().Contains(where) && IsEnabled() && Value() != B_CONTROL_ON)
 		Invoke();
 }
 
@@ -150,7 +150,7 @@ void
 AccentSwatchButton::KeyDown(const char* bytes, int32 numBytes)
 {
 	if (numBytes == 1 && (bytes[0] == B_SPACE || bytes[0] == B_ENTER)) {
-		if (IsEnabled())
+		if (IsEnabled() && Value() != B_CONTROL_ON)
 			Invoke();
 		return;
 	}

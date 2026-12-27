@@ -464,9 +464,10 @@ HaikuControlLook::DrawCheckBox(BView* view, BRect& rect, const BRect& updateRect
 		_DrawFrame(view, rect, borderColor, borderColor,
 			borderColor, borderColor);
 
+		const bool isActivated = (flags & (B_ACTIVATED | B_PARTIALLY_ACTIVATED)) != 0;
 		rgb_color markColor;
 		bool hasMark = _RadioButtonAndCheckBoxMarkColor(base, markColor, flags);
-		if (hasMark) {
+		if (hasMark && isActivated) {
 			view->SetHighColor(markColor);
 			view->FillRect(rect);
 			markColor = AppearanceTheme::ContrastingTextFor(markColor);
@@ -480,7 +481,10 @@ HaikuControlLook::DrawCheckBox(BView* view, BRect& rect, const BRect& updateRect
 
 		if (hasMark) {
 			view->PushState();
-			view->SetHighColor(markColor);
+			if (isActivated)
+				view->SetHighColor(markColor);
+			else
+				view->SetHighColor(tint_color(base, 0.72f));
 
 			BFont font;
 			view->GetFont(&font);
@@ -611,9 +615,10 @@ HaikuControlLook::DrawRadioButton(BView* view, BRect& rect, const BRect& updateR
 		view->FillEllipse(rect);
 		rect.InsetBy(1, 1);
 
+		const bool isActivated = (flags & (B_ACTIVATED | B_PARTIALLY_ACTIVATED)) != 0;
 		rgb_color markColor;
 		bool hasMark = _RadioButtonAndCheckBoxMarkColor(base, markColor, flags);
-		if (hasMark) {
+		if (hasMark && isActivated) {
 			view->SetHighColor(markColor);
 			view->FillEllipse(rect);
 
@@ -633,6 +638,15 @@ HaikuControlLook::DrawRadioButton(BView* view, BRect& rect, const BRect& updateR
 			else
 				_MakeGradient(gradient, rect, base, 1.30f, 1.15f);
 			view->FillEllipse(rect, gradient);
+
+			if (hasMark) {
+				view->SetHighColor(tint_color(base, 0.72f));
+				BFont font;
+				view->GetFont(&font);
+				float inset = roundf(font.Size() / 4);
+				rect.InsetBy(inset, inset);
+				view->FillEllipse(rect);
+			}
 		}
 		return;
 	}

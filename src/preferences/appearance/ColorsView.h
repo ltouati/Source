@@ -64,7 +64,15 @@ private:
 			void				_ApplyAccent(rgb_color accent);
 			void				_ApplySchedule(
 									const appearance_schedule& schedule);
-			void				_ApplyFallbackPalette();
+			void				_FinishThemeChange();
+			void				_ApplyThemeSettings(appearance_mode mode,
+									rgb_color accent,
+									const appearance_schedule& schedule);
+			uint8				_CurrentLocalHour() const;
+			bool				_ColorsMatchStandardPalette(
+									const BMessage& colors, bool dark,
+									rgb_color accent) const;
+			bool				_ConfirmPaletteReset();
 
 			void				_CreateItems();
 			void				_UpdatePreviews(const BMessage& colors);
@@ -108,6 +116,11 @@ private:
 			BMessage			fPrevColors;
 			BMessage			fDefaultColors;
 			BMessage			fCurrentColors;
+
+			rgb_color			fLastPickerColor;
+			bigtime_t			fLastPickerColorTime;
+			bool				fOpenedEffectiveDark;
+			bool				fOpenedStandardPalette;
 };
 
 
