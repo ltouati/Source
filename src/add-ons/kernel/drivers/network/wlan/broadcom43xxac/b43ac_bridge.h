@@ -399,6 +399,16 @@ static inline bool b43ac_chandef_changed(int old_freq, int old_bw, int old_cf1,
 	return old_freq != new_freq || old_bw != new_bw || old_cf1 != new_cf1;
 }
 
+static inline uint8_t b43ac_clamp_tx_bw_mhz(uint8_t requested_bw_mhz,
+		uint8_t chan_bw_mhz)
+{
+	uint8_t req = (requested_bw_mhz == 80U || requested_bw_mhz == 40U)
+		? requested_bw_mhz : 20U;
+	uint8_t chan = (chan_bw_mhz == 80U || chan_bw_mhz == 40U)
+		? chan_bw_mhz : 20U;
+	return (req <= chan) ? req : chan;
+}
+
 static inline bool b43ac_tx_hw_key_allowed(int8_t hw_key_idx, bool ptk_valid,
 		uint8_t gtk_valid_mask)
 {
