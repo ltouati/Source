@@ -580,8 +580,11 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 	if (RunMode() == B_OFFLINE
 		|| now < buffer->Header()->start_time + kMaxBufferLateness) {
 		renku_video_overlay_io overlayIo;
+		uint32_t reserved[8];
+		memcpy(reserved, buffer->Header()->u.raw_video._reserved_,
+			sizeof(reserved));
 		bool hasOverlay = renku_video_overlay_unpack_reserved(
-			buffer->Header()->u.raw_video._reserved_, &overlayIo) != 0;
+			reserved, &overlayIo) != 0;
 		bool skippedCpuCopy = hasOverlay
 			&& (overlayIo.out_flags
 				& RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY) != 0;
