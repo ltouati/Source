@@ -506,7 +506,9 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	            b43ac_core_tx_paused(sc->sc_core),
 	        is_raw, is_data_frame && (m->m_flags & M_EAPOL) == 0) ||
 	    (!is_raw && is_data_frame && (m->m_flags & M_EAPOL) == 0 &&
-	        b43ac_core_tx_busy(sc->sc_core))) {
+	        b43ac_core_tx_busy(sc->sc_core)) ||
+	    (allow_queue && !is_raw && !mbufq_empty(&sc->sc_txq))) {
+		bool kick_task;
 		if (!allow_queue || is_raw)
 			return ENOBUFS;
 		mtx_lock(&sc->sc_mtx);
@@ -515,7 +517,11 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 			return ENETDOWN;
 		}
 		err = (mbufq_enqueue(&sc->sc_txq, m) == 0) ? 0 : ENOBUFS;
+		kick_task = (err == 0 &&
+		    !__atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE));
 		mtx_unlock(&sc->sc_mtx);
+		if (kick_task)
+			taskqueue_enqueue(taskqueue_thread, &sc->sc_tx_task);
 		return err;
 	}
 
@@ -638,6 +644,7 @@ static void
 b43ac_tx_task_cb(void *arg, int pending)
 {
 	struct b43ac_softc *sc = (struct b43ac_softc *)arg;
+	struct ieee80211com *ic = &sc->sc_ic;
 	(void)pending;
 
 	for (;;) {
@@ -646,18 +653,21 @@ b43ac_tx_task_cb(void *arg, int pending)
 		bool running;
 		int err;
 
+		IEEE80211_TX_LOCK(ic);
 		mtx_lock(&sc->sc_mtx);
 		running = sc->sc_running && !sc->sc_detaching &&
 			sc->sc_core != NULL;
 		m = mbufq_dequeue(&sc->sc_txq);
 		if (m == NULL) {
 			mtx_unlock(&sc->sc_mtx);
+			IEEE80211_TX_UNLOCK(ic);
 			break;
 		}
 		mtx_unlock(&sc->sc_mtx);
 
 		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
 		if (!running) {
+			IEEE80211_TX_UNLOCK(ic);
 			m->m_pkthdr.rcvif = NULL;
 			if (ni != NULL)
 				ieee80211_free_node(ni);
@@ -671,15 +681,18 @@ b43ac_tx_task_cb(void *arg, int pending)
 			if (sc->sc_running && !sc->sc_detaching) {
 				mbufq_prepend(&sc->sc_txq, m);
 				mtx_unlock(&sc->sc_mtx);
+				IEEE80211_TX_UNLOCK(ic);
 				break;
 			}
 			mtx_unlock(&sc->sc_mtx);
+			IEEE80211_TX_UNLOCK(ic);
 			m->m_pkthdr.rcvif = NULL;
 			if (ni != NULL)
 				ieee80211_free_node(ni);
 			m_freem(m);
 			break;
 		}
+		IEEE80211_TX_UNLOCK(ic);
 		if (err != 0) {
 			m->m_pkthdr.rcvif = NULL;
 			if (ni != NULL) {
