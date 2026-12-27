@@ -127,10 +127,8 @@ nvmm_vlapic_timer_hook(struct timer *t)
 	if (!vlapic->dying && vlapic->present && vlapic->vcpu != NULL) {
 		uint32_t lvt = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER);
 		uint32_t mode = nvmm_vlapic_lvt_timer_mode(lvt);
-		if (mode != NVMM_VLAPIC_TIMER_MODE_PERIODIC) {
-			vlapic->timer_armed = false;
+		if (mode != NVMM_VLAPIC_TIMER_MODE_PERIODIC)
 			vlapic->timer_gen++;
-		}
 		if (mode == NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE)
 			vlapic->tsc_deadline = 0ULL;
 		if ((lvt & (1U << 16)) == 0) {
@@ -154,14 +152,12 @@ static void
 nvmm_vlapic_timer_reprogram(struct nvmm_vlapic *vlapic, bool stop_only)
 {
 	os_irq_state_t st;
-	bool was_armed = false;
 	bool should_arm = false;
 	bool periodic = false;
 	bigtime_t period_us = 0;
 	uint64_t gen;
 
 	os_spinlock_lock(&vlapic->lock, st);
-	was_armed = vlapic->timer_armed;
 	vlapic->timer_armed = false;
 	gen = ++vlapic->timer_gen;
 
@@ -190,8 +186,13 @@ nvmm_vlapic_timer_reprogram(struct nvmm_vlapic *vlapic, bool stop_only)
 	}
 	os_spinlock_unlock(&vlapic->lock, st);
 
-	if (was_armed)
-		cancel_timer(&vlapic->timer);
+	/*
+	 * Always cancel unconditionally before re-arming so any queued or
+	 * in-flight timer callback on another CPU finishes before add_timer()
+	 * mutates vlapic->timer. When unarmed, timer.cpu == 0xffff returns
+	 * immediately in O(1).
+	 */
+	cancel_timer(&vlapic->timer);
 
 	if (should_arm && !__atomic_load_n(&vlapic->dying, __ATOMIC_ACQUIRE)) {
 		uint32 flags = periodic ? B_PERIODIC_TIMER
@@ -224,6 +225,7 @@ nvmm_vlapic_create(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 	vlapic->timer_armed = false;
 	vlapic->vcpu = vcpu;
 	vlapic->timer.user_data = vlapic;
+	vlapic->timer.cpu = 0xffff;
 
 	/* Pre-calibrate host TSC frequency outside any VMEXIT hot path. */
 	(void)nvmm_vlapic_host_tsc_khz();
@@ -241,7 +243,6 @@ nvmm_vlapic_destroy(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 	struct nvmm_vlapic *vlapic;
 	os_irq_state_t irq_st;
 	os_irq_state_t lapic_st;
-	bool armed = false;
 
 	if (mach == NULL || vcpu == NULL)
 		return;
@@ -253,7 +254,6 @@ nvmm_vlapic_destroy(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 		os_spinlock_lock(&vlapic->lock, lapic_st);
 		vlapic->dying = true;
 		vlapic->present = false;
-		armed = vlapic->timer_armed;
 		vlapic->timer_armed = false;
 		vlapic->timer_gen++;
 		os_spinlock_unlock(&vlapic->lock, lapic_st);
@@ -265,8 +265,7 @@ nvmm_vlapic_destroy(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 
 	__atomic_store_n(&vlapic->dying, true, __ATOMIC_RELEASE);
 
-	if (armed)
-		cancel_timer(&vlapic->timer);
+	cancel_timer(&vlapic->timer);
 
 	os_spinlock_destroy(&vlapic->lock);
 	os_mem_free(vlapic, sizeof(*vlapic));
@@ -700,7 +699,6 @@ nvmm_vlapic_wrmsr_tsc_deadline(struct nvmm_cpu *vcpu, uint64_t val,
 {
 	struct nvmm_vlapic *vlapic;
 	os_irq_state_t st;
-	bool was_armed = false;
 	bool should_arm = false;
 	uint64_t delay_us = 0ULL;
 	uint64_t gen;
@@ -725,7 +723,6 @@ nvmm_vlapic_wrmsr_tsc_deadline(struct nvmm_cpu *vcpu, uint64_t val,
 		return;
 	}
 
-	was_armed = vlapic->timer_armed;
 	vlapic->timer_armed = false;
 	gen = ++vlapic->timer_gen;
 
@@ -749,8 +746,13 @@ nvmm_vlapic_wrmsr_tsc_deadline(struct nvmm_cpu *vcpu, uint64_t val,
 	}
 	os_spinlock_unlock(&vlapic->lock, st);
 
-	if (was_armed)
-		cancel_timer(&vlapic->timer);
+	/*
+	 * Always cancel unconditionally before re-arming so any queued or
+	 * in-flight timer callback on another CPU finishes before add_timer()
+	 * mutates vlapic->timer. When unarmed, timer.cpu == 0xffff returns
+	 * immediately in O(1).
+	 */
+	cancel_timer(&vlapic->timer);
 
 	if (should_arm && !__atomic_load_n(&vlapic->dying, __ATOMIC_ACQUIRE)) {
 		vlapic->timer.user_data = vlapic;
