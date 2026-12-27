@@ -69,6 +69,7 @@ DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
 	fFontSettingsLoadStatus(B_NO_INIT),
 	fAppearanceLock("desktop appearance settings"),
+	fNightShiftLock("desktop night shift settings"),
 	fShared(*shared)
 {
 	// if the on-disk settings are not complete, the defaults will be kept
@@ -686,8 +687,11 @@ DesktopSettingsPrivate::Save(uint32 mask)
 				settings.AddUInt8("auto dark end",
 					fAppearanceSchedule.dark_end_hour);
 			}
-			settings.AddBool("night shift enabled", fNightShiftEnabled);
-			settings.AddUInt32("night shift kelvin", fNightShiftKelvin);
+			{
+				BAutolock locker(fNightShiftLock);
+				settings.AddBool("night shift enabled", fNightShiftEnabled);
+				settings.AddUInt32("night shift kelvin", fNightShiftKelvin);
+			}
 
 			BFile file;
 			status = file.SetTo(path.Path(), B_CREATE_FILE | B_ERASE_FILE
@@ -1053,9 +1057,12 @@ DesktopSettingsPrivate::GetAppearanceSettings(appearance_mode* mode,
 void
 DesktopSettingsPrivate::SetNightShift(bool enabled, uint32 kelvin)
 {
-	fNightShiftEnabled = enabled;
-	if (color_night_shift_kelvin_valid(kelvin))
-		fNightShiftKelvin = kelvin;
+	{
+		BAutolock locker(fNightShiftLock);
+		fNightShiftEnabled = enabled;
+		if (color_night_shift_kelvin_valid(kelvin))
+			fNightShiftKelvin = kelvin;
+	}
 	Save(kAppearanceSettings);
 }
 
@@ -1063,6 +1070,7 @@ DesktopSettingsPrivate::SetNightShift(bool enabled, uint32 kelvin)
 void
 DesktopSettingsPrivate::GetNightShift(bool* enabled, uint32* kelvin) const
 {
+	BAutolock locker(fNightShiftLock);
 	if (enabled != NULL)
 		*enabled = fNightShiftEnabled;
 	if (kelvin != NULL)

@@ -3098,7 +3098,7 @@ Desktop::SetDisplaySuspended(bool suspended)
 					status = modeStatus;
 					break;
 				}
-				_ScreenChanged(screen);
+				_ScreenChanged(screen, true);
 			}
 		}
 
@@ -4420,39 +4420,62 @@ Desktop::SetAppearanceSettings(uint32 mask, appearance_mode mode,
 }
 
 
-void
-Desktop::_ApplyNightShiftLUT(bool enabled, uint32 kelvin)
+status_t
+Desktop::_ApplyNightShiftLUTLocked(::HWInterface* hw, bool enabled,
+	uint32 kelvin)
 {
-	::HWInterface* hw = fVirtualScreen.HWInterface();
 	if (hw == NULL)
-		return;
+		return B_NO_INIT;
 
-	AutoWriteLocker screenLocker(fScreenLock);
-	if (!enabled) {
-		hw->SetGammaLUT(NULL, NULL, NULL, 0);
-		return;
-	}
+	if (!enabled)
+		return hw->SetGammaLUT(NULL, NULL, NULL, 0);
 
 	uint16 red[256];
 	uint16 green[256];
 	uint16 blue[256];
-	if (color_build_temperature_lut_256(kelvin, red, green, blue))
-		hw->SetGammaLUT(red, green, blue, 256);
+	if (!color_build_temperature_lut_256(kelvin, red, green, blue))
+		return B_BAD_VALUE;
+	return hw->SetGammaLUT(red, green, blue, 256);
+}
+
+
+status_t
+Desktop::_ApplyNightShiftLUT(bool enabled, uint32 kelvin)
+{
+	AutoWriteLocker screenLocker(fScreenLock);
+	return _ApplyNightShiftLUTLocked(fVirtualScreen.HWInterface(), enabled,
+		kelvin);
 }
 
 
 status_t
 Desktop::SetNightShift(bool enabled, uint32 kelvin)
 {
-	if (!color_night_shift_kelvin_valid(kelvin))
+	if (kelvin != 0 && !color_night_shift_kelvin_valid(kelvin))
 		return B_BAD_VALUE;
+
+	bool curEnabled = false;
+	uint32 curKelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+	{
+		DesktopSettings settings(this);
+		settings.GetNightShift(&curEnabled, &curKelvin);
+	}
+
+	uint32 targetKelvin = kelvin != 0 ? kelvin : curKelvin;
+	if (!color_night_shift_kelvin_valid(targetKelvin))
+		targetKelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+
+	if (curEnabled == enabled && curKelvin == targetKelvin)
+		return B_OK;
+
+	status_t status = _ApplyNightShiftLUT(enabled, targetKelvin);
+	if (status != B_OK)
+		return status;
 
 	{
 		LockedDesktopSettings settings(this);
-		settings.SetNightShift(enabled, kelvin);
+		settings.SetNightShift(enabled, targetKelvin);
 	}
-
-	_ApplyNightShiftLUT(enabled, kelvin);
 	return B_OK;
 }
 
@@ -5328,9 +5351,24 @@ Desktop::DisplaysChanged(Screen* screen)
 
 
 void
-Desktop::_ScreenChanged(Screen* screen)
+Desktop::_ScreenChanged(Screen* screen, bool screenLocked)
 {
 	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
+
+	// Re-apply Night Shift LUT after display mode change or hotplug reset.
+	{
+		bool nightShift = false;
+		uint32 kelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+		fSettings->GetNightShift(&nightShift, &kelvin);
+		if (nightShift) {
+			if (screenLocked) {
+				_ApplyNightShiftLUTLocked(screen->HWInterface(), true, kelvin);
+			} else {
+				AutoWriteLocker screenLocker(fScreenLock);
+				_ApplyNightShiftLUTLocked(screen->HWInterface(), true, kelvin);
+			}
+		}
+	}
 
 	// the entire screen is dirty, because we're actually
 	// operating on an all new buffer in memory

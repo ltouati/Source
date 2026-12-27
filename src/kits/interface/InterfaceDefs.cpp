@@ -1562,7 +1562,7 @@ ui_night_shift_kelvin()
 status_t
 set_ui_night_shift(bool enabled, uint32 kelvin)
 {
-	if (!color_night_shift_kelvin_valid(kelvin))
+	if (kelvin != 0 && !color_night_shift_kelvin_valid(kelvin))
 		return B_BAD_VALUE;
 	if (be_app == NULL)
 		return B_NO_INIT;

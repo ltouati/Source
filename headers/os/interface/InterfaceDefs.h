@@ -545,7 +545,7 @@ status_t		set_ui_appearance_schedule(
 
 bool			ui_night_shift_enabled();
 uint32			ui_night_shift_kelvin();
-status_t		set_ui_night_shift(bool enabled, uint32 kelvin = 3800);
+status_t		set_ui_night_shift(bool enabled, uint32 kelvin = 0);
 
 /*!	Whether the user interface is dark: light text on a darker panel. An
 	application can use this to choose its icons and other artwork, like

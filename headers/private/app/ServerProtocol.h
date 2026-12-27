@@ -456,7 +456,6 @@ enum {
 enum {
 	AS_SET_3D_OVERLAY			= 'RS3o',
 };
-
 // RenkuOS: Night Shift display color temperature gamma LUT settings. Fixed
 // FourCC values outside the sequential range so older app_server builds reply
 // B_ERROR safely.

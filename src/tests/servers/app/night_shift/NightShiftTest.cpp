@@ -93,6 +93,8 @@ test_no_app_and_live_ipc(bool runLive)
 		"ui_night_shift_kelvin without BApplication returns default");
 	CHECK(set_ui_night_shift(true, 3800) == B_NO_INIT,
 		"set_ui_night_shift without BApplication returns B_NO_INIT");
+	CHECK(set_ui_night_shift(false) == B_NO_INIT,
+		"set_ui_night_shift(false) default kelvin=0 accepted before IPC");
 	CHECK(set_ui_night_shift(true, 1000) == B_BAD_VALUE,
 		"invalid low kelvin rejected before IPC");
 	CHECK(set_ui_night_shift(true, 9000) == B_BAD_VALUE,
@@ -114,8 +116,15 @@ test_no_app_and_live_ipc(bool runLive)
 	CHECK(ui_night_shift_enabled(), "live night shift enabled == true");
 	CHECK(ui_night_shift_kelvin() == 3400, "live night shift kelvin == 3400");
 
+	// Calling set_ui_night_shift(false) without explicit kelvin preserves 3400K
+	CHECK(set_ui_night_shift(false) == B_OK,
+		"live disable night shift with default kelvin succeeds");
+	CHECK(!ui_night_shift_enabled(), "live night shift enabled == false");
+	CHECK(ui_night_shift_kelvin() == 3400,
+		"live disable without kelvin preserves stored 3400K");
+
 	CHECK(set_ui_night_shift(false, 4200) == B_OK,
-		"live disable night shift succeeds");
+		"live disable night shift with explicit kelvin succeeds");
 	CHECK(!ui_night_shift_enabled(), "live night shift enabled == false");
 	CHECK(ui_night_shift_kelvin() == 4200,
 		"live kelvin persisted even while disabled");

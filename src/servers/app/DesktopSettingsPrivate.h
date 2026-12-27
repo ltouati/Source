@@ -178,6 +178,7 @@ private:
 			bool				fNightShiftEnabled;
 			uint32				fNightShiftKelvin;
 	mutable	BLocker				fAppearanceLock;
+	mutable	BLocker				fNightShiftLock;
 			BString				fControlLook;
 
 			server_read_only_memory& fShared;
