@@ -8,6 +8,7 @@
 
 #include <dlfcn.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <Application.h>
 #include <Bitmap.h>
@@ -18,14 +19,11 @@
 #include <Screen.h>
 #include <Window.h>
 #include <WindowScreen.h>
-#include <graphics/venus/venus_kms_wire.h>
 #include <graphics/venus/venus_video_overlay.h>
 
 #include "Settings.h"
 #include "SubtitleBitmap.h"
 
-
-namespace {
 
 typedef int32 (*renku_get_window_token_fn)(BWindow* window);
 typedef status_t (*renku_set_window_3d_overlay_fn)(int32 windowToken,
@@ -44,12 +42,16 @@ static pthread_once_t sRenkuOverlayApiOnce = PTHREAD_ONCE_INIT;
 static void
 init_renku_overlay_api()
 {
-	sRenkuOverlayApi.get_window_token
-		= reinterpret_cast<renku_get_window_token_fn>(
-			dlsym(RTLD_DEFAULT, "_renku_get_window_token"));
-	sRenkuOverlayApi.set_window_3d_overlay
-		= reinterpret_cast<renku_set_window_3d_overlay_fn>(
-			dlsym(RTLD_DEFAULT, "_renku_set_window_3d_overlay"));
+	void* getTokenSym = dlsym(RTLD_DEFAULT, "_renku_get_window_token");
+	void* setOverlaySym = dlsym(RTLD_DEFAULT, "_renku_set_window_3d_overlay");
+	if (getTokenSym != NULL) {
+		memcpy(&sRenkuOverlayApi.get_window_token, &getTokenSym,
+			sizeof(sRenkuOverlayApi.get_window_token));
+	}
+	if (setOverlaySym != NULL) {
+		memcpy(&sRenkuOverlayApi.set_window_3d_overlay, &setOverlaySym,
+			sizeof(sRenkuOverlayApi.set_window_3d_overlay));
+	}
 	sRenkuOverlayApi.ready = (sRenkuOverlayApi.get_window_token != NULL
 		&& sRenkuOverlayApi.set_window_3d_overlay != NULL);
 }
@@ -60,8 +62,6 @@ get_renku_overlay_api()
 	pthread_once(&sRenkuOverlayApiOnce, init_renku_overlay_api);
 	return sRenkuOverlayApi;
 }
-
-} // namespace
 
 
 enum {
@@ -302,7 +302,7 @@ VideoView::SetBitmap(const BBitmap* bitmap,
 			status_t st = api.set_window_3d_overlay(winToken,
 				overlayInfo->out_scanout_token, overlayInfo->out_src_width,
 				overlayInfo->out_src_height,
-				VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN,
+				RENKU_VIDEO_OVERLAY_FLAG_SCANOUT_TOKEN,
 				frameInWindow.left, frameInWindow.top,
 				frameInWindow.right, frameInWindow.bottom, &active);
 			if (st == B_OK && active) {
@@ -518,7 +518,7 @@ VideoView::SetVideoFrame(const BRect& frame)
 			bool active = false;
 			status_t st = api.set_window_3d_overlay(winToken, fLastModeBToken,
 				fLastModeBSrcWidth, fLastModeBSrcHeight,
-				VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN,
+				RENKU_VIDEO_OVERLAY_FLAG_SCANOUT_TOKEN,
 				frameInWindow.left, frameInWindow.top,
 				frameInWindow.right, frameInWindow.bottom, &active);
 			if (st != B_OK || !active) {

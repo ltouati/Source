@@ -124,18 +124,27 @@ private:
 			void* lib = dlopen("/boot/system/lib/libvenus_video_bridge.so",
 				RTLD_NOW | RTLD_LOCAL);
 			if (lib != NULL) {
-				sVTable.create = reinterpret_cast<create_fn>(dlsym(lib,
-					"renku_venus_video_create"));
-				sVTable.destroy = reinterpret_cast<destroy_fn>(dlsym(lib,
-					"renku_venus_video_destroy"));
-				sVTable.decode = reinterpret_cast<decode_fn>(dlsym(lib,
-					"renku_venus_video_decode"));
-				sVTable.flush = reinterpret_cast<flush_fn>(dlsym(lib,
-					"renku_venus_video_flush"));
-				sVTable.reset = reinterpret_cast<reset_fn>(dlsym(lib,
-					"renku_venus_video_reset"));
-				sVTable.driver_name = reinterpret_cast<driver_name_fn>(
-					dlsym(lib, "renku_venus_video_driver_name"));
+				void* sym;
+				sym = dlsym(lib, "renku_venus_video_create");
+				if (sym != NULL)
+					memcpy(&sVTable.create, &sym, sizeof(sVTable.create));
+				sym = dlsym(lib, "renku_venus_video_destroy");
+				if (sym != NULL)
+					memcpy(&sVTable.destroy, &sym, sizeof(sVTable.destroy));
+				sym = dlsym(lib, "renku_venus_video_decode");
+				if (sym != NULL)
+					memcpy(&sVTable.decode, &sym, sizeof(sVTable.decode));
+				sym = dlsym(lib, "renku_venus_video_flush");
+				if (sym != NULL)
+					memcpy(&sVTable.flush, &sym, sizeof(sVTable.flush));
+				sym = dlsym(lib, "renku_venus_video_reset");
+				if (sym != NULL)
+					memcpy(&sVTable.reset, &sym, sizeof(sVTable.reset));
+				sym = dlsym(lib, "renku_venus_video_driver_name");
+				if (sym != NULL) {
+					memcpy(&sVTable.driver_name, &sym,
+						sizeof(sVTable.driver_name));
+				}
 				if (sVTable.create != NULL && sVTable.destroy != NULL
 					&& sVTable.decode != NULL && sVTable.flush != NULL
 					&& sVTable.reset != NULL) {

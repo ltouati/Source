@@ -771,13 +771,9 @@ VideoProducer::_FrameGeneratorThread()
 					err = fSupplier->FillBuffer(playlistFrame,
 						buffer->Data(), fConnectedFormat, forceSendingBuffer,
 						wasCached, &overlayIo);
-					uint32_t reserved[8];
-					memcpy(reserved, h->u.raw_video._reserved_,
-						sizeof(reserved));
-					renku_video_overlay_pack_reserved(reserved,
+					renku_video_overlay_pack_reserved(
+						h->u.raw_video._reserved_,
 						(err == B_OK && !wasCached) ? &overlayIo : NULL);
-					memcpy(h->u.raw_video._reserved_, reserved,
-						sizeof(reserved));
 					if (err == B_TIMED_OUT) {
 						// Don't send the buffer if there was insufficient
 						// time for rendering, this will leave the last

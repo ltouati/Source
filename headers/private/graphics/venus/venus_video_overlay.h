@@ -14,8 +14,18 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef __HAIKU__
+#include <SupportDefs.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#ifdef __HAIKU__
+typedef uint32 renku_overlay_u32_t;
+#else
+typedef uint32_t renku_overlay_u32_t;
 #endif
 
 #define RENKU_VIDEO_OVERLAY_MAGIC			0x52564F31U /* 'RVO1' */
@@ -26,6 +36,9 @@ extern "C" {
 
 /* Decoder -> Caller result flags */
 #define RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY	(1U << 0)
+
+/* Window 3D overlay flag matching VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN */
+#define RENKU_VIDEO_OVERLAY_FLAG_SCANOUT_TOKEN	(1U << 2)
 
 struct renku_video_overlay_io {
 	uint32_t magic;				/* Must equal RENKU_VIDEO_OVERLAY_MAGIC */
@@ -48,18 +61,18 @@ typedef char renku_video_overlay_io_size_check[
 #endif
 
 static inline void
-renku_video_overlay_pack_reserved(uint32_t reserved[8],
+renku_video_overlay_pack_reserved(renku_overlay_u32_t reserved[8],
 	const struct renku_video_overlay_io* io)
 {
 	if (reserved == NULL)
 		return;
 	if (io != NULL && io->magic == RENKU_VIDEO_OVERLAY_MAGIC
 		&& io->out_scanout_token != 0) {
-		reserved[0] = RENKU_VIDEO_OVERLAY_MAGIC;
-		reserved[1] = io->out_scanout_token;
-		reserved[2] = io->out_src_width;
-		reserved[3] = io->out_src_height;
-		reserved[4] = io->out_flags;
+		reserved[0] = (renku_overlay_u32_t)RENKU_VIDEO_OVERLAY_MAGIC;
+		reserved[1] = (renku_overlay_u32_t)io->out_scanout_token;
+		reserved[2] = (renku_overlay_u32_t)io->out_src_width;
+		reserved[3] = (renku_overlay_u32_t)io->out_src_height;
+		reserved[4] = (renku_overlay_u32_t)io->out_flags;
 	} else {
 		reserved[0] = 0;
 		reserved[1] = 0;
@@ -70,19 +83,21 @@ renku_video_overlay_pack_reserved(uint32_t reserved[8],
 }
 
 static inline int
-renku_video_overlay_unpack_reserved(const uint32_t reserved[8],
+renku_video_overlay_unpack_reserved(const renku_overlay_u32_t reserved[8],
 	struct renku_video_overlay_io* out_io)
 {
 	if (reserved == NULL || out_io == NULL)
 		return 0;
-	if (reserved[0] != RENKU_VIDEO_OVERLAY_MAGIC || reserved[1] == 0)
+	if ((uint32_t)reserved[0] != RENKU_VIDEO_OVERLAY_MAGIC
+		|| reserved[1] == 0) {
 		return 0;
+	}
 	memset(out_io, 0, sizeof(*out_io));
 	out_io->magic = RENKU_VIDEO_OVERLAY_MAGIC;
-	out_io->out_scanout_token = reserved[1];
-	out_io->out_src_width = reserved[2];
-	out_io->out_src_height = reserved[3];
-	out_io->out_flags = reserved[4];
+	out_io->out_scanout_token = (uint32_t)reserved[1];
+	out_io->out_src_width = (uint32_t)reserved[2];
+	out_io->out_src_height = (uint32_t)reserved[3];
+	out_io->out_flags = (uint32_t)reserved[4];
 	return 1;
 }
 
