@@ -30,6 +30,10 @@
 #include "nvmm_internal.h"
 #include "nvmm_ioctl.h"
 #include "nvmm_irqchip.h"
+#include "nvmm_pt.h"
+#ifdef __HAIKU__
+#include <unistd.h>
+#endif
 
 static struct nvmm_machine machines[NVMM_MAX_MACHINES];
 volatile unsigned int nvmm_nmachines __cacheline_aligned;
@@ -46,11 +50,44 @@ struct nvmm_owner nvmm_root_owner;
 
 /* -------------------------------------------------------------------------- */
 
+static void
+nvmm_machine_wlock(struct nvmm_machine *mach)
+{
+#ifdef __HAIKU__
+	size_t i;
+
+	__atomic_add_fetch(&mach->wlock_waiters, 1, __ATOMIC_SEQ_CST);
+	/*
+	 * Wake any vCPU parked in haiku_vcpu_wait_hlt() so it drops its
+	 * read lock on mach->lock instead of blocking this writer.
+	 */
+	for (i = 0; i < NVMM_MAX_VCPUS; i++) {
+		if (__atomic_load_n(&mach->cpus[i].hlt_waiting,
+		    __ATOMIC_SEQ_CST) != 0) {
+			haiku_vcpu_wake_hlt(&mach->cpus[i]);
+		}
+	}
+#endif
+	os_rwl_wlock(&mach->lock);
+#ifdef __HAIKU__
+	__atomic_sub_fetch(&mach->wlock_waiters, 1, __ATOMIC_SEQ_CST);
+#endif
+}
+
 static int
 nvmm_machine_alloc(struct nvmm_owner *owner, struct nvmm_machine **ret)
 {
 	struct nvmm_machine *mach;
 	size_t i;
+	unsigned int owned = 0;
+
+	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
+		if (__atomic_load_n(&machines[i].present, __ATOMIC_ACQUIRE) &&
+		    __atomic_load_n(&machines[i].owner, __ATOMIC_ACQUIRE) == owner)
+			owned++;
+	}
+	if (owned >= 32U)
+		return ENOBUFS;
 
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		mach = &machines[i];
@@ -86,8 +123,8 @@ nvmm_machine_free(struct nvmm_machine *mach)
 }
 
 static int
-nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
-    struct nvmm_machine **ret, bool writer)
+nvmm_machine_get_internal(struct nvmm_owner *owner, nvmm_machid_t machid,
+    struct nvmm_machine **ret, bool writer, bool allow_quarantined)
 {
 	struct nvmm_machine *mach;
 
@@ -102,7 +139,7 @@ nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
 		if (__atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner &&
 		    owner != &nvmm_root_owner)
 			return EPERM;
-		os_rwl_wlock(&mach->lock);
+		nvmm_machine_wlock(mach);
 	} else {
 		os_rwl_rlock(&mach->lock);
 	}
@@ -114,9 +151,20 @@ nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
 		os_rwl_unlock(&mach->lock);
 		return EPERM;
 	}
+	if (!allow_quarantined && nvmm_pt_machine_is_quarantined(mach)) {
+		os_rwl_unlock(&mach->lock);
+		return EIO;
+	}
 	*ret = mach;
 
 	return 0;
+}
+
+static int
+nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
+    struct nvmm_machine **ret, bool writer)
+{
+	return nvmm_machine_get_internal(owner, machid, ret, writer, false);
 }
 
 static void
@@ -148,6 +196,15 @@ nvmm_vcpu_alloc(struct nvmm_machine *mach, nvmm_cpuid_t cpuid,
 	vcpu->mach = mach;
 	vcpu->comm = NULL;
 	vcpu->hcpu_last = -1;
+#ifdef __HAIKU__
+	vcpu->hlt_waiting = 0;
+	vcpu->hlt_sem = create_sem(0, "nvmm vcpu hlt");
+	if (vcpu->hlt_sem < 0) {
+		vcpu->present = false;
+		os_mtx_unlock(&vcpu->lock);
+		return ENOMEM;
+	}
+#endif
 	*ret = vcpu;
 	return 0;
 }
@@ -157,6 +214,14 @@ nvmm_vcpu_free(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 {
 	OS_ASSERT_MTX_OWNED(&vcpu->lock);
 	vcpu->present = false;
+#ifdef __HAIKU__
+	{
+		sem_id sem = __atomic_exchange_n(&vcpu->hlt_sem, -1, __ATOMIC_ACQ_REL);
+		if (sem >= 0)
+			delete_sem(sem);
+		__atomic_store_n(&vcpu->hlt_waiting, 0, __ATOMIC_RELEASE);
+	}
+#endif
 	if (vcpu->comm != NULL) {
 		os_vmobj_unmap(os_kernel_map, (vaddr_t)vcpu->comm,
 		    (vaddr_t)vcpu->comm + NVMM_COMM_PAGE_SIZE, true);
@@ -264,6 +329,7 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	error = (*nvmm_impl->machine_create)(mach);
 	if (error != 0)
 		goto fail_impl;
+	nvmm_pt_machine_init(mach);
 
 	args->machid = mach->machid;
 	nvmm_machine_put(mach);
@@ -292,12 +358,26 @@ fail_vm:
 	return error;
 }
 
-static void
+static int
 nvmm_do_machine_destroy(struct nvmm_machine *mach)
 {
 	struct nvmm_cpu *vcpu;
 	int error;
 	size_t i;
+
+	/*
+	 * Quiesce passthrough PCI devices, hardware MSI ISRs, and IOMMU domain
+	 * FIRST so no real hardware can DMA or fire ISRs during teardown.
+	 */
+	error = nvmm_pt_machine_destroy(mach);
+	if (error != 0) {
+		if (mach->vpit != NULL) {
+			nvmm_vpit_destroy(mach->vpit);
+			mach->vpit = NULL;
+		}
+		__atomic_store_n(&mach->owner, NULL, __ATOMIC_RELEASE);
+		return error;
+	}
 
 	/*
 	 * Stop timer-driven IRQ sources FIRST so no asynchronous timer or
@@ -347,6 +427,7 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 	}
 
 	nvmm_machine_free(mach);
+	return 0;
 }
 
 static int
@@ -356,15 +437,15 @@ nvmm_machine_destroy(struct nvmm_owner *owner,
 	struct nvmm_machine *mach;
 	int error;
 
-	error = nvmm_machine_get(owner, args->machid, &mach, true);
+	error = nvmm_machine_get_internal(owner, args->machid, &mach, true, true);
 	if (error)
 		return error;
 
-	nvmm_do_machine_destroy(mach);
+	error = nvmm_do_machine_destroy(mach);
 
 	nvmm_machine_put(mach);
 
-	return 0;
+	return error;
 }
 
 static int
@@ -644,6 +725,13 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			exit->reason = NVMM_VCPU_EXIT_NONE;
 			return EINTR;
 		}
+#ifdef __HAIKU__
+		if (__predict_false(__atomic_load_n(&mach->wlock_waiters,
+		    __ATOMIC_ACQUIRE) > 0)) {
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return 0;
+		}
+#endif
 
 		/* Run the VCPU. */
 		ret = (*nvmm_impl->vcpu_run)(mach, vcpu, exit);
@@ -938,6 +1026,11 @@ nvmm_hva_unmap(struct nvmm_owner *owner, struct nvmm_ioc_hva_unmap *args)
 	if (error)
 		return error;
 
+	if (nvmm_pt_hva_is_pinned(mach, args->hva, args->size)) {
+		nvmm_machine_put(mach);
+		return EBUSY;
+	}
+
 	error = nvmm_hmapping_unmap(mach, args->hva, args->size);
 
 	nvmm_machine_put(mach);
@@ -996,6 +1089,12 @@ nvmm_gpa_map(struct nvmm_owner *owner, struct nvmm_ioc_gpa_map *args)
 		goto out;
 	}
 
+	if (nvmm_pt_gpa_is_pinned(mach, gpa, args->size) ||
+	    nvmm_pt_gpa_is_mmio(mach, gpa, args->size)) {
+		error = EBUSY;
+		goto out;
+	}
+
 	vmobj = nvmm_hmapping_getvmobj(mach, args->hva, args->size, &off);
 	if (vmobj == NULL) {
 		error = EINVAL;
@@ -1050,6 +1149,12 @@ nvmm_gpa_unmap(struct nvmm_owner *owner, struct nvmm_ioc_gpa_unmap *args)
 		goto out;
 	}
 
+	if (nvmm_pt_gpa_is_pinned(mach, gpa, args->size) ||
+	    nvmm_pt_gpa_is_mmio(mach, gpa, args->size)) {
+		error = EBUSY;
+		goto out;
+	}
+
 	/* Unmap the memory from the machine. */
 	vmmap = os_vmspace_get_vmmap(mach->vm);
 	os_vmobj_unmap(vmmap, gpa, gpa + args->size, false);
@@ -1095,11 +1200,18 @@ nvmm_init(void)
 
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		machines[i].machid = i;
+#ifdef __HAIKU__
+		machines[i].wlock_waiters = 0;
+#endif
 		os_rwl_init(&machines[i].lock);
 		os_spinlock_init(&machines[i].irq_lock);
 		for (n = 0; n < NVMM_MAX_VCPUS; n++) {
 			machines[i].cpus[n].present = false;
 			machines[i].cpus[n].cpuid = n;
+#ifdef __HAIKU__
+			machines[i].cpus[n].hlt_sem = -1;
+			machines[i].cpus[n].hlt_waiting = 0;
+#endif
 			os_mtx_init(&machines[i].cpus[n].lock);
 		}
 	}
@@ -1141,9 +1253,20 @@ nvmm_vcpu_kick_hcpu(int hcpu)
 }
 
 void
+nvmm_vcpu_wake_hlt(struct nvmm_cpu *vcpu)
+{
+#ifdef __HAIKU__
+	haiku_vcpu_wake_hlt(vcpu);
+#else
+	(void)vcpu;
+#endif
+}
+
+void
 nvmm_vcpu_kick(struct nvmm_cpu *vcpu)
 {
 	int hcpu = __atomic_load_n(&vcpu->hcpu_last, __ATOMIC_ACQUIRE);
+	nvmm_vcpu_wake_hlt(vcpu);
 	nvmm_vcpu_kick_hcpu(hcpu);
 }
 
@@ -1252,6 +1375,80 @@ nvmm_vlapic_msi_ioctl(struct nvmm_owner *owner,
 	return error;
 }
 
+static int
+nvmm_iommu_info_ioctl(struct nvmm_ioc_iommu_info *args)
+{
+#ifdef __HAIKU__
+	if (!haiku_is_privileged())
+		return EPERM;
+#endif
+	nvmm_vtd_get_info(args);
+	return 0;
+}
+
+static int
+nvmm_pt_dispatch_mach(struct nvmm_owner *owner, nvmm_machid_t machid,
+    unsigned long cmd, void *data)
+{
+	struct nvmm_machine *mach;
+	int error;
+
+#ifdef __HAIKU__
+	if (!haiku_is_privileged())
+		return EPERM;
+#endif
+
+	/* Operations that can quarantine a VM must run with all vCPUs out. */
+	bool writer = cmd == NVMM_IOC_PCI_ATTACH || cmd == NVMM_IOC_PCI_DETACH
+	    || cmd == NVMM_IOC_PCI_MSI_UNMAP || cmd == NVMM_IOC_IOMMU_MAP
+	    || cmd == NVMM_IOC_IOMMU_UNMAP;
+	error = nvmm_machine_get(owner, machid, &mach, writer);
+	if (error)
+		return error;
+
+	switch (cmd) {
+	case NVMM_IOC_PCI_ATTACH:
+		error = nvmm_pt_pci_attach(mach, data);
+		break;
+	case NVMM_IOC_PCI_DETACH:
+		error = nvmm_pt_pci_detach(mach, data);
+		break;
+	case NVMM_IOC_PCI_CONFIG:
+		error = nvmm_pt_pci_config(mach, data);
+		break;
+	case NVMM_IOC_PCI_RESET:
+		error = nvmm_pt_pci_reset(mach, data);
+		break;
+	case NVMM_IOC_PCI_MSI_MAP:
+		error = nvmm_pt_pci_msi_map(mach, data);
+		break;
+	case NVMM_IOC_PCI_MSI_UNMAP:
+		error = nvmm_pt_pci_msi_unmap(mach, data);
+		break;
+	case NVMM_IOC_GPA_MAP_MMIO:
+		error = nvmm_pt_gpa_map_mmio(mach, data);
+		break;
+	case NVMM_IOC_GPA_UNMAP_MMIO:
+		error = nvmm_pt_gpa_unmap_mmio(mach, data);
+		break;
+	case NVMM_IOC_IOMMU_MAP:
+		error = nvmm_pt_iommu_map(mach, data);
+		break;
+	case NVMM_IOC_IOMMU_UNMAP:
+		error = nvmm_pt_iommu_unmap(mach, data);
+		break;
+	case NVMM_IOC_PCI_KDL_FB:
+		error = nvmm_pt_pci_kdl_fb(mach, data);
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+
+	nvmm_machine_put(mach);
+	return error;
+}
+
 /* -------------------------------------------------------------------------- */
 
 int
@@ -1304,6 +1501,50 @@ nvmm_ioctl(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		return nvmm_pic_set_irq(owner, data);
 	case NVMM_IOC_VLAPIC_MSI:
 		return nvmm_vlapic_msi_ioctl(owner, data);
+	case NVMM_IOC_IOMMU_INFO:
+		return nvmm_iommu_info_ioctl(data);
+	case NVMM_IOC_IOMMU_CAPABILITY:
+		*(uint32_t *)data = nvmm_vtd_get_kind();
+		return 0;
+	case NVMM_IOC_PCI_CHECK:
+#ifdef __HAIKU__
+		if (!haiku_is_privileged())
+			return EPERM;
+#endif
+		return nvmm_pt_pci_check(data);
+	case NVMM_IOC_PCI_ATTACH:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_pci_attach *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_DETACH:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_pci_detach *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_CONFIG:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_pci_config *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_RESET:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_pci_reset *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_MSI_MAP:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_pci_msi_map *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_MSI_UNMAP:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_pci_msi_unmap *)data)->machid, cmd, data);
+	case NVMM_IOC_GPA_MAP_MMIO:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_gpa_map_mmio *)data)->machid, cmd, data);
+	case NVMM_IOC_GPA_UNMAP_MMIO:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_gpa_unmap_mmio *)data)->machid, cmd, data);
+	case NVMM_IOC_IOMMU_MAP:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_iommu_map *)data)->machid, cmd, data);
+	case NVMM_IOC_IOMMU_UNMAP:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_iommu_unmap *)data)->machid, cmd, data);
+	case NVMM_IOC_PCI_KDL_FB:
+		return nvmm_pt_dispatch_mach(owner,
+		    ((struct nvmm_ioc_pci_kdl_fb *)data)->machid, cmd, data);
 	default:
 		return EINVAL;
 	}
@@ -1324,7 +1565,7 @@ nvmm_kill_machines(struct nvmm_owner *owner)
 		    __atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner)
 			continue;
 
-		os_rwl_wlock(&mach->lock);
+		nvmm_machine_wlock(mach);
 
 		if (!mach->present || mach->owner != owner) {
 			os_rwl_unlock(&mach->lock);
@@ -1335,4 +1576,26 @@ nvmm_kill_machines(struct nvmm_owner *owner)
 
 		os_rwl_unlock(&mach->lock);
 	}
+}
+
+void
+nvmm_shutdown_quiesce(void)
+{
+#ifdef __HAIKU__
+	size_t i;
+
+	nvmm_pt_begin_shutdown();
+
+	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
+		struct nvmm_machine *mach = &machines[i];
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE)
+		    || rw_lock_read_lock_with_timeout(&mach->lock,
+		        B_RELATIVE_TIMEOUT, 200000) != B_OK) {
+			continue;
+		}
+		if (mach->present)
+			nvmm_pt_machine_quiesce(mach);
+		rw_lock_read_unlock(&mach->lock);
+	}
+#endif
 }

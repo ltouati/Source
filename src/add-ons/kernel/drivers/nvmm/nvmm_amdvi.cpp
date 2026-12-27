@@ -208,7 +208,7 @@ amdvi_pool_pa_to_va(void *ctx, uint64_t pa)
 
 
 static void
-amdvi_clflush_range(void *va, size_t len)
+amdvi_clflush_range(const void *va, size_t len)
 {
 	uintptr_t start = (uintptr_t)va & ~63ULL;
 	uintptr_t end = (uintptr_t)va + len;
