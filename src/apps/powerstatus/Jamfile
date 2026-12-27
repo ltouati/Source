@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src apps powerstatus ;
 
-UsePrivateHeaders interface shared ;
+UsePrivateHeaders graphics interface shared ;
 UsePrivateSystemHeaders ;
 
 Application PowerStatus :
