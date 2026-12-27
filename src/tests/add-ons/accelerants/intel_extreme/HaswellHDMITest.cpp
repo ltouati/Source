@@ -7,6 +7,7 @@
 
 
 #include "HaswellHDMI.h"
+#include "haswell_hpd.h"
 #include "intel_extreme.h"
 
 #include <Accelerant.h>
@@ -391,13 +392,22 @@ test_edp_panel_fitter_input_routing()
 		&& reg_slot(mmio, INTEL_DISPLAY_A_PIPE_SIZE) == 0x077f0437u
 		&& reg_slot(mmio, kPfCtlA)
 			== ((uint32)PANEL_FITTER_ENABLED | HSW_PF_FILTER_MED_3x3)
-		&& reg_slot(mmio, kPfWinPosA) == 0
-		&& reg_slot(mmio, kPfWinSzA) == 0x0b400708u
+		&& reg_slot(mmio, kPfWinPosA) == 0x0000005au
+		&& reg_slot(mmio, kPfWinSzA) == 0x0b400654u
 		&& reg_slot(mmio, PIPE_DDI_FUNC_CTL_EDP) == 0x82014006u
 		&& (reg_slot(mmio, DDI_SKL_TRANS_CONF_EDP)
 			& (uint32)INTEL_PIPE_ENABLED) != 0
 		&& (reg_slot(mmio, INTEL_DISPLAY_A_CONTROL)
 			& (uint32)DISPLAY_CONTROL_ENABLED) != 0);
+
+	// Aspect-preserving window geometry (16:9 letterbox, 16:10 full, 4:3 pillarbox)
+	uint32 wx = 0, wy = 0, ww = 0, wh = 0;
+	hsw_panel_fitter_window(2560, 1440, 2880, 1800, &wx, &wy, &ww, &wh);
+	CHECK(wx == 0 && wy == 90 && ww == 2880 && wh == 1620);
+	hsw_panel_fitter_window(1440, 900, 2880, 1800, &wx, &wy, &ww, &wh);
+	CHECK(wx == 0 && wy == 0 && ww == 2880 && wh == 1800);
+	hsw_panel_fitter_window(1024, 768, 2880, 1800, &wx, &wy, &ww, &wh);
+	CHECK(wx == 240 && wy == 0 && ww == 2400 && wh == 1800);
 
 	int wPlaneOff = find_write(mmio, INTEL_DISPLAY_A_CONTROL,
 		(uint32)DISPLAY_CONTROL_ENABLED, 0);
@@ -543,135 +553,211 @@ test_hdmi_hpd_live_detection()
 }
 
 
-struct mock_hotplug_probe {
-	bool	edidOk;
-	bool	canLight;
-	bool	biosLit;
-	int		edidProbeCount;
-	int		failEdidCount;
-};
-
-
-static bool
-mock_probe_edid_and_can_light(void* ctx, bool* _edidOk)
+static uint32
+mock_hpd_read32(void* ctx, uint32 reg)
 {
-	mock_hotplug_probe* probe = (mock_hotplug_probe*)ctx;
-	probe->edidProbeCount++;
-	bool ok = probe->edidOk;
-	if (probe->failEdidCount > 0) {
-		probe->failEdidCount--;
-		ok = false;
-	}
-	if (_edidOk != NULL)
-		*_edidOk = ok;
-	return ok && probe->canLight;
+	return mock_read32(ctx, (addr_t)reg);
 }
-
-
-static bool
-mock_has_enabled_transcoder(void* ctx)
-{
-	return ((mock_hotplug_probe*)ctx)->biosLit;
-}
-
 
 static void
-init_mock_hotplug(hsw_hotplug_state& st, mock_hotplug_probe& probe,
-	hsw_hotplug_probe_ops& ops)
+mock_hpd_write32(void* ctx, uint32 reg, uint32 value)
 {
-	memset(&st, 0, sizeof(st));
-	st.lastHpd = -1;
-	memset(&probe, 0, sizeof(probe));
-	probe.edidOk = true;
-	probe.canLight = true;
-	ops.read_edid_and_can_light = mock_probe_edid_and_can_light;
-	ops.has_enabled_transcoder = mock_has_enabled_transcoder;
-	ops.ctx = &probe;
+	mock_write32(ctx, (addr_t)reg, value);
 }
-
 
 static void
-test_hdmi_hotplug_state_machine()
+test_hpd_irq_enable_handle_disable()
 {
-	hsw_hotplug_state st;
-	mock_hotplug_probe probe;
-	hsw_hotplug_probe_ops ops;
-	hsw_hotplug_result res;
+	mock_mmio mmio;
+	hsw_mmio_ops dummyOps;
+	init_mock_mmio(mmio, dummyOps);
 
-	// 1. Readable EDID + broken HPD (always low) next to an internal panel:
-	// first probe is UNKNOWN (connects via EDID with sawHpdHigh=false);
-	// subsequent HPD DISCONNECTED polls must NOT drop or tear it down.
-	init_mock_hotplug(st, probe, ops);
-	hsw_hotplug_step(&st, HSW_HPD_UNKNOWN, true, false, false, &ops, &res);
-	CHECK(st.valid && st.connected && !st.sawHpdHigh && res.changed
-		&& !res.clearCachedEdid && !res.teardownHardware);
-	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, true, true, &ops, &res);
-	CHECK(st.connected && !res.changed && !res.teardownHardware);
+	hsw_hpd_reg_ops ops;
+	ops.read32 = mock_hpd_read32;
+	ops.write32 = mock_hpd_write32;
+	ops.ctx = &mmio;
 
-	// 2. Last connected display protection: sole HDMI monitor turned off /
-	// standby drops HPD after previously asserting HPD high; neither query nor
-	// mode-set may disconnect or tear down the last display.
-	init_mock_hotplug(st, probe, ops);
-	hsw_hotplug_step(&st, HSW_HPD_UNKNOWN, false, false, false, &ops, &res);
-	CHECK(st.connected);
-	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, false, false, true, &ops, &res);
-	CHECK(st.connected && st.sawHpdHigh && !res.changed);
-	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, false, false, true, &ops, &res);
-	CHECK(st.connected && !res.changed && !res.teardownHardware);
-	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, false, true, true, &ops, &res);
-	CHECK(st.connected && !res.changed && !res.teardownHardware);
+	// Verify Haswell/IVB DE_PCH_EVENT_IVB is bit 28 (bit 27 is CPU DP A HPD)
+	CHECK(HSW_DE_PCH_EVENT_BIT == (1u << 28));
 
-	// 3. Unplug next to another connected display: PROPOSE_DISPLAY_MODE
-	// (allowTeardown=false) marks disconnected without touching hardware;
-	// SET_DISPLAY_MODE (allowTeardown=true) triggers hardware teardown once.
-	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, false, true, &ops, &res);
-	CHECK(!st.connected && st.needsTeardown && res.changed && res.clearCachedEdid
-		&& !res.teardownHardware);
-	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, true, true, &ops, &res);
-	CHECK(!st.connected && !st.needsTeardown && !res.changed
-		&& res.teardownHardware);
-	// Second allowTeardown call does not double-teardown.
-	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, true, false, &ops, &res);
-	CHECK(!res.teardownHardware);
+	// Enable: enables B/C/D in SHOTPLUG_CTL, clears stale SDEIIR, sets SDEIER/SDEIMR
+	reg_slot(mmio, HSW_SHOTPLUG_CTL_DDI_REG) = 0x00020000u;
+	hsw_hpd_irq_enable(&ops);
+	CHECK((reg_slot(mmio, HSW_SHOTPLUG_CTL_DDI_REG) & HSW_SHOTPLUG_CTL_ENABLE_MASK)
+		== HSW_SHOTPLUG_CTL_ENABLE_MASK);
+	CHECK(reg_slot(mmio, HSW_SDE_IER_REG) == HSW_SDE_HOTPLUG_MASK);
+	CHECK(reg_slot(mmio, HSW_SDE_IMR_REG) == ~HSW_SDE_HOTPLUG_MASK);
 
-	// 4. Standby/replug between query and mode-set: HPD returns CONNECTED
-	// before SET_DISPLAY_MODE clears needsTeardown without tearing down pipe.
-	init_mock_hotplug(st, probe, ops);
-	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, true, &ops, &res);
-	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, false, true, &ops, &res);
-	CHECK(!st.connected && st.needsTeardown);
-	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, true, &ops, &res);
-	CHECK(st.connected && !st.needsTeardown && res.changed
-		&& !res.clearCachedEdid && !res.teardownHardware);
+	// Handle hotplug IRQ on DDI D (bit 23): must W1C SHOTPLUG_CTL, SDEIIR, DEIIR[27] in order
+	mmio.writeCount = 0;
+	reg_slot(mmio, HSW_SHOTPLUG_CTL_DDI_REG) = HSW_SHOTPLUG_CTL_ENABLE_MASK | 0x00020000u;
+	reg_slot(mmio, HSW_SDE_IIR_REG) = (1u << 23);
+	reg_slot(mmio, HSW_DE_IIR_REG) = HSW_DE_PCH_EVENT_BIT | (1u << 0);
+	CHECK(hsw_hpd_irq_handle(&ops) == true);
 
-	// 5. EDID retry on hot-plug (up to HSW_HOTPLUG_EDID_RETRIES attempts),
-	// then stops polling until cable is unplugged.
-	init_mock_hotplug(st, probe, ops);
-	probe.failEdidCount = 2;
-	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, false, &ops, &res);
-	CHECK(!st.connected && probe.edidProbeCount == 1);
-	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, false, &ops, &res);
-	CHECK(!st.connected && probe.edidProbeCount == 2);
-	hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, false, &ops, &res);
-	CHECK(st.connected && res.changed && probe.edidProbeCount == 3);
+	int idxCtl = find_write(mmio, HSW_SHOTPLUG_CTL_DDI_REG, 0);
+	int idxSde = find_write(mmio, HSW_SDE_IIR_REG, 0);
+	int idxDe = find_write(mmio, HSW_DE_IIR_REG, 0);
+	CHECK(idxCtl >= 0 && idxSde > idxCtl && idxDe > idxSde);
+	// DEIIR write must ONLY clear bit 27, never Pipe A vblank (bit 0)
+	CHECK(idxDe >= 0 && mmio.writeLog[idxDe].value == HSW_DE_PCH_EVENT_BIT);
+	CHECK(idxSde >= 0 && mmio.writeLog[idxSde].value == (1u << 23));
+	CHECK(idxCtl >= 0 && mmio.writeLog[idxCtl].value
+		== (HSW_SHOTPLUG_CTL_ENABLE_MASK | 0x00020000u));
 
-	init_mock_hotplug(st, probe, ops);
-	probe.edidOk = false;
-	for (int i = 0; i < 6; i++)
-		hsw_hotplug_step(&st, HSW_HPD_CONNECTED, true, false, false, &ops, &res);
-	CHECK(!st.connected && probe.edidProbeCount == (int)HSW_HOTPLUG_EDID_RETRIES);
+	// Non-hotplug south event clears SDEIIR & DEIIR[27] but returns false
+	mmio.writeCount = 0;
+	reg_slot(mmio, HSW_SDE_IIR_REG) = (1u << 17);
+	CHECK(hsw_hpd_irq_handle(&ops) == false);
+	CHECK(find_write(mmio, HSW_SHOTPLUG_CTL_DDI_REG, 0) < 0);
+	CHECK(find_write(mmio, HSW_SDE_IIR_REG, 0) >= 0);
+	CHECK(find_write(mmio, HSW_DE_IIR_REG, 0) >= 0);
 
-	// 6. Boot with HPD initially DISCONNECTED and BIOS-enabled transcoder:
-	// connects via BIOS fallback and stays alive on later HPD_DISCONNECTED.
-	init_mock_hotplug(st, probe, ops);
-	probe.edidOk = false;
-	probe.biosLit = true;
-	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, false, false, &ops, &res);
-	CHECK(st.valid && st.connected && !st.sawHpdHigh && res.changed);
-	hsw_hotplug_step(&st, HSW_HPD_DISCONNECTED, true, true, true, &ops, &res);
-	CHECK(st.connected && !res.teardownHardware);
+	// NULL safety
+	CHECK(hsw_hpd_irq_handle(NULL) == false);
+
+	// Disable masks and clears south interrupts
+	hsw_hpd_irq_disable(&ops);
+	CHECK(reg_slot(mmio, HSW_SDE_IER_REG) == 0);
+	CHECK(reg_slot(mmio, HSW_SDE_IMR_REG) == ~0u);
 }
 
+static display_mode
+make_mode(uint16 w, uint16 h, uint32 clockKHz, uint16 hTotal, uint16 vTotal,
+	uint32 space, uint16 virtW = 0)
+{
+	display_mode m;
+	memset(&m, 0, sizeof(m));
+	m.timing.pixel_clock = clockKHz;
+	m.timing.h_display = w;
+	m.timing.h_total = hTotal;
+	m.timing.v_display = h;
+	m.timing.v_total = vTotal;
+	m.space = space;
+	m.virtual_width = virtW != 0 ? virtW : w;
+	m.virtual_height = h;
+	return m;
+}
+
+static void
+test_select_preferred_hotplug_mode()
+{
+	display_mode modes[] = {
+		make_mode(640, 350, 25175, 800, 449, B_RGB32),
+		make_mode(1280, 720, 74250, 1650, 750, B_RGB32),
+		make_mode(1680, 1050, 146250, 2240, 1089, B_RGB32),
+		make_mode(1920, 1080, 148500, 2200, 1125, B_RGB16_LITTLE),
+		make_mode(1920, 1080, 148500, 2200, 1125, B_RGB32),
+		make_mode(1920, 1080, 148500, 2200, 1125, B_RGB32, 3840), // combine mode - skip
+		make_mode(2560, 1440, 220000, 2720, 1470, B_RGB32), // ~55 Hz non-standard
+		make_mode(2880, 1800, 337750, 3040, 1852, B_RGB32), // Retina native 60 Hz
+	};
+
+	display_mode out;
+	// HDMI attached (2560x1440 monitor, 297 MHz limit) -> picks 1920x1080@60 B_RGB32
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32,
+		HSW_HDMI_MAX_PIXEL_CLOCK, 2560, 1440, 1920, 1080, &out) == true);
+	CHECK(out.timing.h_display == 1920 && out.timing.v_display == 1080
+		&& out.virtual_width == 1920 && out.space == B_RGB32);
+
+	// 720p projector (max 1280x720) -> picks 1280x720@60
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32,
+		HSW_HDMI_MAX_PIXEL_CLOCK, 1280, 720, 1920, 1080, &out) == true);
+	CHECK(out.timing.h_display == 1280 && out.timing.v_display == 720);
+
+	// HDMI unplugged (no clock/size cap, target 2880x1800) -> restores Retina 2880x1800@60
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32,
+		0, 0, 0, 2880, 1800, &out) == true);
+	CHECK(out.timing.h_display == 2880 && out.timing.v_display == 1800);
+
+	// Impossible clock limit / NULL guards -> false
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32,
+		10000, 0, 0, 1920, 1080, &out) == false);
+	CHECK(hsw_select_preferred_mode(NULL, 1, B_RGB32, 0, 0, 0, 1920, 1080, &out) == false);
+	CHECK(hsw_select_preferred_mode(modes, B_COUNT_OF(modes), B_RGB32, 0, 0, 0, 1920, 1080, NULL) == false);
+
+	// External QHD EDID detailed timing (2560x1440@60Hz, 241.500 MHz CVT-RB)
+	edid1_detailed_timing qhd;
+	memset(&qhd, 0, sizeof(qhd));
+	qhd.pixel_clock = 24150;
+	qhd.h_active = 2560;
+	qhd.h_blank = 160;
+	qhd.h_sync_off = 48;
+	qhd.h_sync_width = 32;
+	qhd.v_active = 1440;
+	qhd.v_blank = 41;
+	qhd.v_sync_off = 3;
+	qhd.v_sync_width = 5;
+	qhd.sync = 3;
+	qhd.misc = 1; // +HSync, -VSync
+	CHECK(hsw_mode_from_edid_timing(&qhd, B_RGB32, &out) == true);
+	CHECK(out.timing.pixel_clock == 241500 && out.timing.h_display == 2560
+		&& out.timing.h_total == 2720 && out.timing.v_display == 1440
+		&& out.timing.v_total == 1481 && out.timing.flags == B_POSITIVE_HSYNC
+		&& out.virtual_width == 2560 && out.virtual_height == 1440);
+	CHECK(hsw_wrpll_ctl_value(out.timing.pixel_clock, NULL, NULL, NULL) != 0);
+	CHECK(hsw_mode_from_edid_timing(NULL, B_RGB32, &out) == false);
+	qhd.h_sync_width = 200; // exceeds h_blank (160) -> rejected
+	CHECK(hsw_mode_from_edid_timing(&qhd, B_RGB32, &out) == false);
+}
+
+static void
+test_edp_backlight_dpms_power()
+{
+	mock_mmio mmio;
+	hsw_mmio_ops ops;
+	init_mock_mmio(mmio, ops);
+
+	// Simulate Apple EFI cold-boot state: CPU PWM active, PCH override off,
+	// panel VDD (bit 0) and backlight enable (bit 2) both set.
+	reg_slot(mmio, HSW_PCH_PANEL_CONTROL_REG) = 0xabcd0005u;
+	reg_slot(mmio, HSW_BLC_PWM_PCH_CTL1_REG) = HSW_BLM_PWM_ENABLE;
+	reg_slot(mmio, HSW_BLC_PWM_PCH_CTL2_REG) = 0x05620000u;
+	reg_slot(mmio, HSW_BLC_PWM_CPU_CTL2_REG) = HSW_BLM_PWM_ENABLE;
+	reg_slot(mmio, HSW_BLC_PWM_CPU_CTL_REG) = 0x00000280u;
+
+	hsw_backlight_state state;
+	memset(&state, 0, sizeof(state));
+
+	// Enabling when never disabled must be a 0-write no-op
+	hsw_set_edp_backlight_power(&ops, true, &state);
+	CHECK(mmio.writeCount == 0 && !state.saved);
+
+	// Disable backlight (DPMS off / clamshell)
+	hsw_set_edp_backlight_power(&ops, false, &state);
+	CHECK(state.saved);
+	// Bit 0 (panel VDD) MUST remain 1; bit 2 (backlight) MUST be 0
+	CHECK((reg_slot(mmio, HSW_PCH_PANEL_CONTROL_REG) & 0x00000005u) == 1u);
+	// PWM enable cleared, override preserved, period preserved, duty zeroed
+	CHECK((reg_slot(mmio, HSW_BLC_PWM_PCH_CTL1_REG) & HSW_BLM_PWM_ENABLE) == 0);
+	CHECK((reg_slot(mmio, HSW_BLC_PWM_PCH_CTL1_REG)
+		& HSW_BLM_PCH_OVERRIDE_ENABLE) != 0);
+	CHECK(reg_slot(mmio, HSW_BLC_PWM_PCH_CTL2_REG) == 0x05620000u);
+	CHECK((reg_slot(mmio, HSW_BLC_PWM_CPU_CTL2_REG) & HSW_BLM_PWM_ENABLE) == 0);
+	// Saved state captured the original CPU duty cycle (0x0280) + period (0x0562)
+	CHECK(state.pchCtl2 == 0x05620280u);
+
+	// Second disable must be idempotent (0 writes, preserves saved state)
+	mmio.writeCount = 0;
+	hsw_set_edp_backlight_power(&ops, false, &state);
+	CHECK(mmio.writeCount == 0 && state.pchCtl2 == 0x05620280u);
+
+	// Re-enable restores PWM first, then PANEL_CONTROL backlight bit
+	mmio.writeCount = 0;
+	hsw_set_edp_backlight_power(&ops, true, &state);
+	CHECK(!state.saved);
+	CHECK(reg_slot(mmio, HSW_BLC_PWM_PCH_CTL2_REG) == 0x05620280u);
+	CHECK((reg_slot(mmio, HSW_BLC_PWM_PCH_CTL1_REG) & HSW_BLM_PWM_ENABLE) != 0);
+	CHECK((reg_slot(mmio, HSW_PCH_PANEL_CONTROL_REG) & 0x00000005u) == 5u);
+	int wCtl2 = find_write(mmio, HSW_BLC_PWM_PCH_CTL2_REG, 0);
+	int wCtl1 = find_write(mmio, HSW_BLC_PWM_PCH_CTL1_REG, 0);
+	int wPanel = find_write(mmio, HSW_PCH_PANEL_CONTROL_REG, 0);
+	CHECK(wCtl2 >= 0 && wCtl1 > wCtl2 && wPanel > wCtl1);
+
+	// NULL safety
+	hsw_set_edp_backlight_power(NULL, false, &state);
+	hsw_set_edp_backlight_power(&ops, false, NULL);
+}
 int
 main()
 {
@@ -682,7 +768,9 @@ main()
 	RUN(test_full_hdmi_bringup_and_teardown_sequence);
 	RUN(test_edp_panel_fitter_input_routing);
 	RUN(test_hdmi_hpd_live_detection);
-	RUN(test_hdmi_hotplug_state_machine);
+	RUN(test_hpd_irq_enable_handle_disable);
+	RUN(test_select_preferred_hotplug_mode);
+	RUN(test_edp_backlight_dpms_power);
 	printf("%d tests, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
 }

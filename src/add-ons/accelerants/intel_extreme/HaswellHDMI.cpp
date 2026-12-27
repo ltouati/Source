@@ -11,6 +11,7 @@
  * MIT-licensed Linux i915; no code was taken from Linux.
  */
 
+#include <string.h>
 
 #include "HaswellHDMI.h"
 #include "pll.h"
@@ -193,6 +194,46 @@ hsw_ddi_buf_ctl(uint32 preservedBits, bool enable)
 }
 
 
+void
+hsw_panel_fitter_window(uint32 srcWidth, uint32 srcHeight, uint32 panelWidth,
+	uint32 panelHeight, uint32* outX, uint32* outY, uint32* outWidth,
+	uint32* outHeight)
+{
+	uint32 x = 0;
+	uint32 y = 0;
+	uint32 w = panelWidth;
+	uint32 h = panelHeight;
+
+	if (srcWidth > 0 && srcHeight > 0 && panelWidth > 0 && panelHeight > 0) {
+		uint64 srcAspect = (uint64)srcWidth * (uint64)panelHeight;
+		uint64 panelAspect = (uint64)panelWidth * (uint64)srcHeight;
+		if (srcAspect > panelAspect) {
+			// Wider source (e.g. 16:9 on 16:10 panel): letterbox top/bottom
+			h = (uint32)(((uint64)panelWidth * (uint64)srcHeight) / srcWidth)
+				& ~1u;
+			if (h == 0 || h > panelHeight)
+				h = panelHeight;
+			y = (panelHeight - h) / 2;
+		} else if (srcAspect < panelAspect) {
+			// Narrower source (e.g. 4:3 on 16:10 panel): pillarbox left/right
+			w = (uint32)(((uint64)panelHeight * (uint64)srcWidth) / srcHeight)
+				& ~1u;
+			if (w == 0 || w > panelWidth)
+				w = panelWidth;
+			x = (panelWidth - w) / 2;
+		}
+	}
+
+	if (outX != NULL)
+		*outX = x;
+	if (outY != NULL)
+		*outY = y;
+	if (outWidth != NULL)
+		*outWidth = w;
+	if (outHeight != NULL)
+		*outHeight = h;
+}
+
 uint32
 hsw_hpd_enable_bit(uint32 ddi)
 {
@@ -248,115 +289,128 @@ hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi)
 		? HSW_HPD_CONNECTED : HSW_HPD_DISCONNECTED;
 }
 
-
-static bool
-hsw_hotplug_probe(const hsw_hotplug_probe_ops* probeOps, bool* _edidOk,
-	bool* _biosLit)
+bool
+hsw_mode_from_edid_timing(const edid1_detailed_timing* timing, uint32 space,
+	display_mode* outMode)
 {
-	bool edidOk = false;
-	bool canLight = false;
-	if (probeOps != NULL && probeOps->read_edid_and_can_light != NULL)
-		canLight = probeOps->read_edid_and_can_light(probeOps->ctx, &edidOk);
+	if (timing == NULL || outMode == NULL || timing->pixel_clock == 0
+		|| timing->h_active < 640 || timing->v_active < 350
+		|| timing->h_blank == 0 || timing->v_blank == 0) {
+		return false;
+	}
 
-	bool biosLit = !edidOk && probeOps != NULL
-		&& probeOps->has_enabled_transcoder != NULL
-		&& probeOps->has_enabled_transcoder(probeOps->ctx);
-	if (_edidOk != NULL)
-		*_edidOk = edidOk;
-	if (_biosLit != NULL)
-		*_biosLit = biosLit;
-	return (edidOk && canLight) || biosLit;
+	uint32 hTotal = (uint32)timing->h_active + (uint32)timing->h_blank;
+	uint32 vTotal = (uint32)timing->v_active + (uint32)timing->v_blank;
+	if (hTotal > 0xffffu || vTotal > 0xffffu
+		|| (uint32)timing->h_sync_off + (uint32)timing->h_sync_width
+			> (uint32)timing->h_blank
+		|| (uint32)timing->v_sync_off + (uint32)timing->v_sync_width
+			> (uint32)timing->v_blank) {
+		return false;
+	}
+
+	memset(outMode, 0, sizeof(*outMode));
+	outMode->timing.pixel_clock = (uint32)timing->pixel_clock * 10u;
+	outMode->timing.h_display = timing->h_active;
+	outMode->timing.h_sync_start = timing->h_active + timing->h_sync_off;
+	outMode->timing.h_sync_end = outMode->timing.h_sync_start
+		+ timing->h_sync_width;
+	outMode->timing.h_total = (uint16)hTotal;
+	outMode->timing.v_display = timing->v_active;
+	outMode->timing.v_sync_start = timing->v_active + timing->v_sync_off;
+	outMode->timing.v_sync_end = outMode->timing.v_sync_start
+		+ timing->v_sync_width;
+	outMode->timing.v_total = (uint16)vTotal;
+	if (timing->sync == 3) {
+		if ((timing->misc & 1) != 0)
+			outMode->timing.flags |= B_POSITIVE_HSYNC;
+		if ((timing->misc & 2) != 0)
+			outMode->timing.flags |= B_POSITIVE_VSYNC;
+	}
+	outMode->space = space;
+	outMode->virtual_width = timing->h_active;
+	outMode->virtual_height = timing->v_active;
+	return true;
 }
 
-
-void
-hsw_hotplug_step(hsw_hotplug_state* state, hsw_hpd_state hpdState,
-	bool otherConnectedDisplays, bool allowTeardown, bool hasPipe,
-	const hsw_hotplug_probe_ops* probeOps, hsw_hotplug_result* result)
+static uint32
+hsw_mode_refresh_mhz(const display_mode& mode)
 {
-	if (result == NULL)
-		return;
-	result->changed = false;
-	result->clearCachedEdid = false;
-	result->teardownHardware = false;
-	if (state == NULL)
-		return;
+	uint64 total = (uint64)mode.timing.h_total * (uint64)mode.timing.v_total;
+	if (total == 0)
+		return 0;
+	return (uint32)(((uint64)mode.timing.pixel_clock * 1000000ULL) / total);
+}
 
-	if (hpdState == HSW_HPD_DISCONNECTED) {
-		if (!state->valid) {
-			bool biosLit = probeOps != NULL
-				&& probeOps->has_enabled_transcoder != NULL
-				&& probeOps->has_enabled_transcoder(probeOps->ctx);
-			state->connected = biosLit;
-			state->sawHpdHigh = false;
-			state->needsTeardown = false;
-			state->lastHpd = (int8)hpdState;
-			state->edidRetries = 0;
-			state->valid = true;
-			result->changed = biosLit;
-			return;
+bool
+hsw_select_preferred_mode(const display_mode* modes, uint32 modeCount,
+	uint32 targetSpace, uint32 maxPixelClock, uint16 maxWidth,
+	uint16 maxHeight, uint16 targetWidth, uint16 targetHeight,
+	display_mode* outMode)
+{
+	if (modes == NULL || modeCount == 0 || outMode == NULL)
+		return false;
+
+	int32 bestIndex = -1;
+	int32 bestTier = -1;
+	uint64 bestArea = 0;
+	uint32 bestRefreshDiff = 0xffffffffu;
+
+	for (uint32 i = 0; i < modeCount; i++) {
+		const display_mode& m = modes[i];
+		if (m.space != targetSpace)
+			continue;
+		if (m.timing.h_display == 0 || m.timing.v_display == 0
+			|| m.timing.h_total == 0 || m.timing.v_total == 0) {
+			continue;
+		}
+		if (m.virtual_width != m.timing.h_display
+			|| m.virtual_height != m.timing.v_display) {
+			continue;
+		}
+		if (maxPixelClock != 0 && m.timing.pixel_clock > maxPixelClock)
+			continue;
+		if (maxWidth != 0 && m.timing.h_display > maxWidth)
+			continue;
+		if (maxHeight != 0 && m.timing.v_display > maxHeight)
+			continue;
+
+		uint32 refreshMHz = hsw_mode_refresh_mhz(m);
+		uint32 refreshDiff = refreshMHz >= 60000u
+			? (refreshMHz - 60000u) : (60000u - refreshMHz);
+		bool is60Hz = refreshDiff <= 2000u;
+
+		int32 tier = 0;
+		if (m.timing.h_display == targetWidth
+			&& m.timing.v_display == targetHeight && is60Hz) {
+			tier = 3;
+		} else if (is60Hz
+			&& (targetWidth == 0 || m.timing.h_display <= targetWidth)
+			&& (targetHeight == 0 || m.timing.v_display <= targetHeight)) {
+			tier = 2;
+		} else if (is60Hz) {
+			tier = 1;
 		}
 
-		state->lastHpd = (int8)hpdState;
-		state->edidRetries = 0;
-
-		if (state->connected) {
-			// Keep the last connected display alive across standby/off HPD drops,
-			// and keep monitors whose HPD was never seen high (EDID/BIOS fallback).
-			if (!state->sawHpdHigh || !otherConnectedDisplays) {
-				state->needsTeardown = false;
-				return;
-			}
-
-			state->connected = false;
-			state->sawHpdHigh = false;
-			state->needsTeardown = hasPipe;
-			result->clearCachedEdid = true;
-			result->changed = true;
+		uint64 area = (uint64)m.timing.h_display * (uint64)m.timing.v_display;
+		bool better = bestIndex < 0
+			|| tier > bestTier
+			|| (tier == bestTier && area > bestArea)
+			|| (tier == bestTier && area == bestArea
+				&& refreshDiff < bestRefreshDiff);
+		if (better) {
+			bestIndex = (int32)i;
+			bestTier = tier;
+			bestArea = area;
+			bestRefreshDiff = refreshDiff;
 		}
-
-		if (allowTeardown && state->needsTeardown) {
-			state->needsTeardown = false;
-			result->teardownHardware = hasPipe;
-		}
-		return;
 	}
 
-	if (hpdState == HSW_HPD_CONNECTED) {
-		state->sawHpdHigh = true;
-		if (state->valid && state->connected) {
-			state->lastHpd = (int8)hpdState;
-			state->needsTeardown = false;
-			state->edidRetries = 0;
-			return;
-		}
+	if (bestIndex < 0)
+		return false;
 
-		if (state->valid && state->lastHpd == (int8)hpdState
-			&& state->edidRetries >= HSW_HOTPLUG_EDID_RETRIES) {
-			return;
-		}
-	} else {
-		if (state->valid && state->lastHpd == (int8)hpdState)
-			return;
-		state->edidRetries = 0;
-	}
-
-	const bool wasConnected = state->connected;
-	const bool nowConnected = hsw_hotplug_probe(probeOps, NULL, NULL);
-
-	state->connected = nowConnected;
-	if (nowConnected)
-		state->needsTeardown = false;
-	state->lastHpd = (int8)hpdState;
-	state->valid = true;
-	if (hpdState == HSW_HPD_CONNECTED && !nowConnected) {
-		if (state->edidRetries < HSW_HOTPLUG_EDID_RETRIES)
-			state->edidRetries++;
-	} else {
-		state->edidRetries = 0;
-	}
-
-	result->changed = (wasConnected != nowConnected);
+	*outMode = modes[bestIndex];
+	return true;
 }
 
 status_t
@@ -440,12 +494,21 @@ hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 	uint32 desiredPipeSrc = ((srcWidth - 1) << 16) | (srcHeight - 1);
 	uint32 desiredPfCtl = usePanelFitter
 		? (kPfEnableBit | HSW_PF_FILTER_MED_3x3) : 0;
-	uint32 desiredPfWinSz = usePanelFitter
-		? ((panelWidth << 16) | panelHeight) : 0;
+	uint32 winX = 0;
+	uint32 winY = 0;
+	uint32 winW = 0;
+	uint32 winH = 0;
+	if (usePanelFitter) {
+		hsw_panel_fitter_window(srcWidth, srcHeight, panelWidth, panelHeight,
+			&winX, &winY, &winW, &winH);
+	}
+	uint32 desiredPfWinPos = (winX << 16) | winY;
+	uint32 desiredPfWinSz = (winW << 16) | winH;
 
 	if (desiredFunc == currentFunc
 		&& ops->read32(ops->ctx, INTEL_DISPLAY_A_PIPE_SIZE) == desiredPipeSrc
 		&& ops->read32(ops->ctx, kPfCtlA) == desiredPfCtl
+		&& ops->read32(ops->ctx, kPfWinPosA) == desiredPfWinPos
 		&& ops->read32(ops->ctx, kPfWinSzA) == desiredPfWinSz) {
 		if (linetime != 0
 			&& ops->read32(ops->ctx, HSW_WM_LINETIME_BASE) != linetime) {
@@ -502,7 +565,7 @@ hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops, bool usePanelFitter,
 	// writing PF_WIN_SZ_A last arms the panel fitter double-buffered state.
 	ops->write32(ops->ctx, INTEL_DISPLAY_A_PIPE_SIZE, desiredPipeSrc);
 	ops->write32(ops->ctx, kPfCtlA, desiredPfCtl);
-	ops->write32(ops->ctx, kPfWinPosA, 0);
+	ops->write32(ops->ctx, kPfWinPosA, desiredPfWinPos);
 	hsw_write_posted(ops, kPfWinSzA, desiredPfWinSz);
 	hsw_write_posted(ops, PIPE_DDI_FUNC_CTL_EDP, desiredFunc);
 
@@ -679,4 +742,68 @@ hsw_disable_hdmi(const hsw_mmio_ops* ops, uint32 ddi, uint32 transcoder)
 		if ((wrpllCtl & kWrpllEnableBit) != 0)
 			hsw_write_posted(ops, wrpllReg, wrpllCtl & ~kWrpllEnableBit);
 	}
+}
+
+void
+hsw_set_edp_backlight_power(const hsw_mmio_ops* ops, bool enable,
+	hsw_backlight_state* state)
+{
+	if (ops == NULL || ops->read32 == NULL || ops->write32 == NULL
+		|| state == NULL) {
+		return;
+	}
+
+	if (!enable) {
+		if (state->saved)
+			return;
+
+		// On LPT PCH, firmware such as Apple EFI may leave backlight PWM
+		// driven by the CPU registers before any brightness change. Hand off
+		// the live CPU duty cycle to PCH override so we save and restore the
+		// real brightness accurately.
+		uint32 pchCtl1 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL1_REG);
+		uint32 cpuCtl2 = ops->read32(ops->ctx, HSW_BLC_PWM_CPU_CTL2_REG);
+		if ((pchCtl1 & HSW_BLM_PWM_ENABLE) != 0
+			&& (pchCtl1 & HSW_BLM_PCH_OVERRIDE_ENABLE) == 0
+			&& (cpuCtl2 & HSW_BLM_PWM_ENABLE) != 0) {
+			uint32 cpuDuty = ops->read32(ops->ctx, HSW_BLC_PWM_CPU_CTL_REG)
+				& 0xffffu;
+			uint32 pchCtl2 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL2_REG);
+			ops->write32(ops->ctx, HSW_BLC_PWM_PCH_CTL2_REG,
+				(pchCtl2 & 0xffff0000u) | cpuDuty);
+			ops->write32(ops->ctx, HSW_BLC_PWM_PCH_CTL1_REG,
+				pchCtl1 | HSW_BLM_PCH_OVERRIDE_ENABLE);
+			ops->write32(ops->ctx, HSW_BLC_PWM_CPU_CTL2_REG,
+				cpuCtl2 & ~HSW_BLM_PWM_ENABLE);
+		}
+
+		state->pchCtl1 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL1_REG);
+		state->pchCtl2 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL2_REG);
+		state->panelCtl = ops->read32(ops->ctx, HSW_PCH_PANEL_CONTROL_REG);
+		state->saved = true;
+
+		// Cut only the backlight enable pin (bit 2) and PWM, leaving panel
+		// VDD (bit 0) untouched so eDP link training stays intact on wake.
+		uint32 panelOff = (state->panelCtl & ~(0xffff0000u
+			| HSW_PANEL_CONTROL_BACKLIGHT)) | HSW_PANEL_REGISTER_UNLOCK;
+		hsw_write_posted(ops, HSW_PCH_PANEL_CONTROL_REG, panelOff);
+		hsw_write_posted(ops, HSW_BLC_PWM_PCH_CTL1_REG,
+			state->pchCtl1 & ~HSW_BLM_PWM_ENABLE);
+		hsw_write_posted(ops, HSW_BLC_PWM_PCH_CTL2_REG,
+			state->pchCtl2 & 0xffff0000u);
+		return;
+	}
+
+	if (!state->saved)
+		return;
+
+	// Restore PWM duty/period and enable first, then re-assert BKLT_EN.
+	hsw_write_posted(ops, HSW_BLC_PWM_PCH_CTL2_REG, state->pchCtl2);
+	hsw_write_posted(ops, HSW_BLC_PWM_PCH_CTL1_REG, state->pchCtl1);
+	uint32 curPanel = ops->read32(ops->ctx, HSW_PCH_PANEL_CONTROL_REG);
+	uint32 panelOn = (curPanel & ~(0xffff0000u | HSW_PANEL_CONTROL_BACKLIGHT))
+		| (state->panelCtl & HSW_PANEL_CONTROL_BACKLIGHT)
+		| HSW_PANEL_REGISTER_UNLOCK;
+	hsw_write_posted(ops, HSW_PCH_PANEL_CONTROL_REG, panelOn);
+	state->saved = false;
 }

@@ -10,11 +10,22 @@
 #ifndef HASWELL_HDMI_H
 #define HASWELL_HDMI_H
 
-
+#include <Accelerant.h>
+#include <edid.h>
 #include <SupportDefs.h>
 
 #include "intel_extreme.h"
 
+// PCH panel control backlight enable bit (bit 2; never touch bit 0 VDD on eDP)
+#define HSW_PCH_PANEL_CONTROL_REG	PCH_PANEL_CONTROL
+#define HSW_BLC_PWM_CPU_CTL2_REG	PCH_BLC_PWM_CTL2
+#define HSW_BLC_PWM_CPU_CTL_REG		PCH_BLC_PWM_CTL
+#define HSW_BLC_PWM_PCH_CTL1_REG	BLC_PWM_PCH_CTL1
+#define HSW_BLC_PWM_PCH_CTL2_REG	BLC_PWM_PCH_CTL2
+#define HSW_PANEL_CONTROL_BACKLIGHT	(1u << 2)
+#define HSW_PANEL_REGISTER_UNLOCK	0xabcd0000u
+#define HSW_BLM_PWM_ENABLE			(1u << 31)
+#define HSW_BLM_PCH_OVERRIDE_ENABLE	(1u << 30)
 
 // Haswell display MMIO registers not already defined in intel_extreme.h,
 // using the same REGS_* block encoding.
@@ -62,6 +73,13 @@ typedef struct hsw_mmio_ops {
 	void*	ctx;
 } hsw_mmio_ops;
 
+// Saved pre-DPMS Haswell LPT eDP backlight register state
+typedef struct hsw_backlight_state {
+	bool	saved;
+	uint32	pchCtl1;
+	uint32	pchCtl2;
+	uint32	panelCtl;
+} hsw_backlight_state;
 
 uint32		hsw_wrpll_ctl_value(uint32 pixelClockKHz, uint32* _r2,
 				uint32* _n2, uint32* _p);
@@ -79,6 +97,24 @@ status_t	hsw_select_wrpll(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32* _wrpllIndex);
 bool		hsw_edp_uses_pipe_a(uint32 currentFuncCtl);
 uint32		hsw_edp_func_ctl_input(uint32 currentFuncCtl, bool usePanelFitter);
+void		hsw_panel_fitter_window(uint32 srcWidth, uint32 srcHeight,
+				uint32 panelWidth, uint32 panelHeight, uint32* outX,
+				uint32* outY, uint32* outWidth, uint32* outHeight);
+
+enum hsw_hpd_state {
+	HSW_HPD_DISCONNECTED = 0,
+	HSW_HPD_CONNECTED = 1,
+	HSW_HPD_UNKNOWN = 2,
+};
+uint32		hsw_hpd_enable_bit(uint32 ddi);
+uint32		hsw_hpd_live_bit(uint32 ddi);
+hsw_hpd_state hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi);
+bool		hsw_mode_from_edid_timing(const edid1_detailed_timing* timing,
+				uint32 space, display_mode* outMode);
+bool		hsw_select_preferred_mode(const display_mode* modes,
+				uint32 modeCount, uint32 targetSpace, uint32 maxPixelClock,
+				uint16 maxWidth, uint16 maxHeight, uint16 targetWidth,
+				uint16 targetHeight, display_mode* outMode);
 
 enum hsw_hpd_state {
 	HSW_HPD_DISCONNECTED = 0,
@@ -129,6 +165,8 @@ status_t	hsw_finish_enable_hdmi(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32 transcoder, uint32 preservedBufCtl);
 void		hsw_disable_hdmi(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32 transcoder);
+void		hsw_set_edp_backlight_power(const hsw_mmio_ops* ops, bool enable,
+				hsw_backlight_state* state);
 
 
 #endif	// HASWELL_HDMI_H

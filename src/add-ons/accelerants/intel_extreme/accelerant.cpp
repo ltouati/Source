@@ -226,7 +226,7 @@ has_connected_port(port_index portIndex, uint32 type)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		Port* port = gInfo->ports[i];
-		if (!is_port_connected(port))
+		if (port == NULL || !port->IsConnected())
 			continue;
 		if (type != INTEL_PORT_TYPE_ANY && port->Type() != type)
 			continue;
@@ -455,9 +455,9 @@ assign_pipes()
 	bool assigned[gInfo->pipe_count];
 	memset(assigned, 0, gInfo->pipe_count);
 
-	// Preserve pipes already assigned to ports (including ports pending teardown).
+	// Preserve pipes already assigned to connected ports (idempotent for hot-plug).
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected()
 			|| gInfo->ports[i]->GetPipe() == NULL) {
 			continue;
 		}
@@ -470,7 +470,7 @@ assign_pipes()
 	// to limitations in the current driver on current hardware). Assign those
 	// first
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (!is_port_connected(gInfo->ports[i])
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected()
 			|| gInfo->ports[i]->GetPipe() != NULL) {
 			continue;
 		}
@@ -490,7 +490,7 @@ assign_pipes()
 
 	// In a second pass, assign the remaining ports to the remaining pipes
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (is_port_connected(gInfo->ports[i])
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
 			&& gInfo->ports[i]->GetPipe() == NULL) {
 			while (current < gInfo->pipe_count && assigned[current])
 				current++;
@@ -873,4 +873,12 @@ intel_accelerant_retrace_semaphore()
 {
 	CALLED();
 	return gInfo->shared_info->vblank_sem;
+}
+
+
+sem_id
+intel_accelerant_hotplug_semaphore()
+{
+	CALLED();
+	return gInfo->shared_info->hotplug_sem;
 }
