@@ -312,63 +312,12 @@ is_only_display(Port* panelPort)
 {
 	uint32 count = 0;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (!is_port_connected(gInfo->ports[i]))
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
 			continue;
 		if (panelPort != NULL ? gInfo->ports[i] != panelPort : ++count > 1)
 			return false;
 	}
 	return true;
-}
-
-
-//! Refresh live hot-plug state under accelerant_lock and assign pipes if needed
-static void
-refresh_hotplug_ports_locked(bool allowTeardown)
-{
-	bool changed = false;
-	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL
-			&& gInfo->ports[i]->RefreshConnection(allowTeardown)) {
-			changed = true;
-		}
-	}
-	if (changed || allowTeardown)
-		assign_pipes();
-}
-
-
-//! Refresh live hot-plug state; hardware teardown runs only in intel_set_display_mode()
-static void
-refresh_hotplug_ports(bool allowTeardown)
-{
-	Autolock locker(gInfo->shared_info->accelerant_lock);
-	refresh_hotplug_ports_locked(allowTeardown);
-}
-
-
-//! Whether any port stays in gInfo->ports[] when disconnected (hot-pluggable)
-static bool
-has_hotpluggable_port()
-{
-	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && gInfo->ports[i]->KeepWhenDisconnected())
-			return true;
-	}
-	return false;
-}
-
-
-//! Whether any connected port drives an internal panel (LVDS/eDP)
-static bool
-has_internal_panel()
-{
-	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (is_port_connected(gInfo->ports[i])
-			&& gInfo->ports[i]->IsInternalPanel()) {
-			return true;
-		}
-	}
-	return false;
 }
 
 
@@ -730,8 +679,6 @@ intel_set_display_mode(display_mode* mode)
 
 	intel_shared_info &sharedInfo = *gInfo->shared_info;
 	Autolock locker(sharedInfo.accelerant_lock);
-
-	refresh_hotplug_ports_locked(true);
 
 	// First register dump
 	//dump_registers();

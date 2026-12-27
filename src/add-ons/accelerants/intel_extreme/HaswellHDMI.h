@@ -116,12 +116,6 @@ bool		hsw_select_preferred_mode(const display_mode* modes,
 				uint16 maxWidth, uint16 maxHeight, uint16 targetWidth,
 				uint16 targetHeight, display_mode* outMode);
 
-enum hsw_hpd_state {
-	HSW_HPD_DISCONNECTED = 0,
-	HSW_HPD_CONNECTED = 1,
-	HSW_HPD_UNKNOWN = 2,
-};
-
 #define HSW_HOTPLUG_EDID_RETRIES	3u
 
 typedef struct hsw_hotplug_state {

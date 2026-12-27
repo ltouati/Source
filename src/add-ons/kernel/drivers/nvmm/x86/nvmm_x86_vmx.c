@@ -2729,7 +2729,6 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			}
 			exit->reason = NVMM_VCPU_EXIT_NONE;
 			break;
-		case VMCS_EXITCODE_RDPMC:
 		case VMCS_EXITCODE_RDTSCP:
 			vmx_exit_rdtscp(mach, vcpu, exit);
 			break;

@@ -39,6 +39,12 @@ nvmm_x86_vmx_cpl(uint64_t cr0, uint64_t rflags, uint64_t ss_ar)
 	return (uint8_t)((ss_ar >> 5) & 3ULL);
 }
 
+static inline bool
+nvmm_rdtscp_allowed(bool cr4_tsd, uint8_t cpl)
+{
+	return !cr4_tsd || (cpl == 0U);
+}
+
 /*
  * Handle a KVM hypercall when NVMM_MACH_CONF_KVM_PV is enabled on the machine.
  * Matches KVM semantics: ring > 0 returns -KVM_EPERM, and outside 64-bit mode
