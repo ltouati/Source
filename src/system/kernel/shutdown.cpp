@@ -5,9 +5,11 @@
  */
 
 
+#include <interrupts.h>
 #include <kernel.h>
 #include <syscalls.h>
 #include <team.h>
+#include <vfs.h>
 
 
 status_t
@@ -29,7 +31,24 @@ system_shutdown(bool reboot)
 		}
 	}
 	
+	// Best-effort non-blocking TCP teardown before syncing disks so queued FIN
+	// segments can leave the NIC while filesystems flush.
+	size_t closedConnections = 0;
+	bigtime_t shutdownStart = 0;
+	if (are_interrupts_enabled()) {
+		closedConnections = socket_shutdown_connections();
+		if (closedConnections > 0)
+			shutdownStart = system_time();
+	}
+
 	sync();
+
+	if (closedConnections > 0 && are_interrupts_enabled()) {
+		const bigtime_t kTcpShutdownDrainTime = 200000;
+		bigtime_t elapsed = system_time() - shutdownStart;
+		if (elapsed >= 0 && elapsed < kTcpShutdownDrainTime)
+			snooze(kTcpShutdownDrainTime - elapsed);
+	}
 
 	return arch_cpu_shutdown(reboot);
 }
