@@ -709,6 +709,15 @@ out:
 	return error;
 }
 
+#ifdef __HAIKU__
+static bool
+nvmm_vcpu_hlt_has_work(struct nvmm_cpu *vcpu, void *arg)
+{
+	(void)arg;
+	return nvmm_vlapic_has_pending_work(vcpu);
+}
+#endif
+
 static int
 nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
     struct nvmm_vcpu_exit *exit)
@@ -738,6 +747,32 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		if (__predict_false(ret != 0)) {
 			return ret;
 		}
+
+#ifdef __HAIKU__
+		/*
+		 * Park HLTed vCPUs in-kernel when IF=1 and in-kernel vLAPIC is
+		 * active so vLAPIC timers, IPIs, MSIs, vIOAPIC, and vPIC wake
+		 * the vCPU directly without userspace polling overhead.
+		 * Permanent halt (IF=0, `cli; hlt`) always exits to userland.
+		 */
+		if (exit->reason == NVMM_VCPU_EXIT_HALTED &&
+		    nvmm_hlt_should_park_inkernel(
+		        (exit->exitstate.rflags & 0x200ULL) != 0,
+		        vcpu->vlapic != NULL && vcpu->vlapic->present)) {
+			int wret = haiku_vcpu_wait_hlt(vcpu,
+			    nvmm_vcpu_hlt_has_work, mach);
+			if (wret == EINTR) {
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+				return EINTR;
+			}
+			if (wret == EAGAIN) {
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+				return 0;
+			}
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			continue;
+		}
+#endif
 
 		/* Process nested page faults. */
 		if (__predict_true(exit->reason != NVMM_VCPU_EXIT_MEMORY)) {
