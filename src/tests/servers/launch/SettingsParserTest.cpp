@@ -27,6 +27,7 @@ class SettingsParserTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestConditionsMultiLineFlatNot);
 	CPPUNIT_TEST(TestConditionsMultiLineFlatNotWithArgs);
 	CPPUNIT_TEST(TestConditionsMultiLineNot);
+	CPPUNIT_TEST(TestGpuMicroVmJob);
 	CPPUNIT_TEST(TestEventsEmpty);
 	CPPUNIT_TEST(TestEventsMultiLine);
 	CPPUNIT_TEST(TestEventsFlat);
@@ -221,6 +222,53 @@ public:
 		BMessage args;
 		CPPUNIT_ASSERT_EQUAL(B_OK, subMessage.FindMessage("safemode", &args));
 		CPPUNIT_ASSERT(args.IsEmpty());
+	}
+
+	void TestGpuMicroVmJob()
+	{
+		SettingsParser parser;
+		BMessage jobs;
+		status_t status = parser.Parse(
+			"job x-vnd.Renku-gpu_microvm {\n"
+			"\tlaunch /system/bin/venus-microvm-launch\n"
+			"\tif {\n"
+			"\t\tfile_exists /system/bin/venus-microvm-launch\n"
+			"\t\tnot safemode disable_gpu_microvm\n"
+			"\t\tnot safemode fail_safe_video_mode\n"
+			"\t}\n"
+			"\tno_safemode\n"
+			"\tlegacy\n"
+			"}\n", jobs);
+		CPPUNIT_ASSERT_EQUAL(B_OK, status);
+
+		BMessage job;
+		CPPUNIT_ASSERT_EQUAL(B_OK, jobs.FindMessage("job", 0, &job));
+		CPPUNIT_ASSERT_EQUAL(BString("x-vnd.Renku-gpu_microvm"),
+			BString(job.GetString("name", "-")));
+
+		BMessage conditions;
+		CPPUNIT_ASSERT_EQUAL(B_OK, job.FindMessage("if", &conditions));
+
+		BMessage fileExists;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			conditions.FindMessage("file_exists", &fileExists));
+		CPPUNIT_ASSERT_EQUAL(BString("/system/bin/venus-microvm-launch"),
+			BString(fileExists.GetString("args", 0, "-")));
+
+		BMessage notCond;
+		BMessage safemodeCond;
+		CPPUNIT_ASSERT_EQUAL(B_OK, conditions.FindMessage("not", 0, &notCond));
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			notCond.FindMessage("safemode", &safemodeCond));
+		CPPUNIT_ASSERT_EQUAL(BString("disable_gpu_microvm"),
+			BString(safemodeCond.GetString("args", 0, "-")));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, conditions.FindMessage("not", 1, &notCond));
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			notCond.FindMessage("safemode", &safemodeCond));
+		CPPUNIT_ASSERT_EQUAL(BString("fail_safe_video_mode"),
+			BString(safemodeCond.GetString("args", 0, "-")));
+		CPPUNIT_ASSERT_EQUAL(2, (int)_ArrayCount(conditions, "not"));
 	}
 
 	void TestEventsEmpty()
