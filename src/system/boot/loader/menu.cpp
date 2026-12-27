@@ -1348,7 +1348,8 @@ add_safe_mode_menu()
 		safeMenu->AddItem(item);
 		item->SetData(B_SAFEMODE_DISABLE_GPU_MICROVM);
 		item->SetType(MENU_ITEM_MARKABLE);
-		item->SetHelpText("Uses the native display driver instead of Reverse Venus.");
+		item->SetHelpText("Uses the native display driver instead of "
+			"Reverse Venus.");
 	}
 #endif
 

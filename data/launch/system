@@ -70,6 +70,8 @@ job x-vnd.Haiku-cddb_lookup {
 job x-vnd.Renku-gpu_microvm {
 	launch /system/bin/venus-microvm-launch
 	if file_exists /system/bin/venus-microvm-launch
+	if not safemode disable_gpu_microvm
+	if not safemode fail_safe_video_mode
 	no_safemode
 	legacy
 }
