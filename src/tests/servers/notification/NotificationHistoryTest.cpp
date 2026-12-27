@@ -182,14 +182,34 @@ test_timed_dnd_and_per_app_muting()
 	store.SetDnd(false, 9000);
 	CHECK(!store.IsDnd() && store.DndUntil() == 0, "SetDnd(false) clears deadline");
 
-	// Per-app muting matches either sourceSignature or normalized group
+	// Per-app muting matches either sourceSignature or normalized group,
+	// falling back to "System" when both are empty.
+	bool changed = false;
 	CHECK(!store.IsMuted("app/pkg", "Package daemon"), "unmuted by default");
-	CHECK(store.SetMuted("app/pkg", true), "muting new app returns changed=true");
-	CHECK(!store.SetMuted("app/pkg", true), "muting already-muted app returns changed=false");
+	CHECK(store.SetMuted("app/pkg", true, &changed) && changed,
+		"muting new app returns ok+changed");
+	CHECK(store.SetMuted("app/pkg", true, &changed) && !changed,
+		"muting already-muted app returns ok+unchanged");
 	CHECK(store.IsMuted("app/pkg", "Other"), "matches muted sourceSignature");
-	CHECK(store.SetMuted("Package daemon", true), "muting group returns changed=true");
+	CHECK(store.ShouldSuppressDelivery(100, "app/pkg", "Other"),
+		"muted app suppresses popup/beep delivery even when DND is off");
+	CHECK(!store.ShouldSuppressDelivery(100, "app/other", "Other"),
+		"unmuted app delivers normally when DND is off");
+	CHECK(store.SetMuted("Package daemon", true, &changed) && changed,
+		"muting group returns ok+changed");
 	CHECK(store.IsMuted("", "Package daemon"), "matches muted group");
 	CHECK(store.MutedApps().size() == 2, "tracks both muted keys");
+
+	// Empty or overly long keys fail cleanly; capacity cap rejects extras
+	CHECK(!store.SetMuted("", true, &changed) && !changed,
+		"empty key rejected");
+	CHECK(!store.SetMuted(std::string(kMaxMutedAppKeyLength + 1, 'a'), true,
+		&changed) && !changed, "oversized key rejected");
+	CHECK(store.SetMuted("System", true, &changed) && changed,
+		"muting System succeeds");
+	CHECK(store.IsMuted("", ""), "anonymous notification matches System mute");
+	CHECK(store.SetMuted("System", false, &changed) && changed,
+		"unmuting System succeeds");
 
 	// Clear() preserves muted apps
 	store.Record(make_entry("Mail", "M1", "Body", "app/mail", "", 100));
@@ -197,9 +217,22 @@ test_timed_dnd_and_per_app_muting()
 	CHECK(store.MutedApps().size() == 2, "Clear preserves muted apps");
 
 	// Unmuting restores delivery
-	CHECK(store.SetMuted("app/pkg", false), "unmuting returns changed=true");
+	CHECK(store.SetMuted("app/pkg", false, &changed) && changed,
+		"unmuting returns ok+changed");
 	CHECK(!store.IsMuted("app/pkg", "Other"), "unmuted app allowed again");
-	CHECK(!store.SetMuted("app/pkg", false), "double unmute returns changed=false");
+	CHECK(store.SetMuted("app/pkg", false, &changed) && !changed,
+		"double unmute returns ok+unchanged");
+	CHECK(store.SetMuted("Package daemon", false, &changed) && changed,
+		"unmuting group cleans store");
+
+	// Fill up to kMaxMutedNotificationApps and verify overflow fails cleanly
+	for (size_t i = 0; i < kMaxMutedNotificationApps; ++i) {
+		char buf[32];
+		snprintf(buf, sizeof(buf), "app/%u", (unsigned)i);
+		CHECK(store.SetMuted(buf, true, &changed), "fill muted cap");
+	}
+	CHECK(!store.SetMuted("app/overflow", true, &changed) && !changed,
+		"overflow above kMaxMutedNotificationApps fails cleanly");
 }
 
 

@@ -14,6 +14,7 @@
 #include <time.h>
 
 #include <Alert.h>
+#include <AppUsage.h>
 #include <Beep.h>
 #include <Bitmap.h>
 #include <Catalog.h>
@@ -23,6 +24,7 @@
 #include <FindDirectory.h>
 #include <MessageRunner.h>
 #include <NodeInfo.h>
+#include <NodeMonitor.h>
 #include <Notification.h>
 #include <Notifications.h>
 #include <PropertyInfo.h>
@@ -127,6 +129,7 @@ NotificationServer::ReadyToRun()
 		_LoadHistory();
 		_ScheduleDndTimer();
 	}
+	_LoadAppMutesFromSettings(true);
 
 	fWindow = new NotificationWindow();
 
@@ -200,13 +203,20 @@ void
 NotificationServer::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case B_NODE_MONITOR:
+			_LoadAppMutesFromSettings(false);
+			_NotifySubscribers();
+			break;
 		case kNotificationMessage:
 		{
 			_ExpireDndIfNeeded();
 
-			_RecordNotification(message);
+			NotificationHistoryEntry entry;
+			bool valid = _RecordNotification(message, entry);
 
-			if (fHistory.IsDnd() || _IsMessageMuted(message)) {
+			if (fHistory.ShouldSuppressDelivery((int64)time(NULL),
+					valid ? entry.sourceSignature : std::string(),
+					valid ? entry.group : std::string())) {
 				// Under Do Not Disturb or per-app muting, record into
 				// persistent history and notify subscribers, but suppress
 				// audio beeps and popup toasts while acknowledging the sender.
@@ -297,8 +307,16 @@ NotificationServer::MessageReceived(BMessage* message)
 			bool dnd = false;
 			int64 dndUntil = 0;
 			status_t status = B_BAD_VALUE;
-			if (message->FindBool("dnd", &dnd) == B_OK) {
-				message->FindInt64("dnd_until", &dndUntil);
+			type_code type = B_ANY_TYPE;
+			int32 count = 0;
+			bool validUntil = true;
+			if (message->GetInfo("dnd_until", &type, &count) == B_OK) {
+				if (message->FindInt64("dnd_until", &dndUntil) != B_OK
+					|| dndUntil < 0) {
+					validUntil = false;
+				}
+			}
+			if (validUntil && message->FindBool("dnd", &dnd) == B_OK) {
 				fHistory.SetDnd(dnd, dndUntil);
 				_ExpireDndIfNeeded();
 				_ScheduleDndTimer();
@@ -343,8 +361,8 @@ NotificationServer::_ScheduleDndTimer()
 		_ExpireDndIfNeeded();
 		return;
 	}
-	// Cap single sleep hop to 3600s so NTP/DST clock adjustments cannot drift
-	// past the deadline while still keeping 0% idle CPU.
+	// Cap single sleep hop to 3600s so clock jumps stay bounded within an
+	// hour while keeping 0% idle CPU.
 	if (remaining > 3600)
 		remaining = 3600;
 	bigtime_t delayUs = (bigtime_t)remaining * 1000000LL;
@@ -361,28 +379,121 @@ NotificationServer::_ExpireDndIfNeeded()
 		fDndTimer = NULL;
 		_SaveHistory();
 		_NotifySubscribers();
+	} else if (fHistory.IsDnd() && fHistory.DndUntil() > 0) {
+		_ScheduleDndTimer();
 	}
 }
 
 
-bool
-NotificationServer::_IsMessageMuted(const BMessage* message) const
+void
+NotificationServer::_LoadAppMutesFromSettings(bool startMonitor)
 {
-	if (message == NULL || fHistory.MutedApps().empty())
-		return false;
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK)
+		return;
+	path.Append(kSettingsFile);
 
-	BMessage copy(*message);
-	BNotification notification(&copy);
-	if (notification.InitCheck() != B_OK)
-		return false;
+	BFile file(path.Path(),
+		startMonitor ? (B_READ_ONLY | B_CREATE_FILE) : B_READ_ONLY);
+	if (file.InitCheck() == B_OK) {
+		BMessage settings;
+		settings.Unflatten(&file);
+		fHistory.ClearMuted();
 
-	std::string sig = notification.SourceSignature() != NULL
-		? notification.SourceSignature() : "";
-	std::string grp = notification.Group() != NULL
-		? notification.Group() : "";
-	if (grp.empty() && notification.SourceName() != NULL)
-		grp = notification.SourceName();
-	return fHistory.IsMuted(sig, grp);
+		type_code type;
+		int32 count = 0;
+		if (settings.GetInfo("app_usage", &type, &count) == B_OK) {
+			for (int32 i = 0; i < count; i++) {
+				AppUsage app;
+				if (settings.FindFlat("app_usage", i, &app) == B_OK
+					&& !app.Allowed()) {
+					const char* key = (app.Signature() != NULL
+						&& app.Signature()[0] != '\0')
+						? app.Signature() : app.AppName();
+					if (key != NULL && key[0] != '\0')
+						fHistory.SetMuted(key, true);
+				}
+			}
+		}
+	}
+
+	if (startMonitor) {
+		node_ref nref;
+		BEntry entry(path.Path());
+		if (entry.GetNodeRef(&nref) == B_OK)
+			watch_node(&nref, B_WATCH_ALL, BMessenger(this));
+	}
+}
+
+
+status_t
+NotificationServer::_SaveAppMuteToSettings(const char* appKey, bool muted)
+{
+	if (appKey == NULL || appKey[0] == '\0')
+		return B_BAD_VALUE;
+
+	BPath path;
+	status_t status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
+	if (status != B_OK)
+		return status;
+	status = path.Append(kSettingsFile);
+	if (status != B_OK)
+		return status;
+
+	BFile file(path.Path(), B_READ_WRITE | B_CREATE_FILE);
+	status = file.InitCheck();
+	if (status != B_OK)
+		return status;
+
+	BMessage settings;
+	off_t size = 0;
+	if (file.GetSize(&size) == B_OK && size > 0) {
+		status = settings.Unflatten(&file);
+		if (status != B_OK)
+			return status;
+	}
+
+	type_code type;
+	int32 count = 0;
+	int32 matchIndex = -1;
+	AppUsage matched;
+	if (settings.GetInfo("app_usage", &type, &count) == B_OK) {
+		for (int32 i = 0; i < count; i++) {
+			AppUsage app;
+			if (settings.FindFlat("app_usage", i, &app) != B_OK)
+				continue;
+			if (app.Signature() != NULL && strcmp(app.Signature(), appKey) == 0) {
+				matchIndex = i;
+				matched = app;
+				break;
+			}
+			if (matchIndex < 0 && app.AppName() != NULL
+				&& strcmp(app.AppName(), appKey) == 0) {
+				matchIndex = i;
+				matched = app;
+			}
+		}
+	}
+
+	if (matchIndex >= 0) {
+		matched.SetAllowed(!muted);
+		status = settings.ReplaceFlat("app_usage", matchIndex, &matched);
+	} else if (muted) {
+		AppUsage app(appKey, appKey, false);
+		status = settings.AddFlat("app_usage", &app);
+	} else {
+		return B_OK;
+	}
+	if (status != B_OK)
+		return status;
+
+	status = file.SetSize(0);
+	if (status != B_OK)
+		return status;
+	status = file.Seek(0, SEEK_SET);
+	if (status != B_OK)
+		return status;
+	return settings.Flatten(&file);
 }
 
 
@@ -414,12 +525,6 @@ NotificationServer::_LoadHistory()
 		fHistory.ExpireDndIfNeeded((int64)time(NULL));
 	}
 
-	const char* mutedApp = NULL;
-	for (int32 i = 0; archive.FindString("muted_app", i, &mutedApp) == B_OK; ++i) {
-		if (mutedApp != NULL && mutedApp[0] != '\0')
-			fHistory.SetMuted(mutedApp, true);
-	}
-
 	BMessage entryMsg;
 	for (int32 i = 0; archive.FindMessage("entry", i, &entryMsg) == B_OK; ++i) {
 		NotificationHistoryEntry entry;
@@ -438,11 +543,6 @@ NotificationServer::_SaveHistory()
 	BMessage archive('nhst');
 	archive.AddBool("dnd", fHistory.IsDnd());
 	archive.AddInt64("dnd_until", fHistory.DndUntil());
-	for (std::set<std::string>::const_iterator it
-			= fHistory.MutedApps().begin();
-		it != fHistory.MutedApps().end(); ++it) {
-		archive.AddString("muted_app", it->c_str());
-	}
 	for (size_t i = 0; i < fHistory.Count(); ++i) {
 		const NotificationHistoryEntry* entry = fHistory.EntryAt(i);
 		if (entry == NULL)
@@ -469,16 +569,17 @@ NotificationServer::_SaveHistory()
 }
 
 
-void
-NotificationServer::_RecordNotification(const BMessage* message)
+bool
+NotificationServer::_RecordNotification(const BMessage* message,
+	NotificationHistoryEntry& outEntry)
 {
 	if (message == NULL)
-		return;
+		return false;
 
 	BMessage copy(*message);
 	BNotification notification(&copy);
 	if (notification.InitCheck() != B_OK)
-		return;
+		return false;
 
 	NotificationHistoryEntry entry;
 	entry.timestamp = (int64)time(NULL);
@@ -499,8 +600,10 @@ NotificationServer::_RecordNotification(const BMessage* message)
 		entry.onClickApp = notification.OnClickApp();
 
 	fHistory.Record(entry);
+	outEntry = entry;
 	_SaveHistory();
 	_NotifySubscribers();
+	return true;
 }
 
 
@@ -536,27 +639,47 @@ void
 NotificationServer::_HandleSetAppMuted(BMessage* message)
 {
 	status_t status = B_BAD_VALUE;
-	bool changed = false;
+	bool historyChanged = false;
+	bool notifySubscribers = false;
 
 	const char* appKey = NULL;
 	bool muted = false;
 	bool dismissExisting = false;
 	if (message->FindString("app", &appKey) == B_OK
 		&& appKey != NULL && appKey[0] != '\0'
+		&& strlen(appKey) <= kMaxMutedAppKeyLength
 		&& message->FindBool("muted", &muted) == B_OK) {
-		changed = fHistory.SetMuted(appKey, muted);
-		if (muted && message->FindBool("dismiss_existing", &dismissExisting) == B_OK
-			&& dismissExisting) {
-			if (fHistory.DismissByAppKey(appKey) > 0)
-				changed = true;
+		bool wasMuted = fHistory.MutedApps().find(appKey)
+			!= fHistory.MutedApps().end();
+		bool muteChanged = false;
+		if (!fHistory.SetMuted(appKey, muted, &muteChanged)) {
+			status = B_NO_MEMORY;
+		} else {
+			status = _SaveAppMuteToSettings(appKey, muted);
+			if (status != B_OK) {
+				if (muteChanged)
+					fHistory.SetMuted(appKey, wasMuted);
+			} else {
+				_LoadAppMutesFromSettings(false);
+				if (muteChanged)
+					notifySubscribers = true;
+				if (muted
+					&& message->FindBool("dismiss_existing", &dismissExisting)
+						== B_OK
+					&& dismissExisting) {
+					if (fHistory.DismissByAppKey(appKey) > 0) {
+						historyChanged = true;
+						notifySubscribers = true;
+					}
+				}
+			}
 		}
-		status = B_OK;
 	}
 
-	if (changed) {
+	if (historyChanged)
 		_SaveHistory();
+	if (notifySubscribers)
 		_NotifySubscribers();
-	}
 
 	if (message->IsSourceWaiting()) {
 		BMessage reply(B_REPLY);

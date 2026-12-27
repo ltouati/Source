@@ -22,6 +22,7 @@
 
 static const size_t kDefaultMaxNotificationHistory = 100;
 static const size_t kMaxMutedNotificationApps = 128;
+static const size_t kMaxMutedAppKeyLength = 256;
 static const size_t kMaxPersistedNotificationBytes = 512 * 1024;
 
 
@@ -183,7 +184,7 @@ public:
 
 	bool ExpireDndIfNeeded(int64 nowSecs)
 	{
-		if (fDnd && fDndUntil > 0 && nowSecs >= fDndUntil) {
+		if (fDnd && !IsDndAt(nowSecs)) {
 			fDnd = false;
 			fDndUntil = 0;
 			return true;
@@ -197,32 +198,50 @@ public:
 		fDndUntil = (dnd && untilSecs > 0) ? untilSecs : 0;
 	}
 
+	bool ShouldSuppressDelivery(int64 nowSecs, const std::string& sourceSig,
+		const std::string& group) const
+	{
+		return IsDndAt(nowSecs) || IsMuted(sourceSig, group);
+	}
+
 	bool IsMuted(const std::string& sourceSig, const std::string& group) const
 	{
 		if (!sourceSig.empty()
 			&& fMutedApps.find(sourceSig) != fMutedApps.end()) {
 			return true;
 		}
-		if (!group.empty()
-			&& fMutedApps.find(group) != fMutedApps.end()) {
+		if (!group.empty() && fMutedApps.find(group) != fMutedApps.end())
 			return true;
-		}
-		return false;
+		return sourceSig.empty() && group.empty()
+			&& fMutedApps.find("System") != fMutedApps.end();
 	}
 
-	bool SetMuted(const std::string& appKey, bool muted)
+	bool SetMuted(const std::string& appKey, bool muted,
+		bool* outChanged = NULL)
 	{
-		if (appKey.empty())
+		if (outChanged != NULL)
+			*outChanged = false;
+		if (appKey.empty() || appKey.size() > kMaxMutedAppKeyLength)
 			return false;
 		if (muted) {
 			if (fMutedApps.find(appKey) != fMutedApps.end())
-				return false;
+				return true;
 			if (fMutedApps.size() >= kMaxMutedNotificationApps)
 				return false;
 			fMutedApps.insert(appKey);
+			if (outChanged != NULL)
+				*outChanged = true;
 			return true;
 		}
-		return fMutedApps.erase(appKey) > 0;
+		size_t erased = fMutedApps.erase(appKey);
+		if (outChanged != NULL)
+			*outChanged = erased > 0;
+		return true;
+	}
+
+	void ClearMuted()
+	{
+		fMutedApps.clear();
 	}
 
 	size_t DismissByAppKey(const std::string& appKey)
