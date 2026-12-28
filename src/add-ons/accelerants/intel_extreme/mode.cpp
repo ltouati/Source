@@ -321,18 +321,28 @@ is_only_display(Port* panelPort)
 }
 
 
-//! Refresh live hot-plug state on hot-pluggable ports and assign pipes if newly connected
-void
-refresh_hotplug_ports()
+//! Refresh live hot-plug state under accelerant_lock and assign pipes if needed
+static void
+refresh_hotplug_ports_locked(bool allowTeardown)
 {
-	Autolock locker(gInfo->shared_info->accelerant_lock);
 	bool changed = false;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && gInfo->ports[i]->RefreshConnection())
+		if (gInfo->ports[i] != NULL
+			&& gInfo->ports[i]->RefreshConnection(allowTeardown)) {
 			changed = true;
+		}
 	}
-	if (changed)
+	if (changed || allowTeardown)
 		assign_pipes();
+}
+
+
+//! Refresh live hot-plug state; hardware teardown runs only in intel_set_display_mode()
+void
+refresh_hotplug_ports(bool allowTeardown)
+{
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+	refresh_hotplug_ports_locked(allowTeardown);
 }
 
 

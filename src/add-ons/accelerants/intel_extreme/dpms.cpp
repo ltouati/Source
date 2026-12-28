@@ -24,7 +24,7 @@ has_lpt_internal_panel()
 	}
 
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
+		if (is_port_connected(gInfo->ports[i])
 			&& gInfo->ports[i]->IsInternalPanel()) {
 			return true;
 		}
@@ -37,7 +37,7 @@ static bool
 has_connected_external_display()
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
+		if (is_port_connected(gInfo->ports[i])
 			&& !gInfo->ports[i]->IsInternalPanel()) {
 			return true;
 		}
@@ -220,7 +220,7 @@ uint32
 intel_dpms_capabilities(void)
 {
 	CALLED();
-	refresh_hotplug_ports();
+	refresh_hotplug_ports(false);
 
 	uint32 caps = B_DPMS_ON | B_DPMS_SUSPEND | B_DPMS_STAND_BY | B_DPMS_OFF;
 	if (has_lpt_internal_panel() && has_connected_external_display())
