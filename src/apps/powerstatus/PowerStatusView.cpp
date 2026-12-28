@@ -556,7 +556,12 @@ PowerStatusView::Update(bool force, bool notify)
 
 	if ((fBatteryInfo.state & BATTERY_DISCHARGING) != 0 && notify && fHasBattery
 		&& !fHasNotifiedLowBattery && justTurnedLowBattery) {
-		_NotifyLowBattery();
+		// power_daemon owns system-wide low/critical battery notifications;
+		// only fall back here if power_daemon is not running.
+		if (be_roster == NULL
+			|| !be_roster->IsRunning("application/x-vnd.Haiku-powermanagement")) {
+			_NotifyLowBattery();
+		}
 		fHasNotifiedLowBattery = true;
 	}
 
