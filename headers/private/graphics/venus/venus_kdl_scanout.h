@@ -27,7 +27,18 @@ extern "C" {
 #define VENUS_KDL_MAX_STRIDE		65536U
 #define VENUS_KDL_MAX_FB_BYTES		(128ULL * 1024ULL * 1024ULL)
 
-/* Intel IGD Display Plane register offsets relative to BAR0 + 0x70000 */
+/*
+ * Intel IGD Display Plane register offsets relative to BAR0 + 0x70000:
+ * - 0x180..0x188, 0x19c (DSPACNTR/DSPALINOFF/DSPASTRIDE/DSPASURF): Intel
+ *   Gen4-7.5 / IVB-HSW PRM Vol 3 Part 2 Display Registers (DSPACNTR 70180h):
+ *   6=BGRX 8:8:8:8, 0x0a (1010b)=BGRX 2:10:10:10 (0x08 is RGBX with R/B
+ *   swapped); intel_extreme.h (INTEL_DISPLAY_A_*).
+ * - 0x190 (PLANE_SIZE) & 0x1a4 (PLANE_OFFSET): HSW PRM Vol 2c (PRI_OFFSET),
+ *   SKL-TGL PRM Vol 2c (PLANE_SIZE_1_A p.434, PLANE_OFFSET_1_A p.431).
+ * - PLANE_CTL[27:24] (Gen9+ SKL PRM Vol 2c PLANE_CTL p.418): 0x02=RGB 2:10:10:10
+ *   (30-bit), 0x04=RGB 8:8:8:8, 0x0e=RGB 5:6:5. DSPACNTR[29:26] (Gen4-8 PRM):
+ *   4=RGB555, 5=RGB565, 6=BGRX8888, 0x0a=BGRX2101010.
+ */
 #define VENUS_IGD_DISP_PIPE_COUNT	4U	/* Pipes A..D (Gen12+ fits in 16 KiB) */
 #define VENUS_IGD_DISP_PIPE_STRIDE	0x1000U
 #define VENUS_IGD_DISP_PLANE_CTL	0x180U
@@ -42,6 +53,7 @@ extern "C" {
 #define VENUS_IGD_DISP_CTL_FMT_RGB15_GEN4	(4U << 26)
 #define VENUS_IGD_DISP_CTL_FMT_RGB16_GEN4	(5U << 26)
 #define VENUS_IGD_DISP_CTL_FMT_RGB32_GEN4	(6U << 26)
+#define VENUS_IGD_DISP_CTL_FMT_RGB30_GEN4	(0x0aU << 26)	/* BGRX 2:10:10:10 */
 #define VENUS_IGD_DISP_CTL_FMT_MASK_GEN9	(0x0fU << 24)
 #define VENUS_IGD_DISP_CTL_FMT_RGB16_GEN9	(0x0eU << 24)
 #define VENUS_IGD_DISP_CTL_FMT_RGB32_GEN9	(0x04U << 24)
@@ -150,6 +162,7 @@ venus_kdl_igd_ctl_matches_depth(uint32_t ctl, bool gen9_plus,
 		case 16U:	return fmt == VENUS_IGD_DISP_CTL_FMT_RGB16_GEN4;
 		case 24U:
 		case 32U:	return fmt == VENUS_IGD_DISP_CTL_FMT_RGB32_GEN4;
+		case 30U:	return fmt == VENUS_IGD_DISP_CTL_FMT_RGB30_GEN4;
 		default:	return false;
 	}
 }
@@ -195,7 +208,14 @@ venus_kdl_igd_check_pipe_fmt(const volatile uint32_t *disp_mmio, uint32_t pipe,
 	psize = reg[VENUS_IGD_DISP_PLANE_SIZE / 4U];
 	if (psize == UINT32_MAX)
 		return false;
-	if (psize != 0U && expected_height != 0U) {
+	/*
+	 * Check 0x190 (PLANE_SIZE, SKL PRM Vol 2c p.434) only on Gen9+: gen4_8
+	 * groups Gen4 and Haswell/Broadwell (where Pipes.cpp writes IMAGE_SIZE)
+	 * with ILK/SNB/IVB (where Pipes.cpp leaves 0x190 unwritten at firmware
+	 * defaults). With two equal-width displays and no preferred_pipe, scan
+	 * checks pipes in index order.
+	 */
+	if (gen9_plus && psize != 0U && expected_height != 0U) {
 		uint32_t plane_h = ((psize >> 16) & 0x1fffU) + 1U;
 		if (plane_h != expected_height)
 			return false;
@@ -247,6 +267,7 @@ venus_kdl_igd_check_pipe_fmt(const volatile uint32_t *disp_mmio, uint32_t pipe,
 	return false;
 }
 
+/* Legacy convenience wrappers pass expected_depth=0U (skip CTL format check). */
 static inline bool
 venus_kdl_igd_check_pipe(const volatile uint32_t *disp_mmio, uint32_t pipe,
 	uint32_t expected_stride, uint64_t map_size, uint64_t gmadr_bar_size,
@@ -297,6 +318,7 @@ venus_kdl_igd_probe_linear_plane_pipe_fmt(const volatile uint32_t *disp_mmio,
 	return false;
 }
 
+/* Legacy wrapper passing expected_depth=0U (skips CTL pixel-format check). */
 static inline bool
 venus_kdl_igd_probe_linear_plane_pipe(const volatile uint32_t *disp_mmio,
 	int preferred_pipe, uint32_t expected_stride, uint32_t expected_height,
@@ -307,6 +329,7 @@ venus_kdl_igd_probe_linear_plane_pipe(const volatile uint32_t *disp_mmio,
 		gmadr_bar_size, out_bar_offset);
 }
 
+/* Legacy wrapper passing expected_depth=0U (skips CTL pixel-format check). */
 static inline bool
 venus_kdl_igd_probe_linear_plane(const volatile uint32_t *disp_mmio,
 	uint32_t expected_stride, uint32_t expected_height,

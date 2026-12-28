@@ -308,7 +308,7 @@ venus_policy_open_parent_dir(const char *path, const char **out_base,
 
 static inline int
 venus_policy_atomic_write_file(const char *path, const char *content,
-	size_t len, bool do_fsync)
+	size_t len)
 {
 	const char *base = NULL;
 	int dirfd = venus_policy_open_parent_dir(path, &base, true);
@@ -342,8 +342,6 @@ venus_policy_atomic_write_file(const char *path, const char *content,
 	}
 
 	werr = venus_policy_write_all(fd, content, len);
-	if (werr == 0 && do_fsync && fsync(fd) != 0)
-		werr = venus_policy_errno_neg(errno);
 	if (close(fd) != 0 && werr == 0)
 		werr = venus_policy_errno_neg(errno);
 	if (werr == 0 && renameat(dirfd, tmpname, dirfd, base) != 0)
@@ -369,7 +367,7 @@ venus_dgpu_write_policy_file(const char *path, enum venus_dgpu_policy policy)
 		"MODE=%s\n", venus_dgpu_policy_name(policy));
 	if (clen <= 0 || (size_t)clen >= sizeof(content))
 		return venus_policy_errno_neg(EINVAL);
-	return venus_policy_atomic_write_file(path, content, (size_t)clen, false);
+	return venus_policy_atomic_write_file(path, content, (size_t)clen);
 }
 
 /* Returns true if AC is online or device is absent (ENOENT); false on error. */
@@ -429,16 +427,28 @@ venus_host_query_ac_online(void)
 	return venus_host_query_ac_online_in(VENUS_ACPI_AC_DIR);
 }
 
-/* Publish or remove dGPU state; stamps host boot time to detect stale files. */
+/*
+ * Publish or remove dGPU state. Intended only for the long-running gpu_microvm
+ * daemon: on Haiku it stamps writer PID + monotonic team_info.start_time so
+ * Time --update / set_real_time_clock_usecs() cannot hide the menu while
+ * gpu_microvm is alive (gpu_microvm's 1s loop also re-stamps BOOT_TIME); a
+ * short-lived tool's PID exits and falls back to BOOT_TIME.
+ */
 static inline int
 venus_dgpu_write_state_file(const char *path, bool has_dgpu, bool dgpu_active,
 	const char *igpu_name, const char *dgpu_name)
 {
 	char safe_igpu[64];
 	char safe_dgpu[64];
-	char content[288];
+	char content[352];
 	int64_t boot_sec;
 	int clen;
+#ifdef __HAIKU__
+	team_info tinfo;
+	int64_t start_us = 0;
+	if (get_team_info(B_CURRENT_TEAM, &tinfo) == B_OK && tinfo.start_time > 0)
+		start_us = (int64_t)tinfo.start_time;
+#endif
 
 	if (path == NULL || path[0] == '\0')
 		path = VENUS_DGPU_STATE_PATH;
@@ -465,12 +475,20 @@ venus_dgpu_write_state_file(const char *path, bool has_dgpu, bool dgpu_active,
 	venus_policy_sanitize_str(igpu_name, safe_igpu, sizeof(safe_igpu));
 	venus_policy_sanitize_str(dgpu_name, safe_dgpu, sizeof(safe_dgpu));
 	boot_sec = venus_policy_current_boot_time_sec();
+#ifdef __HAIKU__
+	clen = snprintf(content, sizeof(content),
+		"HAS_DGPU=1\nACTIVE=%u\nBOOT_TIME=%lld\nPID=%ld\nSTART_TIME=%lld\n"
+		"IGPU=%s\nDGPU=%s\n",
+		dgpu_active ? 1U : 0U, (long long)boot_sec, (long)getpid(),
+		(long long)start_us, safe_igpu, safe_dgpu);
+#else
 	clen = snprintf(content, sizeof(content),
 		"HAS_DGPU=1\nACTIVE=%u\nBOOT_TIME=%lld\nIGPU=%s\nDGPU=%s\n",
 		dgpu_active ? 1U : 0U, (long long)boot_sec, safe_igpu, safe_dgpu);
+#endif
 	if (clen <= 0 || (size_t)clen >= sizeof(content))
 		return venus_policy_errno_neg(EINVAL);
-	return venus_policy_atomic_write_file(path, content, (size_t)clen, false);
+	return venus_policy_atomic_write_file(path, content, (size_t)clen);
 }
 
 static inline bool
@@ -483,6 +501,8 @@ venus_dgpu_is_present_at(const char *path)
 	bool has_dgpu = false;
 	bool has_boot_time = false;
 	int64_t file_boot_sec = 0;
+	int64_t file_pid = 0;
+	int64_t file_start_us = 0;
 	int64_t cur_boot_sec;
 	char *cursor;
 
@@ -520,10 +540,31 @@ venus_dgpu_is_present_at(const char *path)
 				file_boot_sec = (int64_t)parsed;
 				has_boot_time = true;
 			}
+		} else if (strncmp(line, "PID=", 4) == 0) {
+			char *endp = NULL;
+			long long parsed = strtoll(line + 4, &endp, 10);
+			if (endp != line + 4 && *endp == '\0' && parsed > 0)
+				file_pid = (int64_t)parsed;
+		} else if (strncmp(line, "START_TIME=", 11) == 0) {
+			char *endp = NULL;
+			long long parsed = strtoll(line + 11, &endp, 10);
+			if (endp != line + 11 && *endp == '\0' && parsed > 0)
+				file_start_us = (int64_t)parsed;
 		}
 	}
 	if (!has_dgpu)
 		return false;
+	(void)file_pid;
+	(void)file_start_us;
+#ifdef __HAIKU__
+	if (file_pid > 0 && file_start_us > 0) {
+		team_info tinfo;
+		if (get_team_info((team_id)file_pid, &tinfo) == B_OK
+			&& (int64_t)tinfo.start_time == file_start_us) {
+			return true;
+		}
+	}
+#endif
 	cur_boot_sec = venus_policy_current_boot_time_sec();
 	if (cur_boot_sec > 0) {
 		int64_t diff;
