@@ -91,11 +91,14 @@ VideoView::VideoView(BRect frame, const char* name, uint32 resizeMask)
 	fGlobalSettingsListener(this),
 	fModeBLock("modeB overlay"),
 	fCachedWindowToken(-1),
+	fModeBOverlaySet(0),
 	fModeBOverlayActive(0),
 	fModeBZeroCopyActive(0),
+	fLastFrameSkippedCpuCopy(false),
 	fLastModeBToken(0),
 	fLastModeBSrcWidth(0),
-	fLastModeBSrcHeight(0)
+	fLastModeBSrcHeight(0),
+	fNodeManager(NULL)
 {
 	SetViewColor(B_TRANSPARENT_COLOR);
 	SetHighColor(0, 0, 0);
@@ -117,7 +120,7 @@ VideoView::VideoView(BRect frame, const char* name, uint32 resizeMask)
 
 VideoView::~VideoView()
 {
-	_ClearModeBOverlayNoLock();
+	_ClearModeBOverlay();
 	Settings::Default()->RemoveListener(&fGlobalSettingsListener);
 	delete fSubtitleBitmap;
 }
@@ -136,7 +139,7 @@ VideoView::AttachedToWindow()
 void
 VideoView::DetachedFromWindow()
 {
-	_ClearModeBOverlayNoLock();
+	_ClearModeBOverlay();
 	atomic_set(&fCachedWindowToken, -1);
 	BView::DetachedFromWindow();
 }
@@ -145,7 +148,7 @@ VideoView::DetachedFromWindow()
 void
 VideoView::Hide()
 {
-	_ClearModeBOverlayNoLock();
+	_ClearModeBOverlay();
 	BView::Hide();
 }
 
@@ -158,7 +161,7 @@ VideoView::Draw(BRect updateRect)
 	if (LockBitmap()) {
 		if (const BBitmap* bitmap = GetBitmap()) {
 			outSideVideoRegion.Exclude(fVideoFrame);
-			if (atomic_get(&fModeBOverlayActive) != 0)
+			if (atomic_get(&fModeBOverlayActive) != 0 || fLastFrameSkippedCpuCopy)
 				FillRect(fVideoFrame & updateRect);
 			else if (!fOverlayMode)
 				_DrawBitmap(bitmap);
@@ -173,6 +176,8 @@ VideoView::Draw(BRect updateRect)
 
 	if (fHasSubtitle)
 		_DrawSubtitle();
+	else
+		fSubtitleChanged = false;
 }
 
 
@@ -266,7 +271,7 @@ VideoView::SetBitmap(const BBitmap* bitmap,
 	// stop the nodes (Window -> NodeManager -> VideoConsumer -> VideoView
 	// -> Window).
 	if (!bitmap) {
-		_ClearModeBOverlayNoLock();
+		_ClearModeBOverlay();
 		return;
 	}
 	if (LockLooperWithTimeout(10000) != B_OK)
@@ -284,92 +289,105 @@ VideoView::SetBitmap(const BBitmap* bitmap,
 		bool skippedCpuCopy = overlayInfo != NULL
 			&& (overlayInfo->out_flags
 				& RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY) != 0;
-		bool canModeB = api.ready && window != NULL && winToken >= 0
+		bool canModeB = api.ready && fUseOverlays && window != NULL
+			&& winToken >= 0
 			&& overlayInfo != NULL && overlayInfo->out_scanout_token != 0
 			&& overlayInfo->out_src_width > 0
 			&& overlayInfo->out_src_height > 0
 			&& !fOverlayMode
 			&& (bitmap->Flags() & B_BITMAP_WILL_OVERLAY) == 0
-			&& !fHasSubtitle && fIsPlaying && !IsHidden()
+			&& !fHasSubtitle && !fSubtitleChanged
+			&& fIsPlaying && !IsHidden()
 			&& !(fIsFullscreen && fFullscreenControlsVisible);
 
 		bool modeBPresented = false;
+		uint32 retireToken = 0;
+		NodeManager* nodeManager = NULL;
 		if (canModeB) {
-			BRect frameInWindow = ConvertToScreen(fVideoFrame);
-			frameInWindow.OffsetBy(-window->Frame().LeftTop());
 			BAutolock modeBLocker(fModeBLock);
+			nodeManager = fNodeManager;
+			uint32 prev = fLastModeBToken;
 			bool active = false;
-			status_t st = api.set_window_3d_overlay(winToken,
-				overlayInfo->out_scanout_token, overlayInfo->out_src_width,
-				overlayInfo->out_src_height,
-				RENKU_VIDEO_OVERLAY_FLAG_SCANOUT_TOKEN,
-				frameInWindow.left, frameInWindow.top,
-				frameInWindow.right, frameInWindow.bottom, &active);
-			if (st == B_OK && active) {
-				atomic_set(&fModeBOverlayActive, 1);
-				atomic_set(&fModeBZeroCopyActive, 1);
-				fLastModeBToken = overlayInfo->out_scanout_token;
-				fLastModeBSrcWidth = overlayInfo->out_src_width;
-				fLastModeBSrcHeight = overlayInfo->out_src_height;
-				modeBPresented = true;
+			if (_ApplyModeBOverlayLocked(window, overlayInfo->out_scanout_token,
+					overlayInfo->out_src_width, overlayInfo->out_src_height,
+					&active)) {
+				if (prev != 0 && prev != overlayInfo->out_scanout_token)
+					retireToken = prev;
+				if (active) {
+					fLastFrameSkippedCpuCopy = skippedCpuCopy;
+					modeBPresented = true;
+				}
 			}
 		}
 
-		if (!modeBPresented) {
-			_ClearModeBOverlayNoLock();
+		if (retireToken != 0 && nodeManager != NULL)
+			nodeManager->RetireModeBToken(retireToken);
+		if (modeBPresented) {
+			UnlockBitmap();
+			UnlockLooper();
+			return;
+		}
+		if (overlayInfo != NULL && overlayInfo->out_scanout_token != 0) {
+			BAutolock modeBLocker(fModeBLock);
+			nodeManager = fNodeManager;
+			if (overlayInfo->out_scanout_token != fLastModeBToken && nodeManager != NULL)
+				nodeManager->RetireModeBToken(overlayInfo->out_scanout_token);
+		}
+		_ClearModeBOverlay(false);
+		fLastFrameSkippedCpuCopy = skippedCpuCopy;
 
-			if (fOverlayMode
-				|| (bitmap->Flags() & B_BITMAP_WILL_OVERLAY) != 0) {
-				if (!fOverlayMode) {
-					// init overlay
-					rgb_color key;
-					status_t ret = SetViewOverlay(bitmap, bitmap->Bounds(),
-						fVideoFrame, &key, B_FOLLOW_ALL,
-						B_OVERLAY_FILTER_HORIZONTAL
-							| B_OVERLAY_FILTER_VERTICAL);
-					if (ret == B_OK) {
-						fOverlayKeyColor = key;
-						SetLowColor(key);
-						snooze(20000);
-						FillRect(fVideoFrame, B_SOLID_LOW);
-						Sync();
-						// use overlay from here on
-						_SetOverlayMode(true);
+		if (fOverlayMode
+			|| (bitmap->Flags() & B_BITMAP_WILL_OVERLAY) != 0) {
+			if (!fOverlayMode) {
+				// init overlay
+				rgb_color key;
+				status_t ret = SetViewOverlay(bitmap, bitmap->Bounds(),
+					fVideoFrame, &key, B_FOLLOW_ALL,
+					B_OVERLAY_FILTER_HORIZONTAL | B_OVERLAY_FILTER_VERTICAL);
+				if (ret == B_OK) {
+					fOverlayKeyColor = key;
+					SetLowColor(key);
+					snooze(20000);
+					FillRect(fVideoFrame, B_SOLID_LOW);
+					Sync();
+					// use overlay from here on
+					_SetOverlayMode(true);
 
-						// update restrictions
-						overlay_restrictions restrictions;
-						if (bitmap->GetOverlayRestrictions(&restrictions) == B_OK)
-							fOverlayRestrictions = restrictions;
-					} else {
-						// try again next time
-						// synchronous draw
-						FillRect(fVideoFrame);
-						Sync();
-					}
+					// update restrictions
+					overlay_restrictions restrictions;
+					if (bitmap->GetOverlayRestrictions(&restrictions) == B_OK)
+						fOverlayRestrictions = restrictions;
 				} else {
-					// transfer overlay channel
-					rgb_color key;
-					SetViewOverlay(bitmap, bitmap->Bounds(), fVideoFrame,
-						&key, B_FOLLOW_ALL, B_OVERLAY_FILTER_HORIZONTAL
-							| B_OVERLAY_FILTER_VERTICAL
-							| B_OVERLAY_TRANSFER_CHANNEL);
+					// try again next time
+					// synchronous draw
+					FillRect(fVideoFrame);
+					Sync();
 				}
-			} else if (fOverlayMode
-				&& (bitmap->Flags() & B_BITMAP_WILL_OVERLAY) == 0) {
-				_SetOverlayMode(false);
-				ClearViewOverlay();
-				SetViewColor(B_TRANSPARENT_COLOR);
+			} else {
+				// transfer overlay channel
+				rgb_color key;
+				SetViewOverlay(bitmap, bitmap->Bounds(), fVideoFrame,
+					&key, B_FOLLOW_ALL, B_OVERLAY_FILTER_HORIZONTAL
+						| B_OVERLAY_FILTER_VERTICAL
+						| B_OVERLAY_TRANSFER_CHANNEL);
 			}
-			if (!fOverlayMode && !skippedCpuCopy) {
-				if (fSubtitleChanged) {
-					_LayoutSubtitle();
-					Invalidate(fVideoFrame | fSubtitleFrame);
-				} else if (fHasSubtitle
-					&& fVideoFrame.Intersects(fSubtitleFrame)) {
-					Invalidate(fVideoFrame);
-				} else
-					_DrawBitmap(bitmap);
-			}
+		} else if (fOverlayMode
+			&& (bitmap->Flags() & B_BITMAP_WILL_OVERLAY) == 0) {
+			_SetOverlayMode(false);
+			ClearViewOverlay();
+			SetViewColor(B_TRANSPARENT_COLOR);
+		}
+		if (!fOverlayMode && !skippedCpuCopy) {
+			if (fSubtitleChanged) {
+				_LayoutSubtitle();
+				Invalidate(fVideoFrame | fSubtitleFrame);
+			} else if (fHasSubtitle
+				&& fVideoFrame.Intersects(fSubtitleFrame)) {
+				Invalidate(fVideoFrame);
+			} else
+				_DrawBitmap(bitmap);
+		} else if (!fOverlayMode && fSubtitleChanged) {
+			Invalidate(fVideoFrame | fSubtitleFrame);
 		}
 
 		UnlockBitmap();
@@ -386,22 +404,91 @@ VideoView::IsModeBZeroCopyActive() const
 
 
 void
-VideoView::_ClearModeBOverlayNoLock()
+VideoView::SetNodeManager(NodeManager* manager)
 {
 	BAutolock modeBLocker(fModeBLock);
-	atomic_set(&fModeBZeroCopyActive, 0);
-	fLastModeBToken = 0;
-	fLastModeBSrcWidth = 0;
-	fLastModeBSrcHeight = 0;
-	if (atomic_get_and_set(&fModeBOverlayActive, 0) != 0) {
-		const RenkuOverlayApi& api = get_renku_overlay_api();
-		int32 winToken = atomic_get(&fCachedWindowToken);
-		if (api.ready && winToken >= 0) {
-			bool active = false;
-			api.set_window_3d_overlay(winToken, 0, 0, 0, 0, 0, 0, 0, 0,
-				&active);
+	fNodeManager = manager;
+}
+
+
+bool
+VideoView::_ApplyModeBOverlayLocked(BWindow* window, uint32 token,
+	uint32 srcWidth, uint32 srcHeight, bool* outActive)
+{
+	*outActive = false;
+	const RenkuOverlayApi& api = get_renku_overlay_api();
+	int32 winToken = atomic_get(&fCachedWindowToken);
+	if (!api.ready || window == NULL || winToken < 0 || token == 0)
+		return false;
+	BRect frameInWindow = ConvertToScreen(fVideoFrame);
+	frameInWindow.OffsetBy(-window->Frame().LeftTop());
+	status_t st = api.set_window_3d_overlay(winToken, token, srcWidth, srcHeight,
+		RENKU_VIDEO_OVERLAY_FLAG_SCANOUT_TOKEN, frameInWindow.left,
+		frameInWindow.top, frameInWindow.right, frameInWindow.bottom, outActive);
+	if (st != B_OK) {
+		atomic_set(&fModeBOverlaySet, 0);
+		atomic_set(&fModeBOverlayActive, 0);
+		atomic_set(&fModeBZeroCopyActive, 0);
+		fLastModeBToken = 0;
+		fLastModeBSrcWidth = 0;
+		fLastModeBSrcHeight = 0;
+		bool ignored = false;
+		api.set_window_3d_overlay(winToken, 0, 0, 0, 0, 0, 0, 0, 0, &ignored);
+		return false;
+	}
+	atomic_set(&fModeBOverlaySet, 1);
+	fLastModeBToken = token;
+	fLastModeBSrcWidth = srcWidth;
+	fLastModeBSrcHeight = srcHeight;
+	atomic_set(&fModeBOverlayActive, *outActive ? 1 : 0);
+	if (*outActive)
+		atomic_set(&fModeBZeroCopyActive, 1);
+	else
+		atomic_set(&fModeBZeroCopyActive, 0);
+	return true;
+}
+
+
+void
+VideoView::_ClearModeBOverlay(bool requestRedrawIfPaused)
+{
+	bool needInvalidate = false;
+	NodeManager* mgr = NULL;
+	uint32 retireToken = 0;
+	{
+		BAutolock modeBLocker(fModeBLock);
+		atomic_set(&fModeBZeroCopyActive, 0);
+		retireToken = fLastModeBToken;
+		fLastModeBToken = 0;
+		fLastModeBSrcWidth = 0;
+		fLastModeBSrcHeight = 0;
+		bool wasSet = atomic_get_and_set(&fModeBOverlaySet, 0) != 0;
+		bool wasActive = atomic_get_and_set(&fModeBOverlayActive, 0) != 0;
+		if (retireToken != 0 || (wasSet || wasActive))
+			mgr = fNodeManager;
+		if (wasSet || wasActive) {
+			const RenkuOverlayApi& api = get_renku_overlay_api();
+			int32 winToken = atomic_get(&fCachedWindowToken);
+			if (api.ready && winToken >= 0) {
+				bool active = false;
+				api.set_window_3d_overlay(winToken, 0, 0, 0, 0, 0, 0, 0, 0, &active);
+			}
+			needInvalidate = fLastFrameSkippedCpuCopy;
 		}
 	}
+
+	if (retireToken != 0 && mgr != NULL)
+		mgr->RetireModeBToken(retireToken);
+	if (needInvalidate) {
+		BWindow* window = Window();
+		if (window != NULL) {
+			BMessage message(MSG_INVALIDATE);
+			message.AddRect("dirty", fVideoFrame);
+			window->PostMessage(&message, this);
+		}
+	}
+	if (needInvalidate && requestRedrawIfPaused && !fIsPlaying && mgr != NULL)
+		mgr->RequestVideoFrameRedraw();
 }
 
 
@@ -418,7 +505,7 @@ VideoView::GetOverlayScaleLimits(float* minScale, float* maxScale) const
 void
 VideoView::OverlayScreenshotPrepare()
 {
-	_ClearModeBOverlayNoLock();
+	_ClearModeBOverlay(true);
 }
 
 
@@ -452,7 +539,7 @@ VideoView::IsOverlayActive()
 void
 VideoView::DisableOverlay()
 {
-	_ClearModeBOverlayNoLock();
+	_ClearModeBOverlay();
 
 	if (!fOverlayMode)
 		return;
@@ -491,7 +578,7 @@ VideoView::SetFullscreenControlsVisible(bool visible)
 	fFullscreenControlsVisible = visible;
 	fSendHideCounter = 0;
 	if (visible && fIsFullscreen)
-		_ClearModeBOverlayNoLock();
+		_ClearModeBOverlay(true);
 }
 
 
@@ -507,29 +594,12 @@ VideoView::SetVideoFrame(const BRect& frame)
 
 	fVideoFrame = frame;
 
-	if (atomic_get(&fModeBOverlayActive) != 0 && Window() != NULL) {
-		BRect frameInWindow = ConvertToScreen(fVideoFrame);
-		frameInWindow.OffsetBy(-Window()->Frame().LeftTop());
-		const RenkuOverlayApi& api = get_renku_overlay_api();
+	if (atomic_get(&fModeBOverlaySet) != 0 && Window() != NULL) {
 		BAutolock modeBLocker(fModeBLock);
-		int32 winToken = atomic_get(&fCachedWindowToken);
-		if (atomic_get(&fModeBOverlayActive) != 0 && fLastModeBToken != 0
-			&& api.ready && winToken >= 0) {
-			bool active = false;
-			status_t st = api.set_window_3d_overlay(winToken, fLastModeBToken,
-				fLastModeBSrcWidth, fLastModeBSrcHeight,
-				RENKU_VIDEO_OVERLAY_FLAG_SCANOUT_TOKEN,
-				frameInWindow.left, frameInWindow.top,
-				frameInWindow.right, frameInWindow.bottom, &active);
-			if (st != B_OK || !active) {
-				atomic_set(&fModeBZeroCopyActive, 0);
-				atomic_set(&fModeBOverlayActive, 0);
-				fLastModeBToken = 0;
-				fLastModeBSrcWidth = 0;
-				fLastModeBSrcHeight = 0;
-				api.set_window_3d_overlay(winToken, 0, 0, 0, 0, 0, 0, 0, 0,
-					&active);
-			}
+		bool active = false;
+		if (atomic_get(&fModeBOverlaySet) != 0 && fLastModeBToken != 0) {
+			_ApplyModeBOverlayLocked(Window(), fLastModeBToken,
+				fLastModeBSrcWidth, fLastModeBSrcHeight, &active);
 		}
 	}
 
@@ -548,7 +618,7 @@ VideoView::SetSubTitle(const char* text)
 		fSubtitleChanged = true;
 	} else {
 		fHasSubtitle = true;
-		_ClearModeBOverlayNoLock();
+		_ClearModeBOverlay(true);
 		// If the subtitle frame still needs to be invalidated during
 		// normal playback, make sure we don't unset the fSubtitleChanged
 		// flag. It will be reset after drawing the subtitle once.

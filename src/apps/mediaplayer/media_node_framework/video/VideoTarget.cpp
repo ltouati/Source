@@ -55,6 +55,12 @@ VideoTarget::IsModeBZeroCopyActive() const
 }
 
 
+void
+VideoTarget::SetNodeManager(NodeManager* /*manager*/)
+{
+}
+
+
 const BBitmap*
 VideoTarget::GetBitmap() const
 {

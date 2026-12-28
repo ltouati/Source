@@ -576,12 +576,12 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 	}
 
 	bool recycle = true;
+	renku_video_overlay_io overlayIo;
+	bool hasOverlay = renku_video_overlay_unpack_reserved(
+		buffer->Header()->u.raw_video._reserved_, &overlayIo) != 0;
 	bigtime_t now = TimeSource()->Now();
 	if (RunMode() == B_OFFLINE
 		|| now < buffer->Header()->start_time + kMaxBufferLateness) {
-		renku_video_overlay_io overlayIo;
-		bool hasOverlay = renku_video_overlay_unpack_reserved(
-			buffer->Header()->u.raw_video._reserved_, &overlayIo) != 0;
 		bool skippedCpuCopy = hasOverlay
 			&& (overlayIo.out_flags
 				& RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY) != 0;
@@ -612,9 +612,16 @@ VideoConsumer::_HandleBuffer(BBuffer* buffer)
 				recycle = false;
 			}
 			fLastBufferIndex = index;
+		} else if (hasOverlay && overlayIo.out_scanout_token != 0
+			&& fManager != NULL) {
+			fManager->RetireModeBToken(overlayIo.out_scanout_token);
 		}
 		fTargetLock.Unlock();
 	} else {
+		if (hasOverlay && overlayIo.out_scanout_token != 0
+			&& fManager != NULL) {
+			fManager->RetireModeBToken(overlayIo.out_scanout_token);
+		}
 		// Drop the buffer if it's too late.
 		if (fManager->LockWithTimeout(10000) == B_OK) {
 			fManager->FrameDropped();

@@ -11,6 +11,7 @@
 
 #include "ListenerAdapter.h"
 #include "VideoTarget.h"
+#include "NodeManager.h"
 
 
 enum {
@@ -42,6 +43,7 @@ public:
 	virtual	void				SetBitmap(const BBitmap* bitmap,
 									const renku_video_overlay_io* overlayInfo);
 	virtual	bool				IsModeBZeroCopyActive() const;
+	virtual	void				SetNodeManager(NodeManager* manager);
 
 	// VideoView
 			void				GetOverlayScaleLimits(float* minScale,
@@ -68,7 +70,11 @@ private:
 			void				_AdoptGlobalSettings();
 			void				_SetOverlayMode(bool overlayMode);
 			void				_LayoutSubtitle();
-			void				_ClearModeBOverlayNoLock();
+			void				_ClearModeBOverlay(
+									bool requestRedrawIfPaused = false);
+			bool				_ApplyModeBOverlayLocked(BWindow* window,
+									uint32 token, uint32 srcWidth,
+									uint32 srcHeight, bool* outActive);
 
 private:
 			BRect				fVideoFrame;
@@ -97,11 +103,14 @@ private:
 			// RenkuOS Reverse Venus Mode-B zero-readback video overlay state
 			BLocker				fModeBLock;
 			int32				fCachedWindowToken;
+			int32				fModeBOverlaySet;
 			int32				fModeBOverlayActive;
 			int32				fModeBZeroCopyActive;
+			bool				fLastFrameSkippedCpuCopy;
 			uint32				fLastModeBToken;
 			uint32				fLastModeBSrcWidth;
 			uint32				fLastModeBSrcHeight;
+			NodeManager*		fNodeManager;
 };
 
 #endif // VIDEO_VIEW_H

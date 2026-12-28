@@ -33,6 +33,7 @@ typedef uint32_t renku_overlay_u32_t;
 /* Caller -> Decoder request flags */
 #define RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT	(1U << 0)
 #define RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY	(1U << 1)
+#define RENKU_VIDEO_OVERLAY_REQ_FORCE_DECODE	(1U << 2)
 
 /* Decoder -> Caller result flags */
 #define RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY	(1U << 0)
@@ -40,24 +41,23 @@ typedef uint32_t renku_overlay_u32_t;
 /* Window 3D overlay flag matching VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN */
 #define RENKU_VIDEO_OVERLAY_FLAG_SCANOUT_TOKEN	(1U << 2)
 
+#define RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS	4U
+
 struct renku_video_overlay_io {
-	uint32_t magic;				/* Must equal RENKU_VIDEO_OVERLAY_MAGIC */
-	uint32_t req_flags;			/* RENKU_VIDEO_OVERLAY_REQ_* */
-	uint32_t out_scanout_token;	/* >0 when Mode-B scanout token is exported */
-	uint32_t out_src_width;		/* Decoded video width in pixels */
-	uint32_t out_src_height;	/* Decoded video height in pixels */
-	uint32_t out_flags;			/* RENKU_VIDEO_OVERLAY_OUT_* */
+	renku_overlay_u32_t magic;				/* Must equal RENKU_VIDEO_OVERLAY_MAGIC */
+	renku_overlay_u32_t req_flags;			/* RENKU_VIDEO_OVERLAY_REQ_* */
+	renku_overlay_u32_t out_scanout_token;	/* >0 when Mode-B scanout token is exported */
+	renku_overlay_u32_t out_src_width;		/* Decoded video width in pixels */
+	renku_overlay_u32_t out_src_height;		/* Decoded video height in pixels */
+	renku_overlay_u32_t out_flags;			/* RENKU_VIDEO_OVERLAY_OUT_* */
+	renku_overlay_u32_t in_release_count;	/* Number of retired tokens to release */
+	renku_overlay_u32_t in_release_tokens[RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS];
 };
 #if defined(__cplusplus) && __cplusplus >= 201103L
-static_assert(sizeof(struct renku_video_overlay_io) == 24,
-	"renku_video_overlay_io size mismatch");
-#elif !defined(__cplusplus) && defined(__STDC_VERSION__) \
-	&& __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct renku_video_overlay_io) == 24,
-	"renku_video_overlay_io size mismatch");
+static_assert(sizeof(struct renku_video_overlay_io) == 44, "size mismatch");
 #else
 typedef char renku_video_overlay_io_size_check[
-	sizeof(struct renku_video_overlay_io) == 24 ? 1 : -1];
+	sizeof(struct renku_video_overlay_io) == 44 ? 1 : -1];
 #endif
 
 static inline void
@@ -74,11 +74,7 @@ renku_video_overlay_pack_reserved(renku_overlay_u32_t reserved[8],
 		reserved[3] = (renku_overlay_u32_t)io->out_src_height;
 		reserved[4] = (renku_overlay_u32_t)io->out_flags;
 	} else {
-		reserved[0] = 0;
-		reserved[1] = 0;
-		reserved[2] = 0;
-		reserved[3] = 0;
-		reserved[4] = 0;
+		memset(reserved, 0, sizeof(reserved[0]) * 5);
 	}
 }
 
@@ -88,16 +84,16 @@ renku_video_overlay_unpack_reserved(const renku_overlay_u32_t reserved[8],
 {
 	if (reserved == NULL || out_io == NULL)
 		return 0;
-	if ((uint32_t)reserved[0] != RENKU_VIDEO_OVERLAY_MAGIC
+	if ((renku_overlay_u32_t)reserved[0] != (renku_overlay_u32_t)RENKU_VIDEO_OVERLAY_MAGIC
 		|| reserved[1] == 0) {
 		return 0;
 	}
 	memset(out_io, 0, sizeof(*out_io));
-	out_io->magic = RENKU_VIDEO_OVERLAY_MAGIC;
-	out_io->out_scanout_token = (uint32_t)reserved[1];
-	out_io->out_src_width = (uint32_t)reserved[2];
-	out_io->out_src_height = (uint32_t)reserved[3];
-	out_io->out_flags = (uint32_t)reserved[4];
+	out_io->magic = (renku_overlay_u32_t)RENKU_VIDEO_OVERLAY_MAGIC;
+	out_io->out_scanout_token = reserved[1];
+	out_io->out_src_width = reserved[2];
+	out_io->out_src_height = reserved[3];
+	out_io->out_flags = reserved[4];
 	return 1;
 }
 

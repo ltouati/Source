@@ -198,11 +198,30 @@ private:
 			int32				fLastHeight;
 			enum AVPixelFormat	fLastPixfmt;
 
+			void				_ClearVenusGopHistory();
+			void				_RecordVenusGopPacket(const AVPacket* packet);
+			void				_VenusDecodeOptions(bool* wantBgra,
+									bool* exportScanout,
+									bool* skipCpuCopy) const;
+			bool				_ReplayVenusGop(bool stayOnVenus,
+									bool* gotFrame);
+			status_t			_FinishVenusFrame(bool exportScanout,
+									bool skipCpuCopy, uint32 scanoutToken,
+									bool skippedCpu, bool canReplayGop);
+
 			VenusVideoBridge*	fVenusVideo;
 			struct renku_video_overlay_io* fVenusOverlayIo;
 			uint32				fVenusScanoutToken;
 			bool				fVenusSkippedCpuCopy;
 			bool				fVenusInterlacedSeen;
+			bool				fVenusFormatChangePending;
+			bool				fTempPacketRecorded;
+			AVPacket**			fVenusGopPackets;
+			size_t				fVenusGopCount;
+			size_t				fVenusGopBytes;
+			int64				fVenusGopDecodedCount;
+			int64				fVenusSoftwareSkipCount;
+			bool				fVenusGopOverflow;
 };
 
 #endif // AVCODEC_DECODER_H

@@ -196,11 +196,13 @@ MediaTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
 		target = fFitBuffer;
 	}
 
+	const bool exactFit = fits
+		&& decoded.line_count == format.display.line_count;
 	// read a frame
 	int64 frameCount = 1;
 	// TODO: how does this work for interlaced video (field count > 1)?
 	media_header mediaHeader;
-	if (overlayInfo != NULL && !singleFrame && fits) {
+	if (overlayInfo != NULL && !singleFrame && exactFit) {
 		media_decode_info decodeInfo;
 		decodeInfo.codec_data = overlayInfo;
 		decodeInfo.codec_data_size = sizeof(*overlayInfo);
@@ -210,7 +212,7 @@ MediaTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
 		ret = fVideoTrack->ReadFrames(target, &frameCount, &mediaHeader);
 	}
 
-	bool skippedCpuCopy = overlayInfo != NULL && !singleFrame && fits
+	bool skippedCpuCopy = overlayInfo != NULL && !singleFrame && exactFit
 		&& (overlayInfo->out_flags
 			& RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY) != 0;
 

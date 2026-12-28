@@ -76,6 +76,14 @@ public:
 			fVTable->reset(fHandle);
 	}
 
+	void ReleaseScanout(uint32 scanoutToken)
+	{
+		if (fHandle != NULL && fVTable != NULL
+			&& fVTable->release_scanout != NULL && scanoutToken != 0) {
+			fVTable->release_scanout(fHandle, scanoutToken);
+		}
+	}
+
 	const char* DriverName() const
 	{
 		if (fHandle != NULL && fVTable != NULL && fVTable->driver_name != NULL)
@@ -96,19 +104,40 @@ private:
 		bool* outFrameReady, uint32* outScanoutToken,
 		bool* outSkippedCpuCopy);
 	typedef void (*reset_fn)(void* handle);
+	typedef void (*release_scanout_fn)(void* handle, uint32 scanoutToken);
 	typedef const char* (*driver_name_fn)(const void* handle);
+	typedef uint32 (*abi_version_fn)(void);
 
 	struct VTable {
-		create_fn		create;
-		destroy_fn		destroy;
-		decode_fn		decode;
-		flush_fn		flush;
-		reset_fn		reset;
-		driver_name_fn	driver_name;
+		create_fn			create;
+		destroy_fn			destroy;
+		decode_fn			decode;
+		flush_fn			flush;
+		reset_fn			reset;
+		release_scanout_fn	release_scanout;
+		driver_name_fn		driver_name;
 	};
 
 	VenusVideoBridge(const VTable* vt, void* handle)
 		: fVTable(vt), fHandle(handle) {}
+
+#ifndef VENUS_VIDEO_BRIDGE_PATH
+#define VENUS_VIDEO_BRIDGE_PATH "/boot/system/lib/libvenus_video_bridge.so"
+#endif
+
+	template <typename Fn>
+	static void _LoadSym(void* lib, const char* name, Fn* out)
+	{
+		void* sym = dlsym(lib, name);
+		if (sym != NULL)
+			memcpy(out, &sym, sizeof(*out));
+	}
+
+	static inline uint32 ExpectedAbiVersion()
+	{
+		return ((uint32)LIBAVUTIL_VERSION_MAJOR << 16)
+			| ((uint32)sizeof(AVFrame) & 0xFFFFU);
+	}
 
 	static const VTable* _LoadVTable()
 	{
@@ -121,31 +150,21 @@ private:
 		if (!sLoaded) {
 			sLoaded = true;
 			memset(&sVTable, 0, sizeof(sVTable));
-			void* lib = dlopen("/boot/system/lib/libvenus_video_bridge.so",
-				RTLD_NOW | RTLD_LOCAL);
+			void* lib = dlopen(VENUS_VIDEO_BRIDGE_PATH, RTLD_NOW | RTLD_LOCAL);
 			if (lib != NULL) {
-				void* sym;
-				sym = dlsym(lib, "renku_venus_video_create");
-				if (sym != NULL)
-					memcpy(&sVTable.create, &sym, sizeof(sVTable.create));
-				sym = dlsym(lib, "renku_venus_video_destroy");
-				if (sym != NULL)
-					memcpy(&sVTable.destroy, &sym, sizeof(sVTable.destroy));
-				sym = dlsym(lib, "renku_venus_video_decode");
-				if (sym != NULL)
-					memcpy(&sVTable.decode, &sym, sizeof(sVTable.decode));
-				sym = dlsym(lib, "renku_venus_video_flush");
-				if (sym != NULL)
-					memcpy(&sVTable.flush, &sym, sizeof(sVTable.flush));
-				sym = dlsym(lib, "renku_venus_video_reset");
-				if (sym != NULL)
-					memcpy(&sVTable.reset, &sym, sizeof(sVTable.reset));
-				sym = dlsym(lib, "renku_venus_video_driver_name");
-				if (sym != NULL) {
-					memcpy(&sVTable.driver_name, &sym,
-						sizeof(sVTable.driver_name));
-				}
-				if (sVTable.create != NULL && sVTable.destroy != NULL
+				abi_version_fn abiVersion = NULL;
+				_LoadSym(lib, "renku_venus_video_abi_version", &abiVersion);
+				_LoadSym(lib, "renku_venus_video_create", &sVTable.create);
+				_LoadSym(lib, "renku_venus_video_destroy", &sVTable.destroy);
+				_LoadSym(lib, "renku_venus_video_decode", &sVTable.decode);
+				_LoadSym(lib, "renku_venus_video_flush", &sVTable.flush);
+				_LoadSym(lib, "renku_venus_video_reset", &sVTable.reset);
+				_LoadSym(lib, "renku_venus_video_release_scanout",
+					&sVTable.release_scanout);
+				_LoadSym(lib, "renku_venus_video_driver_name",
+					&sVTable.driver_name);
+				if (abiVersion != NULL && abiVersion() == ExpectedAbiVersion()
+					&& sVTable.create != NULL && sVTable.destroy != NULL
 					&& sVTable.decode != NULL && sVTable.flush != NULL
 					&& sVTable.reset != NULL) {
 					sValid = true;
