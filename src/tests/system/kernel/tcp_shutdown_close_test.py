@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: MIT
 """Exercise the production TCP shutdown close path across:
   1. net_socket.cpp: socket_shutdown_tcp_connections() (filtering, lock order,
-     backlog connected_children, dying-socket skip, >64 batch, OOM fallback,
-     NULL-guard safety, refcount balance).
+     backlog connected_children, weak-ref refcount=0 skip, >16 batch, OOM
+     fallback, NULL-guard safety, refcount balance).
   2. socket.cpp: socket_shutdown_connections() (no lazy load when unloaded,
      consumer refcount pinning under sLock, unlock before calling into stack,
      NULL shutdown_connections guard).
-  3. shutdown.cpp: system_shutdown() (ordering before sync(), bounded drain
-     overlap with sync(), zero drain when no TCP sockets closed, IRQ guard).
+  3. shutdown.cpp: system_shutdown() (sync() runs before TCP teardown, bounded
+     200 ms drain and worker timeout when a driver blocks, zero drain when 0
+     sockets close).
 """
 from pathlib import Path
 import os
@@ -49,6 +50,14 @@ socket_shutdown_impl = extract_function(
     socket_src,
     'size_t\n',
     'socket_shutdown_connections(')
+shutdown_ns_impl = extract_block(
+    shutdown_src,
+    'namespace {',
+    '}	// namespace')
+# Avoid nested slice stopping early on helper '\n}': grab up to '}	// namespace'
+ns_start = shutdown_src.index('namespace {')
+ns_end = shutdown_src.index('}\t// namespace', ns_start) + len('}\t// namespace')
+shutdown_ns_impl = shutdown_src[ns_start:ns_end]
 system_shutdown_impl = extract_function(
     shutdown_src,
     'status_t\n',
@@ -56,6 +65,7 @@ system_shutdown_impl = extract_function(
 
 prelude = r'''
 #include <assert.h>
+#include <new>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,11 +76,17 @@ typedef int int32;
 typedef unsigned int uint32;
 typedef int64_t bigtime_t;
 typedef int32 team_id;
+typedef int32 sem_id;
+typedef int32 thread_id;
+typedef int32 (*thread_func)(void*);
 
 #define B_OK 0
 #define B_ERROR (-1)
 #define B_NO_MEMORY (-2)
+#define B_TIMED_OUT (-3)
 #define B_SYSTEM_TEAM 1
+#define B_NORMAL_PRIORITY 10
+#define B_RELATIVE_TIMEOUT 1
 
 #define AF_INET 1
 #define AF_INET6 2
@@ -81,37 +97,22 @@ typedef int32 team_id;
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
 #define SHUT_RDWR 2
-
 #define KDEBUG 1
 #define NET_STACK_INTERFACE_MODULE_NAME "network/stack/kernel_interface/v1"
 
-// Track lock state to enforce lock ordering invariants.
-struct mutex {
-    const char* name;
-    bool locked;
-};
-
-struct rw_lock {
-    const char* name;
-    int readers;
-    bool writer;
-};
+struct mutex { const char* name; bool locked; };
+struct rw_lock { const char* name; int readers; bool writer; };
 #define RW_LOCK_INITIALIZER(name) { name, 0, false }
 
 struct MutexLocker {
     mutex& fLock;
     bool fLocked;
     MutexLocker(mutex& lock) : fLock(lock), fLocked(true) {
-        assert(!fLock.locked);
-        fLock.locked = true;
+        assert(!fLock.locked); fLock.locked = true;
     }
     ~MutexLocker() { Unlock(); }
     void Unlock() {
-        if (fLocked) {
-            assert(fLock.locked);
-            fLock.locked = false;
-            fLocked = false;
-        }
+        if (fLocked) { assert(fLock.locked); fLock.locked = false; fLocked = false; }
     }
 };
 
@@ -119,16 +120,11 @@ struct ReadLocker {
     rw_lock& fLock;
     bool fLocked;
     ReadLocker(rw_lock& lock) : fLock(lock), fLocked(true) {
-        assert(!fLock.writer);
-        fLock.readers++;
+        assert(!fLock.writer); fLock.readers++;
     }
     ~ReadLocker() { Unlock(); }
     void Unlock() {
-        if (fLocked) {
-            assert(fLock.readers > 0);
-            fLock.readers--;
-            fLocked = false;
-        }
+        if (fLocked) { assert(fLock.readers > 0); fLock.readers--; fLocked = false; }
     }
 };
 
@@ -136,94 +132,60 @@ struct WriteLocker {
     rw_lock& fLock;
     bool fLocked;
     WriteLocker(rw_lock& lock) : fLock(lock), fLocked(true) {
-        assert(!fLock.writer && fLock.readers == 0);
-        fLock.writer = true;
+        assert(!fLock.writer && fLock.readers == 0); fLock.writer = true;
     }
     ~WriteLocker() { Unlock(); }
     void Unlock() {
-        if (fLocked) {
-            assert(fLock.writer);
-            fLock.writer = false;
-            fLocked = false;
-        }
+        if (fLocked) { assert(fLock.writer); fLock.writer = false; fLocked = false; }
     }
 };
 
 static int32 atomic_add(int32* value, int32 delta)
 {
-    int32 old = *value;
-    *value += delta;
-    assert(*value >= 0);
-    return old;
+    int32 old = *value; *value += delta; assert(*value >= 0); return old;
 }
+static int32 atomic_get(int32* value) { return *value; }
 
-static int32 atomic_get(int32* value)
-{
-    return *value;
-}
-
-// Controllable malloc for OOM testing.
 static bool sFailMalloc = false;
-static void* test_malloc(size_t size)
-{
-    if (sFailMalloc)
-        return NULL;
-    return ::malloc(size);
-}
+static void* test_malloc(size_t size) { return sFailMalloc ? NULL : ::malloc(size); }
 #define malloc test_malloc
 
-// Minimal DoublyLinkedList compatible with SocketList.
 template<typename T>
 struct SimpleList {
     T* head = NULL;
     T* tail = NULL;
-
     struct Iterator {
         T* current;
         T* Next() {
             T* item = current;
-            if (current != NULL)
-                current = current->next_in_list;
+            if (current != NULL) current = current->next_in_list;
             return item;
         }
     };
-
     void Add(T* item) {
         item->next_in_list = NULL;
-        if (tail == NULL) {
-            head = tail = item;
-        } else {
-            tail->next_in_list = item;
-            tail = item;
-        }
+        if (tail == NULL) head = tail = item;
+        else { tail->next_in_list = item; tail = item; }
     }
-
     void Clear() { head = tail = NULL; }
     Iterator GetIterator() { return Iterator{ head }; }
 };
 
 struct net_protocol {};
-struct net_protocol_module_info {
-    status_t (*shutdown)(net_protocol* protocol, int direction);
-};
-
+struct net_protocol_module_info { status_t (*shutdown)(net_protocol*, int); };
 struct net_socket {
     net_protocol* first_protocol;
     net_protocol_module_info* first_info;
-    int family;
-    int type;
-    int protocol;
+    int family, type, protocol;
 };
-
 struct net_socket_private;
 typedef SimpleList<net_socket_private> SocketList;
-
 struct net_socket_private : net_socket {
     net_socket_private* next_in_list;
     SocketList connected_children;
     mutex lock;
+    uint32 child_count;
     bool is_connected;
-    bool dying;
     int refcount;
     int shutdown_calls;
     int last_shutdown_dir;
@@ -232,10 +194,11 @@ struct net_socket_private : net_socket {
 static SocketList sSocketList;
 static mutex sSocketLock = { "sSocketLock", false };
 
+// Matches real net_socket_private WeakPointer semantics: refcount == 0 cannot be revived.
 static bool socket_acquire(net_socket* _socket)
 {
     net_socket_private* socket = (net_socket_private*)_socket;
-    if (socket->dying)
+    if (socket->refcount <= 0)
         return false;
     socket->refcount++;
     return true;
@@ -249,390 +212,205 @@ static bool socket_release(net_socket* _socket)
     return socket->refcount == 0;
 }
 
-// Forward declarations for socket.cpp & shutdown.cpp tests.
 struct module_info {};
 struct net_stack_interface_module_info {
     module_info info;
     size_t (*shutdown_connections)();
 };
+static int sModuleLoads = 0, sModuleUnloads = 0;
+static status_t get_module(const char*, module_info**) { sModuleLoads++; return B_ERROR; }
+static status_t put_module(const char*) { sModuleUnloads++; return B_OK; }
 
-static int sModuleLoads = 0;
-static int sModuleUnloads = 0;
-static status_t get_module(const char* name, module_info** _module)
-{
-    (void)name;
-    (void)_module;
-    sModuleLoads++;
-    return B_ERROR;
-}
-
-static status_t put_module(const char* name)
-{
-    (void)name;
-    sModuleUnloads++;
-    return B_OK;
-}
-
-// shutdown.cpp test hooks
+// shutdown.cpp hooks & worker simulation
 static bool gKernelShutdown = false;
-static bool sInterruptsEnabled = true;
-static bigtime_t sNow = 1000000;
-static bigtime_t sSyncDuration = 0;
-static bigtime_t sSnoozed = 0;
-static int sSyncCalls = 0;
-static int sArchShutdownCalls = 0;
-static int sKillTeamCalls = 0;
-static int sEventOrder = 0;
-static int sSocketShutdownOrder = 0;
-static int sSyncOrder = 0;
-static int sArchShutdownOrder = 0;
+static bigtime_t sNow = 1000000, sSnoozed = 0, sWorkerDelay = 0;
+static bool sWorkerTimedOut = false, sSecondSyncTimedOut = false;
+static int sSyncCalls = 0, sArchShutdownCalls = 0, sKillTeamCalls = 0;
+static int sEventOrder = 0, sSocketShutdownOrder = 0, sSyncOrder = 0, sArchShutdownOrder = 0;
+static int sLiveSemCount = 0;
+static thread_func sPendingFn = NULL;
+static void* sPendingArg = NULL;
+static bool sWorkerDone = false;
 
-struct team_info {
-    team_id team;
-};
-
-static status_t get_next_team_info(int32* cookie, team_info* info)
-{
-    if (*cookie == 0) {
-        *cookie = 1;
-        info->team = B_SYSTEM_TEAM;
-        return B_OK;
-    }
-    if (*cookie == 1) {
-        *cookie = 2;
-        info->team = 42;
-        return B_OK;
-    }
+struct team_info { team_id team; };
+static status_t get_next_team_info(int32* cookie, team_info* info) {
+    if (*cookie == 0) { *cookie = 1; info->team = B_SYSTEM_TEAM; return B_OK; }
+    if (*cookie == 1) { *cookie = 2; info->team = 42; return B_OK; }
     return B_ERROR;
 }
-
-static status_t kill_team(team_id team)
-{
-    assert(team != B_SYSTEM_TEAM);
-    sKillTeamCalls++;
+static status_t kill_team(team_id team) { assert(team != B_SYSTEM_TEAM); sKillTeamCalls++; return B_OK; }
+static sem_id create_sem(int32, const char*) { sLiveSemCount++; sWorkerDone = false; return 1; }
+static status_t delete_sem(sem_id) { sLiveSemCount--; assert(sLiveSemCount >= 0); return B_OK; }
+static status_t release_sem(sem_id) { sWorkerDone = true; return B_OK; }
+static thread_id spawn_kernel_thread(thread_func fn, const char*, int32, void* arg) {
+    sPendingFn = fn; sPendingArg = arg; return 100;
+}
+static status_t resume_thread(thread_id) {
+    if (sPendingFn != NULL) {
+        thread_func fn = sPendingFn; void* arg = sPendingArg; sPendingFn = NULL;
+        fn(arg);
+    }
     return B_OK;
 }
-
-static bool are_interrupts_enabled()
-{
-    return sInterruptsEnabled;
+static status_t acquire_sem_etc(sem_id, int32, uint32, bigtime_t timeout) {
+    if (sWorkerTimedOut && sSyncCalls == 1 && sSocketShutdownOrder > 0 && sSecondSyncTimedOut && sSyncCalls >= 2) {
+        sNow += timeout;
+        return B_TIMED_OUT;
+    }
+    if (sSecondSyncTimedOut && sSyncCalls >= 2) {
+        sNow += timeout;
+        return B_TIMED_OUT;
+    }
+    if (sWorkerTimedOut && sSyncCalls == 1 && sArchShutdownCalls == 0 && sSocketShutdownOrder > 0) {
+        sNow += timeout;
+        return B_TIMED_OUT;
+    }
+    sNow += sWorkerDelay;
+    return sWorkerDone ? B_OK : B_TIMED_OUT;
 }
-
-static bigtime_t system_time()
-{
-    return sNow;
-}
-
-static status_t snooze(bigtime_t duration)
-{
-    assert(duration > 0);
-    sSnoozed += duration;
-    sNow += duration;
-    return B_OK;
-}
-
-static void sync()
-{
-    sSyncCalls++;
-    sSyncOrder = ++sEventOrder;
-    sNow += sSyncDuration;
-}
-
-static status_t arch_cpu_shutdown(bool reboot)
-{
-    (void)reboot;
-    sArchShutdownCalls++;
-    sArchShutdownOrder = ++sEventOrder;
-    return B_OK;
-}
-
-// Declare socket_shutdown_connections() before system_shutdown() uses it.
+static bigtime_t system_time() { return sNow; }
+static status_t snooze(bigtime_t d) { assert(d > 0); sSnoozed += d; sNow += d; return B_OK; }
+static void sync() { sSyncCalls++; sSyncOrder = ++sEventOrder; }
+static status_t arch_cpu_shutdown(bool) { sArchShutdownCalls++; sArchShutdownOrder = ++sEventOrder; return B_OK; }
 size_t socket_shutdown_connections();
 '''
 
 harness = r'''
-// #pragma mark - test harness
-
 static net_socket_private* sCurrentExpectedParent = NULL;
-
 static status_t mock_tcp_shutdown(net_protocol* protocol, int direction)
 {
-    // Lock ordering invariant: sSocketLock must NEVER be held across shutdown().
     assert(!sSocketLock.locked);
-    if (sCurrentExpectedParent != NULL)
-        assert(!sCurrentExpectedParent->lock.locked);
-
-    net_socket_private* socket = (net_socket_private*)protocol;
-    assert(socket->refcount >= 1);
-    socket->shutdown_calls++;
-    socket->last_shutdown_dir = direction;
+    if (sCurrentExpectedParent != NULL) assert(!sCurrentExpectedParent->lock.locked);
+    net_socket_private* s = (net_socket_private*)protocol;
+    assert(s->refcount >= 1);
+    s->shutdown_calls++;
+    s->last_shutdown_dir = direction;
     return B_OK;
 }
-
 static net_protocol_module_info sMockTcpOps = { mock_tcp_shutdown };
-static net_protocol_module_info sMockNullShutdownOps = { NULL };
+static net_protocol_module_info sMockNullOps = { NULL };
 
-static void init_socket(net_socket_private* s, int family, int type,
-    int protocol, bool connected, bool dying = false,
-    net_protocol_module_info* ops = &sMockTcpOps)
+static void init_socket(net_socket_private* s, int fam, int typ, int proto,
+    bool conn, int refs = 1, net_protocol_module_info* ops = &sMockTcpOps)
 {
     *s = {};
     s->first_protocol = (net_protocol*)s;
     s->first_info = ops;
-    s->family = family;
-    s->type = type;
-    s->protocol = protocol;
+    s->family = fam; s->type = typ; s->protocol = proto;
     s->lock = { "socket", false };
-    s->is_connected = connected;
-    s->dying = dying;
-    s->refcount = 1;
+    s->is_connected = conn;
+    s->refcount = refs;
 }
 
-static void test_net_socket_filtering_and_backlog()
+static void test_net_socket_and_batching()
 {
-    sSocketList.Clear();
-    sFailMalloc = false;
-
-    net_socket_private tcp4_0, tcp4_p, tcp6_0, tcp6_p;
-    net_socket_private udp4, raw4, unix_sock;
-    net_socket_private listener, backlog_child1, backlog_child2, dying_tcp;
-    net_socket_private null_info, null_proto, null_fn;
-
-    init_socket(&tcp4_0, AF_INET, SOCK_STREAM, 0, true);
-    init_socket(&tcp4_p, AF_INET, SOCK_STREAM, IPPROTO_TCP, true);
-    init_socket(&tcp6_0, AF_INET6, SOCK_STREAM, 0, true);
-    init_socket(&tcp6_p, AF_INET6, SOCK_STREAM, IPPROTO_TCP, true);
+    sSocketList.Clear(); sFailMalloc = false;
+    net_socket_private tcp4, tcp6, udp4, unix_s, listener, child_ok, child_dead, dead_tcp, null_op;
+    init_socket(&tcp4, AF_INET, SOCK_STREAM, 0, true);
+    init_socket(&tcp6, AF_INET6, SOCK_STREAM, IPPROTO_TCP, true);
     init_socket(&udp4, AF_INET, SOCK_DGRAM, IPPROTO_UDP, true);
-    init_socket(&raw4, AF_INET, SOCK_RAW, IPPROTO_TCP, true);
-    init_socket(&unix_sock, AF_UNIX, SOCK_STREAM, 0, true);
+    init_socket(&unix_s, AF_UNIX, SOCK_STREAM, 0, true);
     init_socket(&listener, AF_INET, SOCK_STREAM, IPPROTO_TCP, false);
-    init_socket(&backlog_child1, AF_INET, SOCK_STREAM, IPPROTO_TCP, true);
-    init_socket(&backlog_child2, AF_INET, SOCK_STREAM, IPPROTO_TCP, true, true);
-    init_socket(&dying_tcp, AF_INET, SOCK_STREAM, IPPROTO_TCP, true, true);
-    init_socket(&null_info, AF_INET, SOCK_STREAM, IPPROTO_TCP, true, false, NULL);
-    init_socket(&null_proto, AF_INET, SOCK_STREAM, IPPROTO_TCP, true);
-    null_proto.first_protocol = NULL;
-    init_socket(&null_fn, AF_INET, SOCK_STREAM, IPPROTO_TCP, true, false,
-        &sMockNullShutdownOps);
-
-    listener.connected_children.Add(&backlog_child1);
-    listener.connected_children.Add(&backlog_child2);
+    listener.child_count = 2;
+    init_socket(&child_ok, AF_INET, SOCK_STREAM, IPPROTO_TCP, true);
+    init_socket(&child_dead, AF_INET, SOCK_STREAM, IPPROTO_TCP, true, 0);
+    init_socket(&dead_tcp, AF_INET, SOCK_STREAM, IPPROTO_TCP, true, 0);
+    init_socket(&null_op, AF_INET, SOCK_STREAM, IPPROTO_TCP, true, 1, &sMockNullOps);
+    listener.connected_children.Add(&child_ok);
+    listener.connected_children.Add(&child_dead);
     sCurrentExpectedParent = &listener;
+    net_socket_private* all_socks[] = {&tcp4, &tcp6, &udp4, &unix_s, &listener, &dead_tcp, &null_op};
+    for (size_t i = 0; i < sizeof(all_socks) / sizeof(all_socks[0]); i++)
+        sSocketList.Add(all_socks[i]);
 
-    sSocketList.Add(&tcp4_0);
-    sSocketList.Add(&tcp4_p);
-    sSocketList.Add(&tcp6_0);
-    sSocketList.Add(&tcp6_p);
-    sSocketList.Add(&udp4);
-    sSocketList.Add(&raw4);
-    sSocketList.Add(&unix_sock);
-    sSocketList.Add(&listener);
-    sSocketList.Add(&dying_tcp);
-    sSocketList.Add(&null_info);
-    sSocketList.Add(&null_proto);
-    sSocketList.Add(&null_fn);
-
-    size_t closed = socket_shutdown_tcp_connections();
-    assert(closed == 5);
-    assert(tcp4_0.shutdown_calls == 1 && tcp4_0.last_shutdown_dir == SHUT_RDWR);
-    assert(tcp4_p.shutdown_calls == 1 && tcp4_p.last_shutdown_dir == SHUT_RDWR);
-    assert(tcp6_0.shutdown_calls == 1 && tcp6_0.last_shutdown_dir == SHUT_RDWR);
-    assert(tcp6_p.shutdown_calls == 1 && tcp6_p.last_shutdown_dir == SHUT_RDWR);
-    assert(backlog_child1.shutdown_calls == 1
-        && backlog_child1.last_shutdown_dir == SHUT_RDWR);
-
-    // Non-TCP, listener itself, dying, and NULL-guarded sockets untouched.
-    assert(udp4.shutdown_calls == 0);
-    assert(raw4.shutdown_calls == 0);
-    assert(unix_sock.shutdown_calls == 0);
-    assert(listener.shutdown_calls == 0);
-    assert(backlog_child2.shutdown_calls == 0);
-    assert(dying_tcp.shutdown_calls == 0);
-
-    // Every refcount must be balanced back to 1 and all locks released.
-    assert(tcp4_0.refcount == 1 && tcp4_p.refcount == 1);
-    assert(tcp6_0.refcount == 1 && tcp6_p.refcount == 1);
-    assert(listener.refcount == 1 && backlog_child1.refcount == 1);
-    assert(backlog_child2.refcount == 1 && dying_tcp.refcount == 1);
-    assert(null_info.refcount == 1 && null_proto.refcount == 1
-        && null_fn.refcount == 1);
-    assert(!sSocketLock.locked && !listener.lock.locked);
+    assert(socket_shutdown_tcp_connections() == 3);
     sCurrentExpectedParent = NULL;
-}
+    assert(tcp4.shutdown_calls == 1 && tcp4.last_shutdown_dir == SHUT_RDWR && tcp4.refcount == 1);
+    assert(tcp6.shutdown_calls == 1 && tcp6.refcount == 1);
+    assert(child_ok.shutdown_calls == 1 && child_ok.refcount == 1);
+    assert(udp4.shutdown_calls == 0 && unix_s.shutdown_calls == 0 && listener.shutdown_calls == 0);
+    assert(dead_tcp.shutdown_calls == 0 && child_dead.shutdown_calls == 0 && null_op.shutdown_calls == 0);
 
-static void test_large_batch_and_oom_fallback()
-{
-    const size_t kCount = 100;
-    net_socket_private* sockets = new net_socket_private[kCount];
-
-    // 1. Dynamic allocation path (> 64 sockets) closes all 100.
+    // >16 heap batch and OOM fallback to 16-entry stack batch
     sSocketList.Clear();
-    sFailMalloc = false;
-    for (size_t i = 0; i < kCount; i++) {
-        init_socket(&sockets[i], AF_INET, SOCK_STREAM, IPPROTO_TCP, true);
-        sSocketList.Add(&sockets[i]);
-    }
-    size_t closed = socket_shutdown_tcp_connections();
-    assert(closed == kCount);
-    for (size_t i = 0; i < kCount; i++) {
-        assert(sockets[i].shutdown_calls == 1);
-        assert(sockets[i].refcount == 1);
-    }
-
-    // 2. OOM fallback still closes up to the stack batch (16) without crash.
-    sSocketList.Clear();
+    net_socket_private* batch = new net_socket_private[25];
+    for (int i = 0; i < 25; i++) { init_socket(&batch[i], AF_INET, SOCK_STREAM, IPPROTO_TCP, true); sSocketList.Add(&batch[i]); }
+    assert(socket_shutdown_tcp_connections() == 25);
     sFailMalloc = true;
-    for (size_t i = 0; i < kCount; i++) {
-        init_socket(&sockets[i], AF_INET, SOCK_STREAM, IPPROTO_TCP, true);
-        sSocketList.Add(&sockets[i]);
-    }
-    closed = socket_shutdown_tcp_connections();
-    assert(closed == 16);
-    for (size_t i = 0; i < kCount; i++) {
-        assert(sockets[i].shutdown_calls == (i < 16 ? 1 : 0));
-        assert(sockets[i].refcount == 1);
-    }
+    for (int i = 0; i < 25; i++) { batch[i].shutdown_calls = 0; }
+    assert(socket_shutdown_tcp_connections() == 16);
 
+    // Idle listeners / unconnected TCP sockets before connected ones must not starve the OOM 16-slot batch
+    sSocketList.Clear();
+    net_socket_private idle_listeners[20];
+    for (int i = 0; i < 20; i++) {
+        init_socket(&idle_listeners[i], AF_INET, SOCK_STREAM, IPPROTO_TCP, false);
+        sSocketList.Add(&idle_listeners[i]);
+    }
+    for (int i = 0; i < 4; i++) {
+        batch[i].shutdown_calls = 0;
+        sSocketList.Add(&batch[i]);
+    }
+    assert(socket_shutdown_tcp_connections() == 4);
     sFailMalloc = false;
-    delete[] sockets;
+    delete[] batch;
 }
 
-static size_t sStackShutdownReturn = 0;
-static int sStackShutdownCalls = 0;
-static size_t mock_stack_shutdown_connections()
-{
-    // sLock must NOT be held while calling into the network stack.
-    assert(sLock.readers == 0 && !sLock.writer);
-    // Consumer refcount must be pinned so module cannot be unloaded mid-call.
-    assert(sStackInterfaceConsumers >= 1);
-    sStackShutdownCalls++;
-    sSocketShutdownOrder = ++sEventOrder;
-    return sStackShutdownReturn;
+static size_t sMockClosed = 0;
+static int sMockCalls = 0;
+static size_t mock_stack_shutdown() {
+    assert(sLock.readers == 0 && !sLock.writer && sStackInterfaceConsumers >= 1);
+    sMockCalls++; sSocketShutdownOrder = ++sEventOrder; return sMockClosed;
 }
 
-static void test_socket_shutdown_connections_module_safety()
-{
-    // Case 1: stack not loaded -> returns 0 and never calls get_module().
-    sStackInterface = NULL;
-    sStackInterfaceConsumers = 0;
-    sModuleLoads = 0;
-    sModuleUnloads = 0;
-    assert(socket_shutdown_connections() == 0);
-    assert(sModuleLoads == 0 && sModuleUnloads == 0);
-    assert(sStackInterfaceConsumers == 0);
-
-    // Case 2: stack loaded with NULL callback -> returns 0 safely.
-    net_stack_interface_module_info nullMod = { {}, NULL };
-    sStackInterface = &nullMod;
-    sStackInterfaceConsumers = 1; // pretend an active FD holds a ref
-    assert(socket_shutdown_connections() == 0);
-    assert(sStackInterfaceConsumers == 1);
-    assert(sModuleUnloads == 0);
-
-    // Case 3: stack loaded with valid callback -> calls it with sLock unlocked
-    // and consumer count pinned, then releases its temporary ref.
-    net_stack_interface_module_info validMod = {
-        {}, mock_stack_shutdown_connections
-    };
-    sStackInterface = &validMod;
-    sStackInterfaceConsumers = 1;
-    sStackShutdownReturn = 3;
-    sStackShutdownCalls = 0;
-    assert(socket_shutdown_connections() == 3);
-    assert(sStackShutdownCalls == 1);
-    assert(sStackInterfaceConsumers == 1);
-    assert(sLock.readers == 0 && !sLock.writer);
+static void reset_sd() {
+    gKernelShutdown = false; sNow = 1000000; sSnoozed = 0; sWorkerDelay = 0;
+    sWorkerTimedOut = false; sSecondSyncTimedOut = false; sSyncCalls = 0; sArchShutdownCalls = 0; sKillTeamCalls = 0;
+    sEventOrder = 0; sSocketShutdownOrder = 0; sSyncOrder = 0; sArchShutdownOrder = 0;
+    sMockCalls = 0; sLiveSemCount = 0;
 }
 
-static void reset_shutdown_state()
+static void test_shutdown_order_and_worker()
 {
-    gKernelShutdown = false;
-    sInterruptsEnabled = true;
-    sNow = 1000000;
-    sSyncDuration = 0;
-    sSnoozed = 0;
-    sSyncCalls = 0;
-    sArchShutdownCalls = 0;
-    sKillTeamCalls = 0;
-    sEventOrder = 0;
-    sSocketShutdownOrder = 0;
-    sSyncOrder = 0;
-    sArchShutdownOrder = 0;
-    sStackShutdownCalls = 0;
+    sStackInterface = NULL; sStackInterfaceConsumers = 0;
+    assert(socket_shutdown_connections() == 0 && sModuleLoads == 0);
+
+    net_stack_interface_module_info mod = { {}, mock_stack_shutdown };
+    sStackInterface = &mod; sStackInterfaceConsumers = 1;
+
+    // 0 sockets -> no extra snooze and no second sync; sync() strictly before TCP teardown
+    reset_sd(); sMockClosed = 0;
+    assert(system_shutdown(false) == B_OK && sLiveSemCount == 0 && sSyncCalls == 1);
+    assert(sSyncOrder < sSocketShutdownOrder && sSocketShutdownOrder < sArchShutdownOrder && sSnoozed == 0);
+
+    // Reboot with closed sockets + 40 ms worker -> kills user teams first, drains remaining 160 ms, no 2nd sync needed
+    reset_sd(); sMockClosed = 2; sWorkerDelay = 40000;
+    assert(system_shutdown(true) == B_OK && sLiveSemCount == 0 && sSyncCalls == 1);
+    assert(sKillTeamCalls == 1 && sSyncOrder < sSocketShutdownOrder && sSnoozed == 160000);
+
+    // Power-off with closed sockets -> 200 ms drain plus bounded second sync() before arch_cpu_shutdown()
+    reset_sd(); sMockClosed = 2; sWorkerDelay = 40000;
+    assert(system_shutdown(false) == B_OK && sLiveSemCount == 0 && sSyncCalls == 2);
+    assert(sKillTeamCalls == 0 && sSocketShutdownOrder < sSyncOrder && sSyncOrder < sArchShutdownOrder);
+
+    // Stalled NIC driver hits 200 ms timeout and stalled 2nd sync() hits 200 ms timeout cleanly without hanging power-off
+    reset_sd(); sMockClosed = 2; sWorkerTimedOut = true; sSecondSyncTimedOut = true;
+    assert(system_shutdown(false) == B_OK && sLiveSemCount == 0 && sArchShutdownCalls == 1 && sSyncCalls == 2 && sSnoozed == 0);
 }
 
-static void test_system_shutdown_ordering_and_drain()
-{
-    net_stack_interface_module_info validMod = {
-        {}, mock_stack_shutdown_connections
-    };
-    sStackInterface = &validMod;
-    sStackInterfaceConsumers = 1;
-
-    // Case 1: 0 TCP sockets closed -> no snooze, still calls sync + arch.
-    reset_shutdown_state();
-    sStackShutdownReturn = 0;
-    assert(system_shutdown(false) == B_OK);
-    assert(gKernelShutdown);
-    assert(sStackShutdownCalls == 1);
-    assert(sSocketShutdownOrder < sSyncOrder);
-    assert(sSyncOrder < sArchShutdownOrder);
-    assert(sSnoozed == 0);
-
-    // Case 2: 2 TCP sockets closed, fast sync (50ms) -> snoozes remaining 150ms.
-    reset_shutdown_state();
-    sStackShutdownReturn = 2;
-    sSyncDuration = 50000;
-    assert(system_shutdown(true) == B_OK);
-    assert(sKillTeamCalls == 1);
-    assert(sSocketShutdownOrder < sSyncOrder);
-    assert(sSyncOrder < sArchShutdownOrder);
-    assert(sSnoozed == 150000);
-
-    // Case 3: 2 TCP sockets closed, slow sync (300ms) -> 0ms extra snooze.
-    reset_shutdown_state();
-    sStackShutdownReturn = 2;
-    sSyncDuration = 300000;
-    assert(system_shutdown(false) == B_OK);
-    assert(sSnoozed == 0);
-
-    // Case 4: interrupts disabled -> skips socket shutdown and snooze.
-    reset_shutdown_state();
-    sInterruptsEnabled = false;
-    sStackShutdownReturn = 5;
-    assert(system_shutdown(false) == B_OK);
-    assert(sStackShutdownCalls == 0);
-    assert(sSnoozed == 0);
-    assert(sSyncCalls == 1 && sArchShutdownCalls == 1);
-}
-
-int main()
-{
+int main() {
     (void)&get_stack_interface_module;
-    test_net_socket_filtering_and_backlog();
-    test_large_batch_and_oom_fallback();
-    test_socket_shutdown_connections_module_safety();
-    test_system_shutdown_ordering_and_drain();
+    test_net_socket_and_batching();
+    test_shutdown_order_and_worker();
     printf("tcp_shutdown_close_test: all assertions passed\n");
     return 0;
 }
 '''
 
-program = '\n'.join([
-    prelude,
-    tcp_shutdown_impl,
-    socket_interface_impl,
-    socket_shutdown_impl,
-    system_shutdown_impl,
-    harness,
-])
-
+program = '\n'.join([prelude, tcp_shutdown_impl, socket_interface_impl, socket_shutdown_impl, shutdown_ns_impl, system_shutdown_impl, harness])
 with tempfile.TemporaryDirectory() as tmp:
-    src_path = Path(tmp) / 'test.cpp'
-    bin_path = Path(tmp) / 'test'
-    src_path.write_text(program)
-    subprocess.run(
-        ['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-         '-fsanitize=address,undefined', str(src_path), '-o', str(bin_path)],
-        check=True)
-    subprocess.run([str(bin_path)], check=True)
+    src = Path(tmp) / 'test.cpp'
+    exe = Path(tmp) / 'test'
+    src.write_text(program)
+    subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', str(src), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)

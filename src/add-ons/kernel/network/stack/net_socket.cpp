@@ -1762,6 +1762,14 @@ is_tcp_socket(const net_socket* socket)
 }
 
 
+static bool
+is_tcp_shutdown_candidate(const net_socket_private* socket)
+{
+	return is_tcp_socket(socket)
+		&& (socket->is_connected || socket->child_count > 0);
+}
+
+
 static void
 snapshot_tcp_sockets(SocketList& list, net_socket_private** stackBuffer,
 	size_t stackCapacity, net_socket_private*** _sockets, size_t* _count,
@@ -1770,7 +1778,7 @@ snapshot_tcp_sockets(SocketList& list, net_socket_private** stackBuffer,
 	size_t total = 0;
 	SocketList::Iterator countIterator = list.GetIterator();
 	while (net_socket_private* socket = countIterator.Next()) {
-		if (is_tcp_socket(socket))
+		if (is_tcp_shutdown_candidate(socket))
 			total++;
 	}
 
@@ -1781,6 +1789,8 @@ snapshot_tcp_sockets(SocketList& list, net_socket_private** stackBuffer,
 		return;
 	}
 
+	// Cap dynamic snapshots at 4096 sockets and fall back to the 16-entry
+	// stack batch under OOM so shutdown teardown never exhausts kernel heap.
 	const size_t kMaxSnapshotSockets = 4096;
 	if (total > kMaxSnapshotSockets)
 		total = kMaxSnapshotSockets;
@@ -1789,8 +1799,7 @@ snapshot_tcp_sockets(SocketList& list, net_socket_private** stackBuffer,
 	size_t capacity = stackCapacity;
 	bool heapAllocated = false;
 
-	if (total > stackCapacity
-		&& total <= SIZE_MAX / sizeof(net_socket_private*)) {
+	if (total > stackCapacity) {
 		net_socket_private** allocated = (net_socket_private**)malloc(
 			total * sizeof(net_socket_private*));
 		if (allocated != NULL) {
@@ -1805,7 +1814,7 @@ snapshot_tcp_sockets(SocketList& list, net_socket_private** stackBuffer,
 	while (net_socket_private* socket = iterator.Next()) {
 		if (count == capacity)
 			break;
-		if (!is_tcp_socket(socket))
+		if (!is_tcp_shutdown_candidate(socket))
 			continue;
 		if (socket_acquire(socket))
 			sockets[count++] = socket;
