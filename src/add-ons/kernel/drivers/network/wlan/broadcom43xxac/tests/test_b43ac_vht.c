@@ -258,6 +258,13 @@ test_offchannel_scan_guards(void)
 	assert(!b43ac_should_defer_tx(true, false, false));
 	assert(!b43ac_should_defer_tx(true, true, false));
 
+	/* Non-empty sc_txq FIFO ordering: queue normal data, exempt M_EAPOL handshakes */
+	assert(b43ac_should_queue_tx_fifo(true, false, false, true));
+	assert(!b43ac_should_queue_tx_fifo(true, false, true, true));
+	assert(!b43ac_should_queue_tx_fifo(false, false, false, true));
+	assert(!b43ac_should_queue_tx_fifo(true, true, false, true));
+	assert(!b43ac_should_queue_tx_fifo(true, false, false, false));
+
 	/* Channel passive/DFS flag masks remain distinct */
 	assert(B43AC_CHAN_FLAG_NO_IR != 0U);
 	assert(B43AC_CHAN_FLAG_RADAR != 0U);

@@ -495,6 +495,7 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	int8_t hw_key_idx = B43AC_HW_KEY_NONE;
 	bool is_ampdu_mpdu;
 	bool is_data_frame;
+	bool is_eapol;
 	int err;
 
 	/*
@@ -527,13 +528,15 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	 */
 	wh = mtod(m, struct ieee80211_frame *);
 	is_data_frame = ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA);
+	is_eapol = (m->m_flags & M_EAPOL) != 0;
 	if (b43ac_should_defer_tx(
 	        __atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE) ||
 	            b43ac_core_tx_paused(sc->sc_core),
-	        is_raw, is_data_frame && (m->m_flags & M_EAPOL) == 0) ||
-	    (!is_raw && is_data_frame && (m->m_flags & M_EAPOL) == 0 &&
+	        is_raw, is_data_frame && !is_eapol) ||
+	    (!is_raw && is_data_frame && !is_eapol &&
 	        b43ac_core_tx_busy(sc->sc_core)) ||
-	    (allow_queue && !is_raw && !mbufq_empty(&sc->sc_txq))) {
+	    b43ac_should_queue_tx_fifo(allow_queue, is_raw, is_eapol,
+	        !mbufq_empty(&sc->sc_txq))) {
 		bool kick_task;
 		if (!allow_queue || is_raw)
 			return ENOBUFS;
@@ -592,7 +595,7 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	txp.hw_key_idx = B43AC_HW_KEY_NONE;
 	is_data_frame = ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA);
 	txp.is_5ghz = (ic->ic_curchan != NULL && IEEE80211_IS_CHAN_5GHZ(ic->ic_curchan));
-	txp.is_mgmt = is_raw || !is_data_frame || ((m->m_flags & M_EAPOL) != 0);
+	txp.is_mgmt = is_raw || !is_data_frame || is_eapol;
 	txp.no_ack = IEEE80211_IS_MULTICAST(wh->i_addr1) ||
 		(params != NULL && (params->ibp_flags & IEEE80211_BPF_NOACK));
 	txp.short_preamble = !txp.is_5ghz && (ic->ic_flags & IEEE80211_F_SHPREAMBLE) != 0;
