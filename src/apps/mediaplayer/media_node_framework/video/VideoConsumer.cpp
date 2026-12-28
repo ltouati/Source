@@ -24,7 +24,7 @@
 #include "ColorSpaceToString.h"
 #include "NodeManager.h"
 #include "VideoTarget.h"
-#include <graphics/venus/venus_video_overlay.h>
+#include <VideoOverlayIO.h>
 
 
 // debugging

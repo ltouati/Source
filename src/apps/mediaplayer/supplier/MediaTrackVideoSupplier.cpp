@@ -9,7 +9,7 @@
 #include <string.h>
 
 #include <MediaTrack.h>
-#include <graphics/venus/venus_video_overlay.h>
+#include <VideoOverlayIO.h>
 
 #include "ColorSpaceToString.h"
 

@@ -50,7 +50,7 @@
 #include "PowerStatus.h"
 
 #ifdef __x86_64__
-#include <graphics/venus/venus_hybrid_policy.h>
+#include <graphics/hybrid_gpu_policy.h>
 #endif
 
 
@@ -818,7 +818,7 @@ PowerStatusReplicant::MessageReceived(BMessage *message)
 		case kMsgSetDiscreteGpuPolicy:
 		{
 			uint32 policy = message->GetUInt32("policy",
-				VENUS_DGPU_POLICY_AUTO);
+				HYBRID_GPU_POLICY_AUTO);
 			_SetDiscreteGpuPolicy(policy);
 			break;
 		}
@@ -964,22 +964,22 @@ PowerStatusReplicant::_SetChargeLimit(const acpi_battery_charge_thresholds& limi
 BMenu*
 PowerStatusReplicant::_DiscreteGpuMenu()
 {
-	if (!venus_dgpu_is_present())
+	if (!hybrid_gpu_is_present())
 		return NULL;
 
-	enum venus_dgpu_policy current = venus_dgpu_read_policy_file(
-		VENUS_DGPU_CONF_PATH);
+	enum hybrid_gpu_policy current = hybrid_gpu_read_policy_file(
+		HYBRID_GPU_CONF_PATH);
 
 	BMenu* menu = new BMenu(B_TRANSLATE("Discrete GPU"));
 	menu->SetFont(be_plain_font);
 
 	struct {
-		enum venus_dgpu_policy policy;
+		enum hybrid_gpu_policy policy;
 		const char* label;
 	} items[] = {
-		{ VENUS_DGPU_POLICY_AUTO, B_TRANSLATE("Auto (AC only)") },
-		{ VENUS_DGPU_POLICY_ALWAYS_ON, B_TRANSLATE("Always on") },
-		{ VENUS_DGPU_POLICY_IGPU_ONLY, B_TRANSLATE("Integrated GPU only") },
+		{ HYBRID_GPU_POLICY_AUTO, B_TRANSLATE("Auto (AC only)") },
+		{ HYBRID_GPU_POLICY_ALWAYS_ON, B_TRANSLATE("Always on") },
+		{ HYBRID_GPU_POLICY_IGPU_ONLY, B_TRANSLATE("Integrated GPU only") },
 	};
 
 	for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
@@ -997,17 +997,17 @@ PowerStatusReplicant::_DiscreteGpuMenu()
 void
 PowerStatusReplicant::_SetDiscreteGpuPolicy(uint32 policy)
 {
-	if (!venus_dgpu_policy_valid(policy))
+	if (!hybrid_gpu_policy_valid(policy))
 		return;
 
-	int err = venus_dgpu_write_policy_file(VENUS_DGPU_CONF_PATH,
-		(enum venus_dgpu_policy)policy);
+	int err = hybrid_gpu_write_policy_file(HYBRID_GPU_CONF_PATH,
+		(enum hybrid_gpu_policy)policy);
 	if (err == 0)
 		return;
 
 	BString text(B_TRANSLATE(
 		"The discrete GPU policy could not be saved: %error%"));
-	text.ReplaceFirst("%error%", venus_policy_strerror(err));
+	text.ReplaceFirst("%error%", hybrid_gpu_policy_strerror(err));
 	BAlert* alert = new BAlert(B_TRANSLATE("Discrete GPU"), text,
 		B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL, B_STOP_ALERT);
 	alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);

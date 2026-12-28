@@ -11,7 +11,9 @@
 
 #include "TRoster.h"
 
+#include <map>
 #include <new>
+#include <set>
 
 #include <errno.h>
 #include <stdio.h>
@@ -24,10 +26,11 @@
 #include <Directory.h>
 #include <File.h>
 #include <FindDirectory.h>
-#include <image.h>
 #include <Path.h>
+#include <StringList.h>
 
 #include <AppMisc.h>
+#include <LaunchRoster.h>
 #include <MessagePrivate.h>
 #include <MessengerPrivate.h>
 #include <RosterPrivate.h>
@@ -1392,21 +1395,52 @@ TRoster::GetShutdownApps(AppInfoList& userApps, AppInfoList& systemApps,
 	if (info != NULL)
 		vitalSystemApps.Add(info->team);
 
-	// GPU microVM display host (keep alive alongside app_server until
-	// _kern_shutdown so the shutdown UI stays visible and clean)
-	int32 teamCookie = 0;
-	while (get_next_team_info(&teamCookie, &teamInfo) == B_OK) {
-		if (teamInfo.uid != 0)
-			continue;
-		int32 imageCookie = 0;
-		image_info imageInfo;
-		while (get_next_image_info(teamInfo.team, &imageCookie, &imageInfo)
-			== B_OK) {
-			if (imageInfo.type != B_APP_IMAGE)
+	// System launch_daemon jobs marked vital_on_shutdown (and their root-owned
+	// descendant teams, e.g. supervised display hosts) stay alive alongside
+	// app_server until _kern_shutdown so shutdown UI stays visible and clean.
+	std::set<team_id> vitalJobTeams;
+	BLaunchRoster launchRoster;
+	BStringList launchJobs;
+	if (launchRoster.GetJobs(NULL, launchJobs) == B_OK) {
+		for (int32 i = 0; i < launchJobs.CountStrings(); i++) {
+			BMessage jobInfo;
+			if (launchRoster.GetJobInfo(launchJobs.StringAt(i), jobInfo)
+					!= B_OK) {
 				continue;
-			if (strcmp(imageInfo.name, "/boot/system/bin/gpu_microvm") == 0)
-				vitalSystemApps.Add(teamInfo.team);
-			break;
+			}
+			if (!jobInfo.GetBool("running", false)
+				|| !jobInfo.GetBool("vital_on_shutdown", false)) {
+				continue;
+			}
+			team_id jobTeam = jobInfo.GetInt32("team", -1);
+			if (jobTeam >= 0) {
+				vitalJobTeams.insert(jobTeam);
+				vitalSystemApps.Add(jobTeam);
+			}
+		}
+	}
+
+	if (!vitalJobTeams.empty()) {
+		std::map<team_id, team_id> rootParents;
+		int32 teamCookie = 0;
+		while (get_next_team_info(&teamCookie, &teamInfo) == B_OK) {
+			if (teamInfo.uid == 0)
+				rootParents[teamInfo.team] = teamInfo.parent;
+		}
+		for (std::map<team_id, team_id>::const_iterator it
+				= rootParents.begin(); it != rootParents.end(); ++it) {
+			team_id cursor = it->second;
+			for (int32 depth = 0; depth < 64 && cursor > 0; depth++) {
+				if (vitalJobTeams.find(cursor) != vitalJobTeams.end()) {
+					vitalSystemApps.Add(it->first);
+					break;
+				}
+				std::map<team_id, team_id>::const_iterator parentIt
+					= rootParents.find(cursor);
+				if (parentIt == rootParents.end() || parentIt->second == cursor)
+					break;
+				cursor = parentIt->second;
+			}
 		}
 	}
 

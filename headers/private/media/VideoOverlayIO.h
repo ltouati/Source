@@ -8,8 +8,8 @@
  * hardware video overlays between AVCodecDecoder and RenkuOS MediaPlayer.
  */
 
-#ifndef _RENKU_VENUS_VIDEO_OVERLAY_H_
-#define _RENKU_VENUS_VIDEO_OVERLAY_H_
+#ifndef _RENKU_VIDEO_OVERLAY_IO_H_
+#define _RENKU_VIDEO_OVERLAY_IO_H_
 
 #include <stdint.h>
 #include <string.h>
@@ -38,7 +38,7 @@ typedef uint32_t renku_overlay_u32_t;
 /* Decoder -> Caller result flags */
 #define RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY	(1U << 0)
 
-/* Window 3D overlay flag matching VENUS_KMS_OVERLAY_SRC_SCANOUT_TOKEN */
+/* Window 3D overlay flag selecting a scanout token source */
 #define RENKU_VIDEO_OVERLAY_FLAG_SCANOUT_TOKEN	(1U << 2)
 
 #define RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS	4U
@@ -101,4 +101,4 @@ renku_video_overlay_unpack_reserved(const renku_overlay_u32_t reserved[8],
 }
 #endif
 
-#endif /* _RENKU_VENUS_VIDEO_OVERLAY_H_ */
+#endif /* _RENKU_VIDEO_OVERLAY_IO_H_ */

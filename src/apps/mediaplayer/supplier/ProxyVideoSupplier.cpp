@@ -11,7 +11,7 @@
 #include <string.h>
 
 #include <Autolock.h>
-#include <graphics/venus/venus_video_overlay.h>
+#include <VideoOverlayIO.h>
 
 #include "VideoTrackSupplier.h"
 

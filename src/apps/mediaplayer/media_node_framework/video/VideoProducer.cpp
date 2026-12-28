@@ -16,7 +16,7 @@
 #include <Buffer.h>
 #include <BufferGroup.h>
 #include <TimeSource.h>
-#include <graphics/venus/venus_video_overlay.h>
+#include <VideoOverlayIO.h>
 
 #include "NodeManager.h"
 #include "VideoSupplier.h"

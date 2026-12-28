@@ -14,7 +14,7 @@
 
 
 #include "AVCodecDecoder.h"
-#include <graphics/venus/venus_video_overlay.h>
+#include <VideoOverlayIO.h>
 
 #include <new>
 
@@ -140,19 +140,19 @@ AVCodecDecoder::AVCodecDecoder()
 	fBufferSourceContext(NULL),
 	fFilterGraph(NULL),
 	fFilterFrame(NULL),
-	fVenusVideo(NULL),
-	fVenusOverlayIo(NULL),
-	fVenusScanoutToken(0),
-	fVenusSkippedCpuCopy(false),
-	fVenusInterlacedSeen(false),
-	fVenusFormatChangePending(false),
+	fHwVideo(NULL),
+	fHwOverlayIo(NULL),
+	fHwScanoutToken(0),
+	fHwSkippedCpuCopy(false),
+	fHwInterlacedSeen(false),
+	fHwFormatChangePending(false),
 	fTempPacketRecorded(false),
-	fVenusGopPackets(NULL),
-	fVenusGopCount(0),
-	fVenusGopBytes(0),
-	fVenusGopDecodedCount(0),
-	fVenusSoftwareSkipCount(0),
-	fVenusGopOverflow(false)
+	fHwGopPackets(NULL),
+	fHwGopCount(0),
+	fHwGopBytes(0),
+	fHwGopDecodedCount(0),
+	fHwSoftwareSkipCount(0),
+	fHwGopOverflow(false)
 {
 	TRACE("AVCodecDecoder::AVCodecDecoder()\n");
 }
@@ -170,12 +170,12 @@ AVCodecDecoder::~AVCodecDecoder()
 	}
 #endif
 
-	_ClearVenusGopHistory();
-	free(fVenusGopPackets);
-	fVenusGopPackets = NULL;
+	_ClearHwGopHistory();
+	free(fHwGopPackets);
+	fHwGopPackets = NULL;
 
-	delete fVenusVideo;
-	fVenusVideo = NULL;
+	delete fHwVideo;
+	fHwVideo = NULL;
 
 	swr_free(&fResampleContext);
 	free(fChunkBuffer);
@@ -314,12 +314,12 @@ AVCodecDecoder::SeekedTo(int64 frame, bigtime_t time)
 	status_t ret = B_OK;
 	// Reset the FFmpeg codec to flush buffers, so we keep the sync
 	if (fCodecInitDone) {
-		if (fVenusVideo != NULL)
-			fVenusVideo->Reset();
-		_ClearVenusGopHistory();
-		fVenusScanoutToken = 0;
-		fVenusSkippedCpuCopy = false;
-		fVenusSoftwareSkipCount = 0;
+		if (fHwVideo != NULL)
+			fHwVideo->Reset();
+		_ClearHwGopHistory();
+		fHwScanoutToken = 0;
+		fHwSkippedCpuCopy = false;
+		fHwSoftwareSkipCount = 0;
 		avcodec_flush_buffers(fCodecContext);
 		_ResetTempPacket();
 	}
@@ -351,14 +351,14 @@ AVCodecDecoder::NegotiateOutputFormat(media_format* inOutFormat)
 #endif
 
 	// close any previous instance
-	_ClearVenusGopHistory();
-	delete fVenusVideo;
-	fVenusVideo = NULL;
-	fVenusScanoutToken = 0;
-	fVenusSkippedCpuCopy = false;
-	fVenusInterlacedSeen = false;
-	fVenusFormatChangePending = false;
-	fVenusSoftwareSkipCount = 0;
+	_ClearHwGopHistory();
+	delete fHwVideo;
+	fHwVideo = NULL;
+	fHwScanoutToken = 0;
+	fHwSkippedCpuCopy = false;
+	fHwInterlacedSeen = false;
+	fHwFormatChangePending = false;
+	fHwSoftwareSkipCount = 0;
 	if (fCodecContext != NULL) {
 		fCodecContext->extradata = NULL;
 		avcodec_free_context(&fCodecContext);
@@ -442,12 +442,12 @@ AVCodecDecoder::_AllocateCodecContext(const AVCodec* codec)
 status_t
 AVCodecDecoder::_OpenVideoCodec()
 {
-	_ClearVenusGopHistory();
-	delete fVenusVideo;
-	fVenusVideo = NULL;
-	fVenusInterlacedSeen = false;
-	fVenusFormatChangePending = false;
-	fVenusSoftwareSkipCount = 0;
+	_ClearHwGopHistory();
+	delete fHwVideo;
+	fHwVideo = NULL;
+	fHwInterlacedSeen = false;
+	fHwFormatChangePending = false;
+	fHwSoftwareSkipCount = 0;
 
 	if (avcodec_open2(fCodecContext, fContextCodec, NULL) >= 0) {
 		if (fContextCodec != fCodec) {
@@ -455,7 +455,7 @@ AVCodecDecoder::_OpenVideoCodec()
 				fCodec->name);
 		}
 		if (fCodec != NULL) {
-			fVenusVideo = VenusVideoBridge::Create(fCodec->id,
+			fHwVideo = HwVideoDecoderBridge::Create(fCodec->id,
 				fCodecContext->width, fCodecContext->height,
 				reinterpret_cast<const uint8_t*>(fExtraData), fExtraDataSize);
 		}
@@ -474,7 +474,7 @@ AVCodecDecoder::_OpenVideoCodec()
 	if (avcodec_open2(fCodecContext, fCodec, NULL) < 0)
 		return B_ERROR;
 	if (fCodec != NULL) {
-		fVenusVideo = VenusVideoBridge::Create(fCodec->id,
+		fHwVideo = HwVideoDecoderBridge::Create(fCodec->id,
 			fCodecContext->width, fCodecContext->height,
 			reinterpret_cast<const uint8_t*>(fExtraData), fExtraDataSize);
 	}
@@ -697,11 +697,11 @@ AVCodecDecoder::_NegotiateVideoOutputFormat(media_format* inOutFormat)
 
 	// The first decoded frame sets the frame size and fDecodedData anew.
 	fDecodedPixelFormat = AV_PIX_FMT_NONE;
-	fVenusScanoutToken = 0;
-	fVenusSkippedCpuCopy = false;
-	fVenusOverlayIo = NULL;
-	fVenusFormatChangePending = false;
-	fVenusSoftwareSkipCount = 0;
+	fHwScanoutToken = 0;
+	fHwSkippedCpuCopy = false;
+	fHwOverlayIo = NULL;
+	fHwFormatChangePending = false;
+	fHwSoftwareSkipCount = 0;
 	free(fDecodedData);
 	fDecodedData = NULL;
 	fDecodedDataSizeInBytes = 0;
@@ -859,13 +859,13 @@ AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 			= static_cast<renku_video_overlay_io*>(info->codec_data);
 		if (candidate->magic == RENKU_VIDEO_OVERLAY_MAGIC) {
 			overlayIo = candidate;
-			if (fVenusVideo != NULL) {
+			if (fHwVideo != NULL) {
 				uint32 releaseCount = overlayIo->in_release_count;
 				if (releaseCount > RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS)
 					releaseCount = RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS;
 				for (uint32 i = 0; i < releaseCount; i++) {
 					if (overlayIo->in_release_tokens[i] != 0)
-						fVenusVideo->ReleaseScanout(overlayIo->in_release_tokens[i]);
+						fHwVideo->ReleaseScanout(overlayIo->in_release_tokens[i]);
 				}
 			}
 			overlayIo->in_release_count = 0;
@@ -881,15 +881,15 @@ AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 	// the one decoded while negotiating the format is in fDecodedData.
 	bool decodeNow = fDecodedDataSizeInBytes == 0;
 	status_t videoDecodingStatus = B_OK;
-	fVenusScanoutToken = 0;
-	fVenusSkippedCpuCopy = false;
+	fHwScanoutToken = 0;
+	fHwSkippedCpuCopy = false;
 	if (decodeNow) {
-		fVenusOverlayIo = overlayIo;
+		fHwOverlayIo = overlayIo;
 		fConvertTarget = static_cast<uint8_t*>(outBuffer);
 		fConvertedToTarget = false;
 		videoDecodingStatus = _DecodeNextVideoFrame();
 		fConvertTarget = NULL;
-		fVenusOverlayIo = NULL;
+		fHwOverlayIo = NULL;
 	}
 
 	if (videoDecodingStatus != B_OK)
@@ -900,11 +900,11 @@ AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 	if (!decodeNow || !fConvertedToTarget)
 		memcpy(outBuffer, fDecodedData, mediaHeader->size_used);
 
-	if (overlayIo != NULL && decodeNow && fVenusScanoutToken != 0) {
-		overlayIo->out_scanout_token = fVenusScanoutToken;
+	if (overlayIo != NULL && decodeNow && fHwScanoutToken != 0) {
+		overlayIo->out_scanout_token = fHwScanoutToken;
 		overlayIo->out_src_width = (uint32)fOutputWidth;
 		overlayIo->out_src_height = (uint32)fOutputHeight;
-		overlayIo->out_flags = fVenusSkippedCpuCopy
+		overlayIo->out_flags = fHwSkippedCpuCopy
 			? RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY : 0;
 	}
 
@@ -1537,104 +1537,104 @@ AVCodecDecoder::_UpdateMediaHeaderForAudioFrame()
 
 
 void
-AVCodecDecoder::_ClearVenusGopHistory()
+AVCodecDecoder::_ClearHwGopHistory()
 {
-	for (size_t i = 0; i < fVenusGopCount; i++)
-		av_packet_free(&fVenusGopPackets[i]);
-	fVenusGopCount = 0;
-	fVenusGopBytes = 0;
-	fVenusGopDecodedCount = 0;
-	fVenusGopOverflow = false;
+	for (size_t i = 0; i < fHwGopCount; i++)
+		av_packet_free(&fHwGopPackets[i]);
+	fHwGopCount = 0;
+	fHwGopBytes = 0;
+	fHwGopDecodedCount = 0;
+	fHwGopOverflow = false;
 }
 
 
 void
-AVCodecDecoder::_RecordVenusGopPacket(const AVPacket* packet)
+AVCodecDecoder::_RecordHwGopPacket(const AVPacket* packet)
 {
 	static const size_t kMaxPackets = 300;
 	static const size_t kMaxBytes = 16 * 1024 * 1024;
 	if (packet == NULL || packet->data == NULL || packet->size <= 0)
 		return;
 	if ((packet->flags & AV_PKT_FLAG_KEY) != 0)
-		_ClearVenusGopHistory();
-	else if (fVenusGopOverflow || fVenusGopCount == 0)
+		_ClearHwGopHistory();
+	else if (fHwGopOverflow || fHwGopCount == 0)
 		return;
 
 	size_t pktSize = (size_t)packet->size;
-	if (fVenusGopCount >= kMaxPackets || pktSize > kMaxBytes - fVenusGopBytes) {
-		_ClearVenusGopHistory();
-		fVenusGopOverflow = true;
+	if (fHwGopCount >= kMaxPackets || pktSize > kMaxBytes - fHwGopBytes) {
+		_ClearHwGopHistory();
+		fHwGopOverflow = true;
 		return;
 	}
-	if (fVenusGopPackets == NULL) {
-		fVenusGopPackets = static_cast<AVPacket**>(
+	if (fHwGopPackets == NULL) {
+		fHwGopPackets = static_cast<AVPacket**>(
 			calloc(kMaxPackets, sizeof(AVPacket*)));
 	}
-	AVPacket* copy = fVenusGopPackets != NULL ? av_packet_clone(packet) : NULL;
+	AVPacket* copy = fHwGopPackets != NULL ? av_packet_clone(packet) : NULL;
 	if (copy == NULL) {
-		_ClearVenusGopHistory();
-		fVenusGopOverflow = true;
+		_ClearHwGopHistory();
+		fHwGopOverflow = true;
 		return;
 	}
-	fVenusGopPackets[fVenusGopCount++] = copy;
-	fVenusGopBytes += pktSize;
+	fHwGopPackets[fHwGopCount++] = copy;
+	fHwGopBytes += pktSize;
 }
 
 
 void
-AVCodecDecoder::_VenusDecodeOptions(bool* wantBgra, bool* exportScanout,
+AVCodecDecoder::_HwDecodeOptions(bool* wantBgra, bool* exportScanout,
 	bool* skipCpuCopy) const
 {
-	bool canRgb32 = (fOutputColorSpace == B_RGB32) && !fVenusInterlacedSeen;
+	bool canRgb32 = (fOutputColorSpace == B_RGB32) && !fHwInterlacedSeen;
 	*wantBgra = canRgb32;
-	*exportScanout = canRgb32 && fVenusOverlayIo != NULL
-		&& (fVenusOverlayIo->req_flags & RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT) != 0;
+	*exportScanout = canRgb32 && fHwOverlayIo != NULL
+		&& (fHwOverlayIo->req_flags & RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT) != 0;
 	*skipCpuCopy = *exportScanout
-		&& (fVenusOverlayIo->req_flags & RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY) != 0;
+		&& (fHwOverlayIo->req_flags & RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY) != 0;
 }
 
 
 bool
-AVCodecDecoder::_ReplayVenusGop(bool stayOnVenus, bool* gotFrame)
+AVCodecDecoder::_ReplayHwGop(bool stayOnHw, bool* gotFrame)
 {
 	*gotFrame = false;
-	if (!stayOnVenus) {
-		delete fVenusVideo;
-		fVenusVideo = NULL;
-		fVenusScanoutToken = 0;
-		fVenusSkippedCpuCopy = false;
-		fVenusFormatChangePending = true;
+	if (!stayOnHw) {
+		delete fHwVideo;
+		fHwVideo = NULL;
+		fHwScanoutToken = 0;
+		fHwSkippedCpuCopy = false;
+		fHwFormatChangePending = true;
 	}
-	if ((stayOnVenus && fVenusVideo == NULL) || fVenusGopOverflow || fVenusGopCount == 0) {
-		if (!stayOnVenus)
-			_ClearVenusGopHistory();
+	if ((stayOnHw && fHwVideo == NULL) || fHwGopOverflow || fHwGopCount == 0) {
+		if (!stayOnHw)
+			_ClearHwGopHistory();
 		return false;
 	}
 
-	if (stayOnVenus)
-		fVenusVideo->Reset();
+	if (stayOnHw)
+		fHwVideo->Reset();
 	else
 		avcodec_flush_buffers(fCodecContext);
 
-	int64 skip = fVenusGopDecodedCount;
-	for (size_t i = 0; i < fVenusGopCount; i++) {
-		AVPacket* pkt = fVenusGopPackets[i];
-		if (stayOnVenus) {
+	int64 skip = fHwGopDecodedCount;
+	for (size_t i = 0; i < fHwGopCount; i++) {
+		AVPacket* pkt = fHwGopPackets[i];
+		if (stayOnHw) {
 			bool ready = false;
 			uint32 tok = 0;
 			bool sk = false;
 			int64_t pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
-			status_t st = fVenusVideo->DecodePacket(pkt->data, (size_t)pkt->size,
+			status_t st = fHwVideo->DecodePacket(pkt->data, (size_t)pkt->size,
 				pts, false, false, false, fRawDecodedPicture, &ready, &tok, &sk);
 			if (tok != 0)
-				fVenusVideo->ReleaseScanout(tok);
+				fHwVideo->ReleaseScanout(tok);
 			if (st != B_OK)
 				return false;
 			if (ready) {
 				if (skip > 0) {
 					av_frame_unref(fRawDecodedPicture);
 					skip--;
-				} else if (i == fVenusGopCount - 1) {
+				} else if (i == fHwGopCount - 1) {
 					*gotFrame = true;
 					return true;
 				}
@@ -1648,46 +1648,46 @@ AVCodecDecoder::_ReplayVenusGop(bool stayOnVenus, bool* gotFrame)
 		}
 	}
 
-	if (stayOnVenus)
+	if (stayOnHw)
 		return false;
-	fVenusSoftwareSkipCount = skip;
+	fHwSoftwareSkipCount = skip;
 	while (avcodec_receive_frame(fCodecContext, fRawDecodedPicture) == 0) {
-		if (fVenusSoftwareSkipCount > 0) {
+		if (fHwSoftwareSkipCount > 0) {
 			av_frame_unref(fRawDecodedPicture);
-			fVenusSoftwareSkipCount--;
+			fHwSoftwareSkipCount--;
 			continue;
 		}
 		*gotFrame = true;
 		break;
 	}
 	_ResetTempPacket();
-	_ClearVenusGopHistory();
+	_ClearHwGopHistory();
 	return true;
 }
 
 
 status_t
-AVCodecDecoder::_FinishVenusFrame(bool exportScanout, bool skipCpuCopy,
+AVCodecDecoder::_FinishHwFrame(bool exportScanout, bool skipCpuCopy,
 	uint32 scanoutToken, bool skippedCpu, bool canReplayGop)
 {
 	if ((fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED) != 0) {
-		bool needRedecode = !fVenusInterlacedSeen
+		bool needRedecode = !fHwInterlacedSeen
 			|| fRawDecodedPicture->format == AV_PIX_FMT_BGRA
 			|| (skipCpuCopy && skippedCpu);
-		fVenusInterlacedSeen = true;
+		fHwInterlacedSeen = true;
 		if (scanoutToken != 0) {
-			fVenusVideo->ReleaseScanout(scanoutToken);
+			fHwVideo->ReleaseScanout(scanoutToken);
 			scanoutToken = 0;
 		}
 		skippedCpu = false;
 		exportScanout = false;
 		skipCpuCopy = false;
 		if (needRedecode) {
-			fVenusFormatChangePending = true;
+			fHwFormatChangePending = true;
 			bool gotFrame = false;
-			if (canReplayGop && _ReplayVenusGop(true, &gotFrame) && gotFrame) {
+			if (canReplayGop && _ReplayHwGop(true, &gotFrame) && gotFrame) {
 				fRawDecodedPicture->flags |= AV_FRAME_FLAG_INTERLACED;
-			} else if (canReplayGop && _ReplayVenusGop(false, &gotFrame)) {
+			} else if (canReplayGop && _ReplayHwGop(false, &gotFrame)) {
 				return gotFrame ? _HandleNewVideoFrameAndUpdateSystemState()
 					: B_OK + 1;
 			} else if (fRawDecodedPicture->data[0] == NULL) {
@@ -1696,16 +1696,16 @@ AVCodecDecoder::_FinishVenusFrame(bool exportScanout, bool skipCpuCopy,
 		}
 	}
 	if (!exportScanout && scanoutToken != 0) {
-		fVenusVideo->ReleaseScanout(scanoutToken);
+		fHwVideo->ReleaseScanout(scanoutToken);
 		scanoutToken = 0;
 	}
-	fVenusScanoutToken = scanoutToken;
-	fVenusSkippedCpuCopy = skipCpuCopy && skippedCpu && (scanoutToken != 0);
+	fHwScanoutToken = scanoutToken;
+	fHwSkippedCpuCopy = skipCpuCopy && skippedCpu && (scanoutToken != 0);
 	fCodecContext->pix_fmt
 		= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
 	status_t st = _HandleNewVideoFrameAndUpdateSystemState();
 	if (st == B_OK)
-		fVenusGopDecodedCount++;
+		fHwGopDecodedCount++;
 	return st;
 }
 
@@ -1763,20 +1763,20 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 	bigtime_t startTime = system_time();
 #endif
 
-	fVenusScanoutToken = 0;
-	fVenusSkippedCpuCopy = false;
+	fHwScanoutToken = 0;
+	fHwSkippedCpuCopy = false;
 
-	if (fVenusVideo != NULL) {
-		if (!fVenusInterlacedSeen
+	if (fHwVideo != NULL) {
+		if (!fHwInterlacedSeen
 			&& fCodecContext->field_order != AV_FIELD_UNKNOWN
 			&& fCodecContext->field_order != AV_FIELD_PROGRESSIVE) {
-			fVenusInterlacedSeen = true;
-			fVenusFormatChangePending = true;
+			fHwInterlacedSeen = true;
+			fHwFormatChangePending = true;
 		}
 		bool wantBgra = false;
 		bool exportScanout = false;
 		bool skipCpuCopy = false;
-		_VenusDecodeOptions(&wantBgra, &exportScanout, &skipCpuCopy);
+		_HwDecodeOptions(&wantBgra, &exportScanout, &skipCpuCopy);
 		bool frameReady = false;
 		uint32 scanoutToken = 0;
 		bool skippedCpu = false;
@@ -1791,20 +1791,20 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 			if (fTempPacket->size < 0)
 				return B_BAD_DATA;
 			if (!fTempPacketRecorded) {
-				_RecordVenusGopPacket(fTempPacket);
+				_RecordHwGopPacket(fTempPacket);
 				fTempPacketRecorded = true;
 			}
 
 			int64_t pktPts = (fTempPacket->pts != AV_NOPTS_VALUE)
 				? fTempPacket->pts : fTempPacket->dts;
-			status_t decStatus = fVenusVideo->DecodePacket(
+			status_t decStatus = fHwVideo->DecodePacket(
 				fTempPacket->data, (size_t)fTempPacket->size,
 				pktPts, wantBgra, exportScanout, skipCpuCopy,
 				fRawDecodedPicture, &frameReady, &scanoutToken, &skippedCpu);
 
 			if (decStatus == B_LAST_BUFFER_ERROR) {
-				fVenusVideo->Reset();
-				_ClearVenusGopHistory();
+				fHwVideo->Reset();
+				_ClearHwGopHistory();
 				fTempPacket->data = NULL;
 				fTempPacket->size = 0;
 				fTempPacketRecorded = false;
@@ -1814,7 +1814,7 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 				// Replay current GOP from previous keyframe into software
 				// FFmpeg (never dropping packets to the next keyframe).
 				bool swFrameReady = false;
-				if (_ReplayVenusGop(false, &swFrameReady) && swFrameReady) {
+				if (_ReplayHwGop(false, &swFrameReady) && swFrameReady) {
 					status_t handleStatus
 						= _HandleNewVideoFrameAndUpdateSystemState();
 					return handleStatus != B_OK ? handleStatus : B_OK;
@@ -1827,8 +1827,8 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 			fTempPacketRecorded = false;
 		} while (!frameReady);
 
-		if (fVenusVideo != NULL && frameReady) {
-			status_t st = _FinishVenusFrame(exportScanout, skipCpuCopy,
+		if (fHwVideo != NULL && frameReady) {
+			status_t st = _FinishHwFrame(exportScanout, skipCpuCopy,
 				scanoutToken, skippedCpu, true);
 			if (st != B_OK + 1)
 				return st;
@@ -1838,9 +1838,9 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 	error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
 
 	for (;;) {
-		while (error == 0 && fVenusSoftwareSkipCount > 0) {
+		while (error == 0 && fHwSoftwareSkipCount > 0) {
 			av_frame_unref(fRawDecodedPicture);
-			fVenusSoftwareSkipCount--;
+			fHwSoftwareSkipCount--;
 			error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
 		}
 
@@ -2108,8 +2108,8 @@ AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 			fRawDecodedPicture->height);
 		return B_LAST_BUFFER_ERROR;
 	} else if (fRawDecodedPicture->format != fDecodedPixelFormat) {
-		if (fVenusFormatChangePending) {
-			fVenusFormatChangePending = false;
+		if (fHwFormatChangePending) {
+			fHwFormatChangePending = false;
 			fDecodedPixelFormat
 				= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
@@ -2126,7 +2126,7 @@ AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 			return B_LAST_BUFFER_ERROR;
 		}
 	} else {
-		fVenusFormatChangePending = false;
+		fHwFormatChangePending = false;
 	}
 
 	_UpdateMediaHeaderForVideoFrame();
@@ -2166,37 +2166,37 @@ AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 status_t
 AVCodecDecoder::_FlushOneVideoFrameFromDecoderBuffer()
 {
-	fVenusScanoutToken = 0;
-	fVenusSkippedCpuCopy = false;
+	fHwScanoutToken = 0;
+	fHwSkippedCpuCopy = false;
 
-	if (fVenusVideo != NULL) {
+	if (fHwVideo != NULL) {
 		bool wantBgra = false;
 		bool exportScanout = false;
 		bool skipCpuCopy = false;
-		_VenusDecodeOptions(&wantBgra, &exportScanout, &skipCpuCopy);
+		_HwDecodeOptions(&wantBgra, &exportScanout, &skipCpuCopy);
 		bool frameReady = false;
 		uint32 scanoutToken = 0;
 		bool skippedCpu = false;
-		status_t rc = fVenusVideo->FlushDrain(wantBgra, exportScanout,
+		status_t rc = fHwVideo->FlushDrain(wantBgra, exportScanout,
 			skipCpuCopy, fRawDecodedPicture, &frameReady, &scanoutToken,
 			&skippedCpu);
 		if (rc == B_LAST_BUFFER_ERROR || (rc == B_OK && !frameReady)) {
-			// End-of-stream drain finished cleanly: keep fVenusVideo alive for
+			// End-of-stream drain finished cleanly: keep fHwVideo alive for
 			// looping or seeking back.
-			fVenusVideo->Reset();
-			_ClearVenusGopHistory();
+			fHwVideo->Reset();
+			_ClearHwGopHistory();
 			return B_LAST_BUFFER_ERROR;
 		}
 		if (rc != B_OK) {
-			delete fVenusVideo;
-			fVenusVideo = NULL;
-			fVenusScanoutToken = 0;
-			fVenusSkippedCpuCopy = false;
-			fVenusFormatChangePending = true;
-			_ClearVenusGopHistory();
+			delete fHwVideo;
+			fHwVideo = NULL;
+			fHwScanoutToken = 0;
+			fHwSkippedCpuCopy = false;
+			fHwFormatChangePending = true;
+			_ClearHwGopHistory();
 			return B_LAST_BUFFER_ERROR;
 		}
-		return _FinishVenusFrame(exportScanout, skipCpuCopy, scanoutToken,
+		return _FinishHwFrame(exportScanout, skipCpuCopy, scanoutToken,
 			skippedCpu, false);
 	}
 
@@ -2205,9 +2205,9 @@ AVCodecDecoder::_FlushOneVideoFrameFromDecoderBuffer()
 
 	// Get any remaining frame
 	int error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
-	while (error == 0 && fVenusSoftwareSkipCount > 0) {
+	while (error == 0 && fHwSoftwareSkipCount > 0) {
 		av_frame_unref(fRawDecodedPicture);
-		fVenusSoftwareSkipCount--;
+		fHwSoftwareSkipCount--;
 		error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
 	}
 
@@ -2297,7 +2297,7 @@ AVCodecDecoder::_UpdateMediaHeaderForVideoFrame()
 status_t
 AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 {
-	if (fVenusSkippedCpuCopy && fVenusScanoutToken != 0) {
+	if (fHwSkippedCpuCopy && fHwScanoutToken != 0) {
 		fDecodedDataSizeInBytes = fHeader.size_used;
 		fConvertedToTarget = true;
 		return B_OK;

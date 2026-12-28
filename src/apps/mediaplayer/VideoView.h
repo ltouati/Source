@@ -100,7 +100,7 @@ private:
 			bool				fUseBilinearScaling;
 			uint32				fSubtitlePlacement;
 
-			// RenkuOS Reverse Venus Mode-B zero-readback video overlay state
+			// Mode-B zero-readback hardware video overlay state
 			BLocker				fModeBLock;
 			int32				fCachedWindowToken;
 			int32				fModeBOverlaySet;

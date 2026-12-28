@@ -19,7 +19,7 @@
 #include <Screen.h>
 #include <Window.h>
 #include <WindowScreen.h>
-#include <graphics/venus/venus_video_overlay.h>
+#include <VideoOverlayIO.h>
 
 #include "Settings.h"
 #include "SubtitleBitmap.h"

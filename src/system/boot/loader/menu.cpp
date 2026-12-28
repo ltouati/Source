@@ -1344,12 +1344,13 @@ add_safe_mode_menu()
 		"independently from the other options.");
 
 #if defined(BOOT_SUPPORT_ELF64) && (defined(__i386__) || defined(__x86_64__))
-	if ((item = new(nothrow) MenuItem("Disable GPU microVM")) != NULL) {
+	if ((item = new(nothrow) MenuItem("Use native display drivers only"))
+			!= NULL) {
 		safeMenu->AddItem(item);
-		item->SetData(B_SAFEMODE_DISABLE_GPU_MICROVM);
+		item->SetData(B_SAFEMODE_NATIVE_DISPLAY_ONLY);
 		item->SetType(MENU_ITEM_MARKABLE);
-		item->SetHelpText("Uses the native display driver instead of "
-			"Reverse Venus.");
+		item->SetHelpText("Disables optional external display hosts and uses "
+			"built-in native display drivers.");
 	}
 #endif
 

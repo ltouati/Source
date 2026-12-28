@@ -34,7 +34,7 @@ extern "C" {
 
 #include "CodecTable.h"
 #include "gfx_util.h"
-#include "VenusVideoLoader.h"
+#include "HwVideoDecoderLoader.h"
 
 
 #if 1
@@ -198,30 +198,30 @@ private:
 			int32				fLastHeight;
 			enum AVPixelFormat	fLastPixfmt;
 
-			void				_ClearVenusGopHistory();
-			void				_RecordVenusGopPacket(const AVPacket* packet);
-			void				_VenusDecodeOptions(bool* wantBgra,
+			void				_ClearHwGopHistory();
+			void				_RecordHwGopPacket(const AVPacket* packet);
+			void				_HwDecodeOptions(bool* wantBgra,
 									bool* exportScanout,
 									bool* skipCpuCopy) const;
-			bool				_ReplayVenusGop(bool stayOnVenus,
+			bool				_ReplayHwGop(bool stayOnHw,
 									bool* gotFrame);
-			status_t			_FinishVenusFrame(bool exportScanout,
+			status_t			_FinishHwFrame(bool exportScanout,
 									bool skipCpuCopy, uint32 scanoutToken,
 									bool skippedCpu, bool canReplayGop);
 
-			VenusVideoBridge*	fVenusVideo;
-			struct renku_video_overlay_io* fVenusOverlayIo;
-			uint32				fVenusScanoutToken;
-			bool				fVenusSkippedCpuCopy;
-			bool				fVenusInterlacedSeen;
-			bool				fVenusFormatChangePending;
+			HwVideoDecoderBridge*	fHwVideo;
+			struct renku_video_overlay_io* fHwOverlayIo;
+			uint32				fHwScanoutToken;
+			bool				fHwSkippedCpuCopy;
+			bool				fHwInterlacedSeen;
+			bool				fHwFormatChangePending;
 			bool				fTempPacketRecorded;
-			AVPacket**			fVenusGopPackets;
-			size_t				fVenusGopCount;
-			size_t				fVenusGopBytes;
-			int64				fVenusGopDecodedCount;
-			int64				fVenusSoftwareSkipCount;
-			bool				fVenusGopOverflow;
+			AVPacket**			fHwGopPackets;
+			size_t				fHwGopCount;
+			size_t				fHwGopBytes;
+			int64				fHwGopDecodedCount;
+			int64				fHwSoftwareSkipCount;
+			bool				fHwGopOverflow;
 };
 
 #endif // AVCODEC_DECODER_H
