@@ -106,15 +106,6 @@ enum hsw_hpd_state {
 	HSW_HPD_CONNECTED = 1,
 	HSW_HPD_UNKNOWN = 2,
 };
-uint32		hsw_hpd_enable_bit(uint32 ddi);
-uint32		hsw_hpd_live_bit(uint32 ddi);
-hsw_hpd_state hsw_hdmi_hpd_state(const hsw_mmio_ops* ops, uint32 ddi);
-bool		hsw_mode_from_edid_timing(const edid1_detailed_timing* timing,
-				uint32 space, display_mode* outMode);
-bool		hsw_select_preferred_mode(const display_mode* modes,
-				uint32 modeCount, uint32 targetSpace, uint32 maxPixelClock,
-				uint16 maxWidth, uint16 maxHeight, uint16 targetWidth,
-				uint16 targetHeight, display_mode* outMode);
 
 #define HSW_HOTPLUG_EDID_RETRIES	3u
 

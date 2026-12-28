@@ -2584,11 +2584,10 @@ DigitalDisplayInterface::DigitalDisplayInterface(port_index index,
 	fMaxTmdsClock(0),
 	fLinkRate(0),
 	fLaneCount(0),
-	fUsedDdcI2c(false),
-	fHaswellConnected(false),
-	fHaswellStateValid(false),
-	fHaswellBiosFallback(false)
+	fUsedDdcI2c(false)
 {
+	memset(&fHaswellHotplug, 0, sizeof(fHaswellHotplug));
+	fHaswellHotplug.lastHpd = -1;
 	// As of Haswell, Intel decided to change eDP ports to a "DDI" bus...
 	// on a dare because the hardware engineers were drunk one night.
 	memset(fDpcd, 0, sizeof(fDpcd));
@@ -2826,7 +2825,27 @@ DigitalDisplayInterface::_HasEnabledTranscoder()
 
 
 bool
-DigitalDisplayInterface::RefreshConnection()
+DigitalDisplayInterface::_HswProbeEdidAndCanLight(void* ctx, bool* _edidOk)
+{
+	DigitalDisplayInterface* self = (DigitalDisplayInterface*)ctx;
+	self->fEDIDState = B_NO_INIT;
+	self->fUsedDdcI2c = false;
+	bool edidOk = self->HasEDID();
+	if (_edidOk != NULL)
+		*_edidOk = edidOk;
+	return edidOk && self->_CanLightPort();
+}
+
+
+bool
+DigitalDisplayInterface::_HswHasEnabledTranscoder(void* ctx)
+{
+	return ((DigitalDisplayInterface*)ctx)->_HasEnabledTranscoder();
+}
+
+
+bool
+DigitalDisplayInterface::RefreshConnection(bool allowTeardown)
 {
 	if (!_IsHaswellHdmiPort() || _IsInternalPanel())
 		return false;
@@ -2837,58 +2856,44 @@ DigitalDisplayInterface::RefreshConnection()
 
 	const hsw_hpd_state hpdState = hsw_hdmi_hpd_state(&ops, ddi);
 
-	if (hpdState == HSW_HPD_DISCONNECTED) {
-		if (!fHaswellStateValid) {
-			// Preserve BIOS-lit display fallback even if HPD is low.
-			if (_HasEnabledTranscoder()) {
-				fHaswellConnected = true;
-				fHaswellBiosFallback = true;
-				fHaswellStateValid = true;
-				TRACE("%s: Haswell %s connected via BIOS-lit transcoder (HPD low)\n",
-					__func__, PortName());
-				return true;
-			}
-			fHaswellConnected = false;
-			fHaswellBiosFallback = false;
-			fHaswellStateValid = true;
-			return false;
+	bool otherConnectedDisplays = false;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i] != this
+			&& is_port_connected(gInfo->ports[i])) {
+			otherConnectedDisplays = true;
+			break;
 		}
-		if (!fHaswellConnected || fHaswellBiosFallback)
-			return false;
+	}
 
-		if (fPipe != NULL) {
-			const uint32 transcoder = fPipe->Index() - INTEL_PIPE_A;
-			if (_IsPortLit(transcoder))
-				hsw_disable_hdmi(&ops, ddi, transcoder);
-			fPipe->Enable(false);
-			fPipe = NULL;
-		}
+	hsw_hotplug_probe_ops probeOps;
+	probeOps.read_edid_and_can_light = _HswProbeEdidAndCanLight;
+	probeOps.has_enabled_transcoder = _HswHasEnabledTranscoder;
+	probeOps.ctx = this;
+
+	hsw_hotplug_result result;
+	hsw_hotplug_step(&fHaswellHotplug, hpdState, otherConnectedDisplays,
+		allowTeardown, fPipe != NULL, &probeOps, &result);
+
+	if (result.clearCachedEdid) {
 		fEDIDState = B_NO_INIT;
 		fUsedDdcI2c = false;
-		fHaswellConnected = false;
-		TRACE("%s: Haswell %s disconnected (HPD low)\n", __func__, PortName());
-		return true;
 	}
 
-	if (hpdState == HSW_HPD_CONNECTED && fHaswellStateValid && fHaswellConnected) {
-		fHaswellBiosFallback = false;
-		return false;
+	if (result.teardownHardware && fPipe != NULL) {
+		const uint32 transcoder = fPipe->Index() - INTEL_PIPE_A;
+		if (_IsPortLit(transcoder))
+			hsw_disable_hdmi(&ops, ddi, transcoder);
+		fPipe->Enable(false);
+		fPipe = NULL;
+		TRACE("%s: Haswell %s torn down on unplug (HPD low)\n", __func__,
+			PortName());
 	}
 
-	// Either HPD just transitioned high, or HPD was just enabled and is not
-	// settled yet (HSW_HPD_UNKNOWN). Probe EDID and keep the BIOS-lit
-	// transcoder fallback so previously working setups are preserved.
-	const bool wasConnected = fHaswellConnected;
-	fEDIDState = B_NO_INIT;
-	fUsedDdcI2c = false;
-	bool edidOk = HasEDID();
-	bool biosLit = !edidOk && _HasEnabledTranscoder();
-	fHaswellConnected = (edidOk && _CanLightPort()) || biosLit;
-	fHaswellBiosFallback = biosLit && hpdState != HSW_HPD_CONNECTED;
-	fHaswellStateValid = true;
-	TRACE("%s: Haswell %s probe: hpd=%d edid=%d biosLit=%d connected=%d\n",
-		__func__, PortName(), hpdState, edidOk, biosLit, fHaswellConnected);
-	return wasConnected != fHaswellConnected;
+	if (result.changed) {
+		TRACE("%s: Haswell %s hpd=%d connected=%d\n", __func__, PortName(),
+			hpdState, fHaswellHotplug.connected);
+	}
+	return result.changed;
 }
 
 
@@ -2896,9 +2901,9 @@ bool
 DigitalDisplayInterface::IsConnected()
 {
 	if (_IsHaswellHdmiPort() && !_IsInternalPanel()) {
-		if (!fHaswellStateValid)
-			RefreshConnection();
-		return fHaswellConnected;
+		if (!fHaswellHotplug.valid)
+			RefreshConnection(false);
+		return fHaswellHotplug.connected;
 	}
 
 	addr_t portRegister = _PortRegister();

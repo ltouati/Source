@@ -100,7 +100,13 @@ write32(uint32 encodedRegister, uint32 value)
 		+ REGISTER_REGISTER(encodedRegister)) = value;
 }
 
-struct hsw_mmio_ops;
+inline bool
+is_port_connected(Port* port)
+{
+	// Non-hotpluggable ports are pruned during probe_ports(); only
+	// KeepWhenDisconnected() ports can remain in gInfo->ports[] while unplugged.
+	return port != NULL && (!port->KeepWhenDisconnected() || port->IsConnected());
+}
 
 struct hsw_mmio_ops;
 

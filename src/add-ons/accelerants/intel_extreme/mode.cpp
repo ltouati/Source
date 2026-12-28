@@ -614,7 +614,10 @@ intel_propose_display_mode(display_mode* target, const display_mode* low,
 	if (handle_multimon_tunnel(target, low, high, tunnelResult))
 		return tunnelResult;
 
-	refresh_hotplug_ports();
+	// Refresh connection state and EDID for live clock/mode validation
+	// without tearing down display hardware during a query; unplugged port
+	// teardown happens in intel_set_display_mode().
+	refresh_hotplug_ports(false);
 
 	display_mode mode = *target;
 
@@ -689,6 +692,8 @@ intel_set_display_mode(display_mode* mode)
 
 	intel_shared_info &sharedInfo = *gInfo->shared_info;
 	Autolock locker(sharedInfo.accelerant_lock);
+
+	refresh_hotplug_ports_locked(true);
 
 	// First register dump
 	//dump_registers();
