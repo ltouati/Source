@@ -909,7 +909,7 @@ intel_get_preferred_mode(display_mode* preferredMode)
 
 	if (has_hotpluggable_port() && gInfo->mode_list != NULL
 		&& gInfo->shared_info->mode_count > 0) {
-		refresh_hotplug_ports();
+		refresh_hotplug_ports(false);
 
 		uint16 panelWidth = 0;
 		uint16 panelHeight = 0;
@@ -1018,7 +1018,7 @@ intel_get_edid_info(void* info, size_t size, uint32* _version)
 		return B_BUFFER_OVERFLOW;
 
 	if (has_hotpluggable_port()) {
-		refresh_hotplug_ports();
+		refresh_hotplug_ports(false);
 		for (uint32 i = 0; i < gInfo->port_count; i++) {
 			Port* port = gInfo->ports[i];
 			if (port == NULL || !port->KeepWhenDisconnected()

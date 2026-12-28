@@ -146,6 +146,12 @@ void		hsw_hotplug_step(hsw_hotplug_state* state, hsw_hpd_state hpdState,
 				bool otherConnectedDisplays, bool allowTeardown, bool hasPipe,
 				const hsw_hotplug_probe_ops* probeOps,
 				hsw_hotplug_result* result);
+bool		hsw_mode_from_edid_timing(const edid1_detailed_timing* timing,
+				uint32 space, display_mode* outMode);
+bool		hsw_select_preferred_mode(const display_mode* modes,
+				uint32 modeCount, uint32 targetSpace, uint32 maxPixelClock,
+				uint16 maxWidth, uint16 maxHeight, uint16 targetWidth,
+				uint16 targetHeight, display_mode* outMode);
 
 status_t	hsw_enable_power_well(const hsw_mmio_ops* ops);
 status_t	hsw_configure_edp_panel_fitter(const hsw_mmio_ops* ops,
