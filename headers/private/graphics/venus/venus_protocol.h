@@ -45,28 +45,52 @@ extern "C" {
  * - All multi-byte fields, BAR0 registers, SHM ring/directory fields, and
  *   wire payloads are little-endian (x86_64 host / Linux microVM guest).
  *   ASCII FourCC magic constants ("VENU"=0x554E4556, "VMSG"=0x47534D56,
- *   "RCDR"=0x52434452, "RVCT"=0x52564354) are encoded in little-endian order.
- * - On protocol_version mismatch in VENUS_CMD_HELLO / VENUS_CTRL_ATTACH_REQ,
- *   the peer rejects the handshake with VENUS_ERR_PROTONOSUPPORT.
+ *   "RDCR"=0x52434452, "TCVR"=0x52564354) are encoded in little-endian order.
+ * - On protocol_version mismatch in VENUS_CMD_HELLO, the peer rejects the
+ *   handshake with VENUS_ERR_PROTONOSUPPORT; control-socket venus_ctrl_msg
+ *   handshakes validate magic == VENUS_CTRL_MAGIC (no version field).
  *
  * Untrusted-Peer & TOCTOU Validation Rules (mandatory for both sides):
  * 1. Copy-before-validate: BAR2/BAR4 shared memory is concurrently writable by
  *    the peer. Receivers MUST copy the venus_msg_header, fixed payload struct,
  *    and any inline bytes from the ring/SHM into private local storage BEFORE
  *    validating any field, and MUST NOT re-read validated fields from SHM.
+ *    Advisory SHM fields (host_ring_lock, client_slot_mask, next_*_id) MUST NOT
+ *    be trusted or spun on as authoritative locks by the host/broker.
  * 2. Message framing: payload_size MUST be <= VENUS_MAX_MSG_PAYLOAD, MUST fit
  *    within the available contiguous/wrapped ring payload bytes, and MUST match
- *    the opcode's expected struct size (or sizeof(venus_cmd_submit_cs) +
- *    inline_size for inline CS submission).
+ *    the opcode's expected framing:
+ *    - 0 for zero-payload opcodes (KMS_GET_CONFIG, VIDEO_QUERY_CAPS,
+ *      AUDIO_QUERY, VENUS_EVT_GUEST_SHUTDOWN), status-only VENUS_RSP_GENERIC
+ *      replies, and error replies (venus_msg_header.status < 0 on any opcode);
+ *    - 0..VENUS_MAX_MSG_PAYLOAD (typically sizeof(uint64_t) for nonce-carrying
+ *      pings) echoed verbatim from VENUS_CMD_PING for VENUS_RSP_PONG;
+ *    - sizeof(struct venus_rsp_blob_sync_dirty_range) (16 bytes) for
+ *      VENUS_RSP_GENERIC answering a successful (status == VENUS_OK)
+ *      VENUS_CMD_BLOB_SYNC request with VENUS_BLOB_SYNC_FLAG_DIRTY_RANGE;
+ *    - sizeof(struct venus_cmd_blob_sync) or sizeof(struct venus_cmd_blob_sync)
+ *      + sizeof(uint64_t) (optional explicit shm_offset) for
+ *      VENUS_CMD_BLOB_SYNC;
+ *    - sizeof(struct venus_cmd_submit_cs) + inline_size for SUBMIT_CS;
+ *    - sizeof(struct venus_cmd_audio_write) + byte_length for AUDIO_WRITE;
+ *    - variable encapsulated RVKS payload (> 0, <= VENUS_MAX_MSG_PAYLOAD,
+ *      framed by venus_vk_wire.h in the external renku-venus repository) for
+ *      VENUS_CMD_VK_EXEC / VENUS_RSP_VK_EXEC;
+ *    - exact sizeof(struct ...) for all other fixed-layout opcodes (when
+ *      venus_msg_header.status == VENUS_OK for replies).
  * 3. Fixed-size strings: client_name, device_name, backend_name, driver_name,
  *    igpu_name, and dgpu_name MUST be NUL-terminated within their array bounds;
  *    receivers MUST copy locally and force field[sizeof(field) - 1] = '\0'
  *    before reading. In venus_cmd_ctx_create, name_len MUST be < sizeof(name)
  *    with name[name_len] == '\0' after local copy.
- * 4. SHM (offset, size) ranges: for every SHM reference (blob_create,
- *    submit_cs, present_blit, video_session_create, video_decode), receivers
- *    MUST check size <= region_size && offset <= region_size - size in 64-bit
- *    arithmetic (no wrap-around) within the caller's channel arena/slot.
+ * 4. SHM (offset, size) & ring bounds: for every region/SHM reference
+ *    (venus_channel_slot bar4_offset/shm_size in BAR4 aperture; venus_shm_header
+ *    h2g/g2h ring and arena offsets/sizes inside shm_size; blob_create,
+ *    blob_sync inside blob size, submit_cs, present_blit, video_session_create,
+ *    video_decode), receivers MUST check size <= region_size &&
+ *    offset <= region_size - size in 64-bit arithmetic (no wrap-around) within
+ *    the caller's arena/slot, and verify unsigned (uint32_t)(head - tail) <=
+ *    ring_size on every ring read/write.
  */
 
 /* -------------------------------------------------------------------------- */
@@ -217,7 +241,7 @@ enum venus_channel_class {
 #define VENUS_CHAN_FLAG_AUDIO		(1U << 2) /* Authorized for HDMI/DP ALSA audio */
 
 /* Channel Directory Protocol States */
-#define VENUS_CHAN_DIR_MAGIC		0x52434452U /* "RCDR" */
+#define VENUS_CHAN_DIR_MAGIC		0x52434452U /* LE "RDCR" */
 #define VENUS_CHAN_STATE_FREE		0U
 #define VENUS_CHAN_STATE_ACTIVE		1U
 #define VENUS_CHAN_STATE_CLOSING	2U
@@ -325,7 +349,7 @@ struct venus_shm_header {
 	uint64_t g2h_messages;
 	uint8_t _pad5[VENUS_CACHELINE_SIZE - 40];
 
-	/* Cacheline 6: channel coordination & IDs */
+	/* Cacheline 6: advisory SHM coordination slots (host keeps authoritative state privately) */
 	uint32_t host_ring_lock;
 	uint32_t client_slot_mask;
 	uint32_t next_ctx_id;
@@ -366,6 +390,7 @@ enum venus_opcode {
 	VENUS_CMD_FENCE_CREATE		= 0x000A,
 	VENUS_CMD_PRESENT_BLIT		= 0x000B,
 	VENUS_CMD_PING			= 0x000C,
+	/* Payload framed by venus_vk_wire.h (external renku-venus repository) */
 	VENUS_CMD_VK_EXEC		= 0x000D,
 	VENUS_CMD_KMS_GET_CONFIG	= 0x000E,
 	VENUS_CMD_KMS_SET_MODE		= 0x000F,
@@ -386,7 +411,9 @@ enum venus_opcode {
 	VENUS_CMD_AUDIO_WRITE		= 0x001E, /* Write interleaved PCM frames */
 	VENUS_CMD_AUDIO_CLOSE		= 0x001F, /* Close PCM playback stream */
 	VENUS_CMD_GPU_POLICY		= 0x0020, /* Query / set hybrid dGPU PRIME policy */
+	/* 0x0021..0x0026 reserved */
 	VENUS_CMD_BLOB_RELEASE_SCANOUT	= 0x0027, /* Release exported scanout token */
+	VENUS_CMD_VIDEO_RELEASE_SCANOUT	= 0x0028, /* Release pinned video decode scanout slot */
 
 	/* Guest -> Host replies & asynchronous events */
 	VENUS_RSP_BASE			= 0x8000,
@@ -544,8 +571,9 @@ _VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_blob_op) == 8,
 
 #define VENUS_BLOB_SYNC_TO_DEVICE	1U
 #define VENUS_BLOB_SYNC_FROM_DEVICE	2U
-/* Optional bit in venus_cmd_blob_sync.direction requesting 16-byte
- * [dirty_start, dirty_end] range reply in VENUS_RSP_GENERIC payload. */
+/* Optional bit in venus_cmd_blob_sync.direction requesting a
+ * struct venus_rsp_blob_sync_dirty_range [dirty_start, dirty_end] reply in a
+ * successful VENUS_RSP_GENERIC payload. */
 #define VENUS_BLOB_SYNC_FLAG_DIRTY_RANGE	(1U << 16)
 
 #define VENUS_MAP_CACHE_NONE		0U
@@ -562,6 +590,13 @@ struct venus_cmd_blob_sync {
 _VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_blob_sync) == 24,
 	"venus_cmd_blob_sync size mismatch");
 
+struct venus_rsp_blob_sync_dirty_range {
+	uint64_t dirty_start;
+	uint64_t dirty_end;
+};
+_VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_blob_sync_dirty_range) == 16,
+	"venus_rsp_blob_sync_dirty_range size mismatch");
+
 struct venus_rsp_blob_map_info {
 	uint32_t resource_id;
 	uint32_t map_info;	/* VENUS_MAP_CACHE_* */
@@ -576,9 +611,12 @@ _VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_blob_map_info) == 16,
  *   VENUS_CMD_BLOB_RELEASE_SCANOUT, re-export, VENUS_CMD_BLOB_DESTROY, or
  *   owning channel close.
  * - Tokens returned by VENUS_CMD_VIDEO_DECODE (FLAG_EXPORT_SCANOUT) come from
- *   a bounded per-session 2-slot ping-pong pool: each slot token is reused on
- *   subsequent frames of matching geometry and invalidated on resolution/format
- *   change, VENUS_CMD_VIDEO_SESSION_DESTROY, or channel detach.
+ *   a bounded per-session pool of VENUS_VIDEO_SCANOUT_SLOTS entries. Each
+ *   returned scanout_token remains pinned (un-overwritable) until explicitly
+ *   released via VENUS_CMD_VIDEO_RELEASE_SCANOUT (after scanout retirement),
+ *   resolution/format change, VENUS_CMD_VIDEO_SESSION_DESTROY, or channel
+ *   detach. If all pool slots are pinned, decode leaves scanout_token == 0 and
+ *   delivers the CPU SHM frame without clobbering an active slot.
  */
 struct venus_cmd_blob_export_scanout {
 	uint32_t resource_id;
@@ -713,6 +751,7 @@ enum venus_video_decode_status {
 #define VENUS_VIDEO_MAX_FRAME_BYTES	(64U * 1024U * 1024U)
 #define VENUS_VIDEO_MAX_EXTRADATA	65536U
 #define VENUS_VIDEO_MAX_PACKET_SIZE	(16U * 1024U * 1024U)
+#define VENUS_VIDEO_SCANOUT_SLOTS	4U
 
 struct venus_rsp_video_query_caps {
 	uint32_t hw_backend;	/* 0 = none/SW test, 1 = Linux VA-API */
@@ -768,7 +807,7 @@ struct venus_rsp_video_decode {
 	uint32_t uv_offset;		/* Byte offset to UV plane (NV12 only) */
 	uint32_t uv_stride;		/* UV row stride in bytes (NV12 only) */
 	uint32_t out_pixfmt;		/* enum venus_video_pixfmt */
-	uint32_t scanout_token;		/* Ping-pong slot token if EXPORT_SCANOUT */
+	uint32_t scanout_token;		/* Pinned slot token if EXPORT_SCANOUT */
 	int64_t pts;			/* Reordered output frame PTS */
 	uint32_t frame_bytes;		/* Bytes written (<= request out_shm_size) */
 	uint32_t interlaced;		/* 1 if interlaced frame */
@@ -782,6 +821,13 @@ struct venus_cmd_video_session_destroy {
 };
 _VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_video_session_destroy) == 8,
 	"venus_cmd_video_session_destroy size mismatch");
+
+struct venus_cmd_video_release_scanout {
+	uint32_t session_id;
+	uint32_t scanout_token;	/* 0 = release all tokens in session */
+};
+_VENUS_PROTO_ASSERT(sizeof(struct venus_cmd_video_release_scanout) == 8,
+	"venus_cmd_video_release_scanout size mismatch");
 
 /* -------------------------------------------------------------------------- */
 /* Hybrid Multi-GPU PRIME Offload & Battery-Aware dGPU Policy                 */
@@ -818,7 +864,7 @@ _VENUS_PROTO_ASSERT(sizeof(struct venus_rsp_gpu_policy) == 152,
 #define VENUS_CTRL_BOOT_MARKER		"/var/run/venus/renku-venus.booting"
 #define VENUS_CTRL_PID_FILE		"/var/run/venus/gpu_microvm.pid"
 #define VENUS_CTRL_SHM_XFER_NAME	"venus_shm_xfer"
-#define VENUS_CTRL_MAGIC		0x52564354U	/* LE "RVCT" */
+#define VENUS_CTRL_MAGIC		0x52564354U	/* LE "TCVR" */
 
 enum venus_ctrl_msg_type {
 	VENUS_CTRL_ATTACH_REQ	= 1,
