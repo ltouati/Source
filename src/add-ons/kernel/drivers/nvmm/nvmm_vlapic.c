@@ -304,16 +304,28 @@ nvmm_vlapic_has_pending_irr(const struct nvmm_vlapic *vlapic)
 	if (vlapic == NULL || !__atomic_load_n(&vlapic->present, __ATOMIC_ACQUIRE))
 		return false;
 
+	uint32_t irr[8];
+	bool any = false;
 	for (unsigned int i = 0; i < 8U; i++) {
 		const uint32_t *irr_reg =
 		    (const uint32_t *)&vlapic->regs[VLAPIC_IRR_BASE + (i * 16U)];
-		uint32_t bits = __atomic_load_n(irr_reg, __ATOMIC_ACQUIRE);
+		irr[i] = __atomic_load_n(irr_reg, __ATOMIC_ACQUIRE);
 		if (i == 0U)
-			bits &= ~0xFFFFU;
-		if (bits != 0U)
-			return true;
+			irr[i] &= ~0xFFFFU;
+		if (irr[i] != 0U)
+			any = true;
 	}
-	return false;
+	if (!any)
+		return false;
+
+	const uint32_t *tpr_reg =
+	    (const uint32_t *)&vlapic->regs[VLAPIC_TPR];
+	uint32_t tpr = __atomic_load_n(tpr_reg, __ATOMIC_ACQUIRE);
+	uint32_t isr[8];
+	for (unsigned int i = 0; i < 8U; i++)
+		isr[i] = __atomic_load_n(&vlapic->isr[i], __ATOMIC_ACQUIRE);
+
+	return nvmm_vlapic_deliverable_vector(irr, tpr, isr) != 0U;
 }
 
 bool

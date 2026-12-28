@@ -504,6 +504,35 @@ test_vlapic_tsc_deadline_logic(void)
 	    0ULL, min_us, max_us, &expired) == 1000ULL);
 	assert(!expired);
 }
+static void
+test_vlapic_ppr_masked_irr_no_livelock(void)
+{
+	uint32_t irr[8] = {0};
+	uint32_t isr[8] = {0};
+
+	/* Timer vector 0xec in-service (PPR class 0xe0); lower MSI 0x30 in IRR */
+	isr[0xec / 32] = 1U << (0xec % 32);
+	irr[0x30 / 32] = 1U << (0x30 % 32);
+	assert(nvmm_vlapic_deliverable_vector(irr, 0, isr) == 0U);
+
+	/* Same-class vector 0xef in IRR is still masked by 0xec in ISR */
+	irr[0xef / 32] |= 1U << (0xef % 32);
+	assert(nvmm_vlapic_deliverable_vector(irr, 0, isr) == 0U);
+
+	/* Higher-class IPI 0xfd in IRR preempts 0xec in ISR */
+	irr[0xfd / 32] |= 1U << (0xfd % 32);
+	assert(nvmm_vlapic_deliverable_vector(irr, 0, isr) == 0xfdU);
+
+	/* After EOI clears 0xec and 0xfd is cleared, 0x30 becomes deliverable */
+	irr[0xfd / 32] &= ~(1U << (0xfd % 32));
+	irr[0xef / 32] &= ~(1U << (0xef % 32));
+	isr[0xec / 32] = 0;
+	assert(nvmm_vlapic_deliverable_vector(irr, 0, isr) == 0x30U);
+
+	/* TPR class 0x30 masks 0x30 in IRR */
+	assert(nvmm_vlapic_deliverable_vector(irr, 0x30U, isr) == 0U);
+}
+
 int
 main(void)
 {
@@ -516,6 +545,7 @@ main(void)
 	test_vlapic_reset_and_msi_logic();
 	test_vlapic_security_hardening();
 	test_inkernel_hlt_wait_logic();
+	test_vlapic_ppr_masked_irr_no_livelock();
 	printf("h_irqchip_test: all tests passed\n");
 	return 0;
 }
