@@ -34,6 +34,7 @@ extern "C" {
 
 #include "CodecTable.h"
 #include "gfx_util.h"
+#include "HwVideoDecoderLoader.h"
 
 
 #if 1
@@ -196,6 +197,31 @@ private:
 			int32				fLastWidth;
 			int32				fLastHeight;
 			enum AVPixelFormat	fLastPixfmt;
+
+			void				_ClearHwGopHistory();
+			void				_RecordHwGopPacket(const AVPacket* packet);
+			void				_HwDecodeOptions(bool* wantBgra,
+									bool* exportScanout,
+									bool* skipCpuCopy) const;
+			bool				_ReplayHwGop(bool stayOnHw,
+									bool* gotFrame);
+			status_t			_FinishHwFrame(bool exportScanout,
+									bool skipCpuCopy, uint32 scanoutToken,
+									bool skippedCpu, bool canReplayGop);
+
+			HwVideoDecoderBridge*	fHwVideo;
+			struct renku_video_overlay_io* fHwOverlayIo;
+			uint32				fHwScanoutToken;
+			bool				fHwSkippedCpuCopy;
+			bool				fHwInterlacedSeen;
+			bool				fHwFormatChangePending;
+			bool				fTempPacketRecorded;
+			AVPacket**			fHwGopPackets;
+			size_t				fHwGopCount;
+			size_t				fHwGopBytes;
+			int64				fHwGopDecodedCount;
+			int64				fHwSoftwareSkipCount;
+			bool				fHwGopOverflow;
 };
 
 #endif // AVCODEC_DECODER_H
