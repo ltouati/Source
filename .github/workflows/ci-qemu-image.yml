@@ -62,8 +62,11 @@ jobs:
         id: brand
         run: |
           set -euo pipefail
-          REV="$(git describe --tags --match='hrev*' --abbrev=1 \
-                 | sed 's/-g[0-9a-z]\+//' | sed 's/-/+/g')"
+          REV="$(git describe --tags --match='hrev*' --abbrev=1 2>/dev/null \
+                 | sed 's/-g[0-9a-z]\+//' | sed 's/-/+/g' || true)"
+          if [ -z "${REV}" ]; then
+            REV="hrev60107+$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+          fi
           BUILD="cie2e$(printf '%05d' "${{ github.run_number }}")"
           mkdir -p ci-e2e-stage
           cp .github/scripts/ci-e2e-guest-runner.sh ci-e2e-stage/renku-ci-e2e-runner
