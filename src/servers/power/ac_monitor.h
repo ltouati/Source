@@ -26,6 +26,8 @@ public:
 								FDs() const { return fFDs; }
 
 			void				ApplySchedulerMode();
+			bool				HasStatus() const { return fHasStatus; }
+			bool				IsOnline() const { return fACOnline; }
 
 private:
 			std::set<int>		fFDs;

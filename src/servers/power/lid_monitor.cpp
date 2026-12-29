@@ -10,6 +10,7 @@
 #include "lid_monitor.h"
 
 #include "ac_monitor.h"
+#include "scheduler_policy.h"
 
 #include <Accelerant.h>
 #include <AppServerLink.h>
@@ -211,13 +212,14 @@ LidMonitor::_LidClosed()
 void
 LidMonitor::_LidOpened()
 {
-	if (fACMonitor != NULL) {
-		fSchedulerMode = -1;
-		fACMonitor->ApplySchedulerMode();
-	} else if (fSchedulerMode >= 0) {
-		set_scheduler_mode(fSchedulerMode);
-		fSchedulerMode = -1;
-	}
+	bool hasACStatus = fACMonitor != NULL && fACMonitor->HasStatus();
+	bool acOnline = hasACStatus && fACMonitor->IsOnline();
+	int32 targetMode = power_scheduler_mode_on_lid_open(hasACStatus, acOnline,
+		fSchedulerMode, SCHEDULER_MODE_LOW_LATENCY,
+		SCHEDULER_MODE_POWER_SAVING);
+	fSchedulerMode = -1;
+	if (targetMode >= 0 && get_scheduler_mode() != targetMode)
+		set_scheduler_mode(targetMode);
 
 	// the network server joins the known networks again, and asks for an
 	// address, as at boot
