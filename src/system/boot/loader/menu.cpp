@@ -1362,6 +1362,12 @@ add_safe_mode_menu()
 	item->SetHelpText("Disables IDE DMA, increasing IDE compatibility "
 		"at the expense of performance.");
 
+	safeMenu->AddItem(item = new(nothrow) MenuItem("Disable SATA ALPM"));
+	item->SetData(B_SAFEMODE_DISABLE_ALPM);
+	item->SetType(MENU_ITEM_MARKABLE);
+	item->SetHelpText("Disables SATA Aggressive Link Power Management, "
+		"increasing AHCI compatibility at the expense of power usage.");
+
 #if B_HAIKU_PHYSICAL_BITS > 32
 	// check whether we have memory beyond 4 GB
 	bool hasMemoryBeyond4GB = false;
