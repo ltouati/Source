@@ -46,6 +46,7 @@ private:
 					struct scsi_unmap_parameter_list* unmapBlocks);
 
 	void		ExecuteSataRequest(sata_request *request, bool isWrite = false);
+	void		_ConfigureLinkPowerManagement(const ata_device_infoblock& ataData);
 
 	void		ResetDevice();
 	status_t	PortReset();
@@ -88,6 +89,7 @@ private:
 	bool							fError;
 	bool							fTrimSupported;
 	bool							fTrimReturnsZeros;
+	int32							fAlpmConfigured;
 	uint32							fMaxTrimRangeBlocks;
 
 	volatile fis *					fFIS;
