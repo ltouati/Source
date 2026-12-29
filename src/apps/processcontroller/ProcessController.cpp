@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <AboutWindow.h>
 #include <Alert.h>
@@ -280,6 +281,11 @@ ProcessController::_HandleDebugRequest(team_id team, thread_id thread)
 void
 ProcessController::_LoadSettings()
 {
+	// On systems with an AC adapter, power_daemon manages the initial
+	// AC/battery scheduler mode; do not clobber it on Deskbar startup.
+	if (access("/dev/power/acpi_ac/0", F_OK) == 0)
+		return;
+
 	Preferences preferences(kPreferencesFileName, NULL, false);
 
 	int32 currentMode = get_scheduler_mode();
