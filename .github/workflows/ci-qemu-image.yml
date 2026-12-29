@@ -1,0 +1,209 @@
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+#
+# Builds a writable x86_64 RenkuOS raw disk image from `renku-reverse-venus`
+# with the dormant CI E2E guest bootstrap hook baked in, self-tests it in QEMU,
+# and publishes it to the rolling `ci-qemu-x86_64` GitHub Release so every
+# RenkuOS app repository can run real QEMU E2E tests in CI.
+
+name: CI QEMU E2E Base Image
+
+on:
+  push:
+    branches: [renku-reverse-venus]
+    paths:
+      - '.github/workflows/ci-qemu-image.yml'
+      - '.github/scripts/ci-e2e-guest-runner.sh'
+      - '.github/scripts/make-default-locale-settings.py'
+      - 'src/servers/**'
+      - 'src/kits/**'
+      - 'src/system/**'
+      - 'headers/**'
+      - 'build/jam/**'
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-qemu-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Build & Verify x86_64 CI QEMU Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Resolve cross-compiler image
+        id: img
+        run: |
+          set -euo pipefail
+          if [ -f .github/toolchain.pin ]; then . .github/toolchain.pin; fi
+          echo "image=ghcr.io/renkuos/cross-compiler:x86_64-${BUILDTOOLS_REV:-33d46bf5c300bd34cd07c596431e4545c754ac03}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache dependency packages
+        uses: actions/cache@v4
+        with:
+          path: generated.x86_64/download
+          key: hpkg-x86_64-${{ hashFiles('build/jam/repositories/HaikuPorts/x86_64') }}
+          restore-keys: |
+            hpkg-x86_64-
+
+      - name: Configure CI E2E guest bootstrap hook & UserBuildConfig
+        id: brand
+        run: |
+          set -euo pipefail
+          REV="$(git describe --tags --match='hrev*' --abbrev=1 \
+                 | sed 's/-g[0-9a-z]\+//' | sed 's/-/+/g')"
+          BUILD="cie2e$(printf '%05d' "${{ github.run_number }}")"
+          mkdir -p ci-e2e-stage
+          cp .github/scripts/ci-e2e-guest-runner.sh ci-e2e-stage/renku-ci-e2e-runner
+          chmod 0755 ci-e2e-stage/renku-ci-e2e-runner
+          python3 .github/scripts/make-default-locale-settings.py ci-e2e-stage/Locale_settings
+
+          # Append our dormant E2E hook to UserBootscript for this CI image build only.
+          printf '\n# RenkuOS CI E2E runner (dormant unless RENKU_E2E disk is attached)\n/boot/system/non-packaged/bin/renku-ci-e2e-runner &\n' \
+            >> data/config/boot/UserBootscript
+
+          cat > build/jam/UserBuildConfig <<EOF
+          HAIKU_IMAGE_LABEL = "RenkuOS" ;
+          HAIKU_REVISION = "${REV}" ;
+          RENKUOS_BUILD = "${BUILD}" ;
+          HAIKU_IMAGE_SIZE = 1024 ;
+          AddFilesToHaikuImage system non-packaged bin : \$(HAIKU_TOP)/ci-e2e-stage/renku-ci-e2e-runner : renku-ci-e2e-runner ;
+          AddFilesToHaikuImage home config settings : \$(HAIKU_TOP)/ci-e2e-stage/Locale_settings : "Locale settings" ;
+          EOF
+          echo "HAIKU_REVISION=${REV}" >> "$GITHUB_ENV"
+          echo "HAIKU_IMAGE_LABEL=RenkuOS" >> "$GITHUB_ENV"
+          echo "RENKUOS_BUILD=${BUILD}" >> "$GITHUB_ENV"
+          echo "revision=${REV}" >> "$GITHUB_OUTPUT"
+          echo "build=${BUILD}" >> "$GITHUB_OUTPUT"
+
+      - name: Build x86_64 raw disk image (@nightly-raw)
+        env:
+          IMAGE: ${{ steps.img.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker run --rm -v "${PWD}:/src" -w /src \
+            -e HOME=/tmp -e TERM=dumb \
+            -e HAIKU_REVISION -e HAIKU_IMAGE_LABEL -e RENKUOS_BUILD \
+            "${IMAGE}" \
+            bash -euo pipefail -c '
+              git config --global --add safe.directory /src
+              printf "tries = 10\nwaitretry = 5\ntimeout = 60\nretry_connrefused = on\n" > /tmp/.wgetrc
+              mkdir -p generated.x86_64
+              cd generated.x86_64
+              ../configure --cross-tools-prefix /tools/cross-tools-x86_64/bin/x86_64-unknown-haiku- \
+                --distro-compatibility default
+              jam -q -j"$(nproc)" "<build>package_repo"
+              (cd /src && .github/scripts/prepare-haikuports-security-repo.sh)
+              jam -q -j"$(nproc)" @nightly-raw
+            '
+
+      - name: Restore ownership
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" . || true
+
+      - name: Self-test CI QEMU image with smoke E2E payload
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 mtools dosfstools zstd
+
+          cp generated.x86_64/haiku-nightly.image /tmp/test-disk.img
+          truncate -s 64M /tmp/e2e-smoke.img
+          mkfs.vfat -F 32 -n RENKU_E2E /tmp/e2e-smoke.img >/dev/null
+          cat > /tmp/run-e2e.sh << 'E2E'
+          #!/bin/bash
+          set -euo pipefail
+          source "$RENKU_E2E_HELPERS"
+          echo "Smoke E2E running on $(uname -a)"
+          ps | grep -q app_server
+          ps | grep -q Deskbar
+          e2e_screenshot desktop
+          test -s "$RENKU_E2E_OUT/desktop.png"
+          echo "Desktop screenshot captured: $(ls -lh "$RENKU_E2E_OUT/desktop.png")"
+          E2E
+          mcopy -i /tmp/e2e-smoke.img /tmp/run-e2e.sh ::run-e2e.sh
+
+          ACCEL="-accel tcg,thread=multi"
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            ACCEL="-enable-kvm -cpu host"
+            echo "KVM acceleration enabled!"
+          fi
+
+          : > /tmp/kernel-serial.log
+          : > /tmp/e2e-serial.log
+          timeout 240 qemu-system-x86_64 \
+            -machine pc ${ACCEL} -smp "$(nproc)" -m 2048 \
+            -vga std -display none -no-reboot \
+            -nic user,model=virtio-net-pci \
+            -drive file=/tmp/test-disk.img,format=raw,if=virtio \
+            -drive file=/tmp/e2e-smoke.img,format=raw,if=virtio \
+            -serial file:/tmp/kernel-serial.log \
+            -serial file:/tmp/e2e-serial.log || true
+
+          echo "=== E2E Serial Log ==="
+          cat /tmp/e2e-serial.log || true
+          mkdir -p /tmp/e2e-out
+          mcopy -s -i /tmp/e2e-smoke.img ::out/* /tmp/e2e-out/ || true
+          echo "=== E2E Guest Log ==="
+          cat /tmp/e2e-out/e2e.log || true
+          echo "=== E2E Result ==="
+          cat /tmp/e2e-out/result.txt || true
+          grep -qx "PASS" /tmp/e2e-out/result.txt
+          test -s /tmp/e2e-out/desktop.png
+          rm -f /tmp/test-disk.img /tmp/e2e-smoke.img
+
+      - name: Compress and checksum CI QEMU image
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          zstd -q -T0 -10 generated.x86_64/haiku-nightly.image -o out/renku-ci-x86_64.img.zst
+          (cd out && sha256sum renku-ci-x86_64.img.zst > renku-ci-x86_64.img.zst.sha256)
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-qemu-x86_64
+          path: out/
+          retention-days: 3
+          compression-level: 0
+
+  publish:
+    name: Publish Rolling ci-qemu-x86_64 Release
+    needs: build-and-verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ci-qemu-x86_64
+          path: out
+
+      - name: Verify checksum and publish rolling ci-qemu-x86_64 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          (cd out && sha256sum -c renku-ci-x86_64.img.zst.sha256)
+          gh release delete ci-qemu-x86_64 --repo "${{ github.repository }}" --cleanup-tag --yes 2>/dev/null || true
+          gh release create ci-qemu-x86_64 \
+            out/renku-ci-x86_64.img.zst \
+            out/renku-ci-x86_64.img.zst.sha256 \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --prerelease \
+            --title "RenkuOS CI QEMU x86_64 Image (renku-reverse-venus)" \
+            --notes "Rolling writable x86_64 RenkuOS raw disk image built from \`renku-reverse-venus\` (\`${{ github.sha }}\`) for automated QEMU E2E testing across RenkuOS app repositories."
