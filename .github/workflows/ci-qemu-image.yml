@@ -58,6 +58,14 @@ jobs:
           restore-keys: |
             hpkg-x86_64-
 
+      - name: Cache ccache compiler objects
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-x86_64-${{ github.sha }}
+          restore-keys: |
+            ccache-x86_64-
+
       - name: Configure CI E2E guest bootstrap hook & UserBuildConfig
         id: brand
         run: |
@@ -96,20 +104,44 @@ jobs:
           IMAGE: ${{ steps.img.outputs.image }}
         run: |
           set -euo pipefail
+          mkdir -p .ccache
           docker run --rm -v "${PWD}:/src" -w /src \
             -e HOME=/tmp -e TERM=dumb \
             -e HAIKU_REVISION -e HAIKU_IMAGE_LABEL -e RENKUOS_BUILD \
+            -e CCACHE_DIR=/src/.ccache \
+            -e CCACHE_BASEDIR=/src \
+            -e CCACHE_MAXSIZE=1.5G \
+            -e CCACHE_COMPRESS=1 \
+            -e CCACHE_SLOPPINESS=time_macros,file_macro,include_file_mtime \
             "${IMAGE}" \
             bash -euo pipefail -c '
               git config --global --add safe.directory /src
               printf "tries = 10\nwaitretry = 5\ntimeout = 60\nretry_connrefused = on\n" > /tmp/.wgetrc
+
+              # Install ccache and wrap cross-compiler gcc/g++ so warm CI builds reuse objects.
+              DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ccache >/dev/null
+              mkdir -p /tmp/ccache-bin
+              for f in /tools/cross-tools-x86_64/bin/*; do
+                ln -sf "$f" "/tmp/ccache-bin/$(basename "$f")"
+              done
+              for tool in x86_64-unknown-haiku-gcc x86_64-unknown-haiku-g++; do
+                rm -f "/tmp/ccache-bin/$tool"
+                printf "#!/bin/sh\nexec ccache /tools/cross-tools-x86_64/bin/%s \"\$@\"\n" "$tool" > "/tmp/ccache-bin/$tool"
+                chmod 0755 "/tmp/ccache-bin/$tool"
+              done
+              ccache -z
+
               mkdir -p generated.x86_64
               cd generated.x86_64
-              ../configure --cross-tools-prefix /tools/cross-tools-x86_64/bin/x86_64-unknown-haiku- \
+              CC="ccache gcc" CXX="ccache g++" \
+                ../configure --cross-tools-prefix /tmp/ccache-bin/x86_64-unknown-haiku- \
                 --distro-compatibility default
               jam -q -j"$(nproc)" "<build>package_repo"
               (cd /src && .github/scripts/prepare-haikuports-security-repo.sh)
               jam -q -j"$(nproc)" @nightly-raw
+              echo "=== ccache statistics ==="
+              ccache -s
             '
 
       - name: Restore ownership
