@@ -26,6 +26,7 @@
 #include <vm/vm.h>
 
 #include "xhci.h"
+#include "usb3_lpm.h"
 #ifdef __riscv
 #include "xhci_jh7110.h"
 #endif
@@ -2994,9 +2995,10 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 
 
 status_t
-XHCI::SetPortFeature(uint8 index, uint16 feature)
+XHCI::SetPortFeature(uint8 index, uint16 feature, uint8 value)
 {
-	TRACE("set port feature index %u feature %u\n", index, feature);
+	TRACE("set port feature index %u feature %u value %u\n", index, feature,
+		value);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
 	if (atomic_get(&fGone) != 0)
@@ -3017,12 +3019,45 @@ XHCI::SetPortFeature(uint8 index, uint16 feature)
 		break;
 
 	case PORT_RESET:
+		if (index < XHCI_MAX_PORTS && fPortSpeeds[index] >= USB_SPEED_SUPERSPEED) {
+			// Clear any stale U1/U2 link timeouts before resetting the port
+			// so a newly attached or re-enumerated device starts in clean U0.
+			uint32 pmscRegister = XHCI_PORTPMSC(index);
+			uint32 pmsc = ReadOpReg(pmscRegister);
+			pmsc = xhci_portpmsc_set_u1_timeout(pmsc, 0);
+			pmsc = xhci_portpmsc_set_u2_timeout(pmsc, 0);
+			WriteOpReg(pmscRegister, pmsc);
+			ReadOpReg(pmscRegister);
+		}
 		WriteOpReg(portRegister, portStatus | PS_PR);
 		break;
 
 	case PORT_POWER:
 		WriteOpReg(portRegister, portStatus | PS_PP);
 		break;
+
+	case PORT_U1_TIMEOUT:
+	case PORT_U2_TIMEOUT: {
+		if (index >= XHCI_MAX_PORTS || fPortSpeeds[index] < USB_SPEED_SUPERSPEED
+			|| (portStatus & PS_PED) == 0 || (portStatus & PS_PR) != 0) {
+			return B_BAD_VALUE;
+		}
+		if (feature == PORT_U1_TIMEOUT && value > USB3_U1_TIMEOUT_MAX
+			&& value != 0xff) {
+			return B_BAD_VALUE;
+		}
+
+		uint32 pmscRegister = XHCI_PORTPMSC(index);
+		uint32 pmsc = ReadOpReg(pmscRegister);
+		if (feature == PORT_U1_TIMEOUT)
+			pmsc = xhci_portpmsc_set_u1_timeout(pmsc, value);
+		else
+			pmsc = xhci_portpmsc_set_u2_timeout(pmsc, value);
+		WriteOpReg(pmscRegister, pmsc);
+		ReadOpReg(pmscRegister);
+		return B_OK;
+	}
+
 	default:
 		return B_BAD_VALUE;
 	}
