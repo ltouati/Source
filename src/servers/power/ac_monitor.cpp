@@ -9,6 +9,7 @@
 #include "ac_monitor.h"
 
 #include "lid_monitor.h"
+#include "scheduler_policy.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -51,13 +52,12 @@ ACMonitor::~ACMonitor()
 void
 ACMonitor::ApplySchedulerMode()
 {
-	if (!fHasStatus)
-		return;
-	if (fLidMonitor != NULL && fLidMonitor->IsLowPowerActive())
+	bool lidLowPower = fLidMonitor != NULL && fLidMonitor->IsLowPowerActive();
+	if (!power_scheduler_should_apply_ac(fHasStatus, lidLowPower))
 		return;
 
-	int32 targetMode = fACOnline
-		? SCHEDULER_MODE_LOW_LATENCY : SCHEDULER_MODE_POWER_SAVING;
+	int32 targetMode = power_scheduler_mode_for_ac(fACOnline,
+		SCHEDULER_MODE_LOW_LATENCY, SCHEDULER_MODE_POWER_SAVING);
 	if (get_scheduler_mode() == targetMode)
 		return;
 
