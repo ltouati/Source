@@ -2,6 +2,10 @@ SubDir HAIKU_TOP src tests system network ;
 
 SimpleTest firefox_crash : firefox_crash.cpp : $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest loopback_delivery_test : loopback_delivery_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest socket_bind_race_test : socket_bind_race_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_client : udp_client.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_connect : udp_connect.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_bind_connected_test : udp_bind_connected_test.cpp
@@ -63,6 +67,9 @@ SimpleTest tcp_shutdown_send_test : tcp_shutdown_send_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_loopback_stall_test : tcp_loopback_stall_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest tcp_reconnect_test : tcp_reconnect_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_parallel_upload_test : tcp_parallel_upload_test.c
