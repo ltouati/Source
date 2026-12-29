@@ -92,16 +92,16 @@ Screen::Shutdown()
 status_t
 Screen::SetMode(const display_mode& mode, bool force)
 {
-	if (!force) {
-		display_mode current;
-		GetMode(current);
+	display_mode current;
+	GetMode(current);
 
-		// The driver may set a mode other than the one asked for (a panel that
-		// scales a mode runs at its own refresh rate); asking again for that
-		// mode, as a workspace switch does, changes nothing either.
-		const bool sameAsCurrent = !memcmp(&mode, &current, sizeof(display_mode));
-		const bool requestStands = fHasRequestedMode
-			&& !memcmp(&current, &fSetMode, sizeof(display_mode));
+	// The driver may set a mode other than the one asked for (a panel that
+	// scales a mode runs at its own refresh rate); asking again for that
+	// mode, as a workspace switch does, changes nothing either.
+	const bool sameAsCurrent = !memcmp(&mode, &current, sizeof(display_mode));
+	const bool requestStands = fHasRequestedMode
+		&& !memcmp(&current, &fSetMode, sizeof(display_mode));
+	if (!force) {
 		const bool unchanged = sameAsCurrent || (requestStands
 			&& !memcmp(&mode, &fRequestedMode, sizeof(display_mode)));
 		if (unchanged && !fHWInterface->ModeSetPending())
