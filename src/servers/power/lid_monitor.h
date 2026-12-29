@@ -15,6 +15,9 @@
 #include "power_monitor.h"
 
 
+class ACMonitor;
+
+
 class LidMonitor : public PowerMonitor {
 public:
 								LidMonitor();
@@ -24,6 +27,11 @@ public:
 
 	virtual	const std::set<int>&
 								FDs() const { return fFDs; }
+
+			bool				IsLowPowerActive() const
+									{ return fClosed && fLowPower; }
+			void				SetACMonitor(ACMonitor* acMonitor)
+									{ fACMonitor = acMonitor; }
 private:
 			void				_LoadSettings();
 			void				_LidClosed();
@@ -39,6 +47,7 @@ private:
 				// before the lid closed
 			BStringList			fInterfacesDown;
 				// the wireless interfaces taken down when it closed
+			ACMonitor*			fACMonitor;
 };
 
 

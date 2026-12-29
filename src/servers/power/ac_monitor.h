@@ -12,17 +12,26 @@
 #include "power_monitor.h"
 
 
+class LidMonitor;
+
+
 class ACMonitor : public PowerMonitor {
 public:
-								ACMonitor();
+								ACMonitor(LidMonitor* lidMonitor = NULL);
 	virtual	 					~ACMonitor();
 
 	virtual	void				HandleEvent(int fd);
 
 	virtual	const std::set<int>&
 								FDs() const { return fFDs; }
+
+			void				ApplySchedulerMode();
+
 private:
 			std::set<int>		fFDs;
+			LidMonitor*			fLidMonitor;
+			bool				fACOnline;
+			bool				fHasStatus;
 };
 
 

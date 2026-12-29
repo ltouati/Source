@@ -9,6 +9,8 @@
 
 #include "lid_monitor.h"
 
+#include "ac_monitor.h"
+
 #include <Accelerant.h>
 #include <AppServerLink.h>
 #include <FindDirectory.h>
@@ -69,7 +71,8 @@ LidMonitor::LidMonitor()
 	fClosed(false),
 	fLowPower(true),
 	fDisableWifi(false),
-	fSchedulerMode(-1)
+	fSchedulerMode(-1),
+	fACMonitor(NULL)
 {
 	DIR* dir = opendir(kPowerDevices);
 	if (dir != NULL) {
@@ -208,7 +211,10 @@ LidMonitor::_LidClosed()
 void
 LidMonitor::_LidOpened()
 {
-	if (fSchedulerMode >= 0) {
+	if (fACMonitor != NULL) {
+		fSchedulerMode = -1;
+		fACMonitor->ApplySchedulerMode();
+	} else if (fSchedulerMode >= 0) {
 		set_scheduler_mode(fSchedulerMode);
 		fSchedulerMode = -1;
 	}
