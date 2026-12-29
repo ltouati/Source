@@ -358,20 +358,6 @@ has_hotpluggable_port()
 }
 
 
-//! Whether any connected port drives an internal panel (LVDS/eDP)
-static bool
-has_internal_panel()
-{
-	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (is_port_connected(gInfo->ports[i])
-			&& gInfo->ports[i]->IsInternalPanel()) {
-			return true;
-		}
-	}
-	return false;
-}
-
-
 /*!	The internal panel, if it is the only display and no other one can be
 	plugged in later, or NULL. The mode list and the current mode stay when a
 	monitor is plugged in, and it must not get the panel's refresh rate.
