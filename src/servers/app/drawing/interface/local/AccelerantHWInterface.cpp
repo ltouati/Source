@@ -136,6 +136,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	// power hooks
 	fAccSuspend(NULL),
 	fAccResume(NULL),
+	fAccSetInternalPanelPower(NULL),
 
 	// brightness hooks
 	fAccSetBrightness(NULL),
@@ -485,6 +486,8 @@ AccelerantHWInterface::_SetupDefaultHooks()
 		fAccSuspend = NULL;
 		fAccResume = NULL;
 	}
+	fAccSetInternalPanelPower = (accelerant_set_internal_panel_power)
+		fAccelerantHook(B_ACCELERANT_SET_INTERNAL_PANEL_POWER, NULL);
 
 	// brightness
 	fAccGetBrightness = (get_brightness)fAccelerantHook(B_GET_BRIGHTNESS, NULL);
@@ -1434,6 +1437,18 @@ AccelerantHWInterface::SetDPMSMode(uint32 state)
 		return B_UNSUPPORTED;
 
 	return fAccSetDPMSMode(state);
+}
+
+
+status_t
+AccelerantHWInterface::SetInternalPanelPower(bool enabled)
+{
+	AutoWriteLocker _(this);
+
+	if (!fAccSetInternalPanelPower)
+		return B_NOT_SUPPORTED;
+
+	return fAccSetInternalPanelPower(enabled);
 }
 
 

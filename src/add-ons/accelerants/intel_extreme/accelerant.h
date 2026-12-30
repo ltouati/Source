@@ -114,6 +114,7 @@ void dump_registers(void);
 extern status_t assign_pipes(void);
 extern void init_hsw_mmio_ops(struct hsw_mmio_ops* ops);
 extern void refresh_hotplug_ports(bool allowTeardown);
+extern void refresh_hotplug_ports_locked(bool allowTeardown);
 
 // cursor.cpp
 extern void vlv_update_cursor_b(void);

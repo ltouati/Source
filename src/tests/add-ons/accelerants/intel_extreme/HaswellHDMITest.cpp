@@ -888,6 +888,41 @@ test_edp_backlight_dpms_power()
 	// NULL safety
 	hsw_set_edp_backlight_power(NULL, false, &state);
 	hsw_set_edp_backlight_power(&ops, false, NULL);
+
+	// pchPeriod == 0 must NOT hand off CPU PWM to PCH override
+	mock_mmio zeroPeriodMmio;
+	init_mock_mmio(zeroPeriodMmio, ops);
+	reg_slot(zeroPeriodMmio, HSW_PCH_PANEL_CONTROL_REG) = 0xabcd0005u;
+	reg_slot(zeroPeriodMmio, HSW_BLC_PWM_PCH_CTL1_REG) = HSW_BLM_PWM_ENABLE;
+	reg_slot(zeroPeriodMmio, HSW_BLC_PWM_PCH_CTL2_REG) = 0x00000000u;
+	reg_slot(zeroPeriodMmio, HSW_BLC_PWM_CPU_CTL2_REG) = HSW_BLM_PWM_ENABLE;
+	reg_slot(zeroPeriodMmio, HSW_BLC_PWM_CPU_CTL_REG) = 0x00000280u;
+	memset(&state, 0, sizeof(state));
+	hsw_set_edp_backlight_power(&ops, false, &state);
+	CHECK((reg_slot(zeroPeriodMmio, HSW_BLC_PWM_PCH_CTL1_REG)
+		& HSW_BLM_PCH_OVERRIDE_ENABLE) == 0);
+	CHECK((reg_slot(zeroPeriodMmio, HSW_BLC_PWM_CPU_CTL2_REG)
+		& HSW_BLM_PWM_ENABLE) != 0);
+	hsw_set_edp_backlight_power(&ops, true, &state);
+	CHECK((reg_slot(zeroPeriodMmio, HSW_PCH_PANEL_CONTROL_REG) & 5u) == 5u);
+
+	// cpuDuty > pchPeriod must clamp to pchPeriod during CPU->PCH handoff
+	mock_mmio clampMmio;
+	init_mock_mmio(clampMmio, ops);
+	reg_slot(clampMmio, HSW_PCH_PANEL_CONTROL_REG) = 0xabcd0005u;
+	reg_slot(clampMmio, HSW_BLC_PWM_PCH_CTL1_REG) = HSW_BLM_PWM_ENABLE;
+	reg_slot(clampMmio, HSW_BLC_PWM_PCH_CTL2_REG) = 0x04000000u;
+	reg_slot(clampMmio, HSW_BLC_PWM_CPU_CTL2_REG) = HSW_BLM_PWM_ENABLE;
+	reg_slot(clampMmio, HSW_BLC_PWM_CPU_CTL_REG) = 0x00000800u;
+	memset(&state, 0, sizeof(state));
+	hsw_set_edp_backlight_power(&ops, false, &state);
+	CHECK(state.pchCtl2 == 0x04000400u);
+
+	// Clamshell lid suppression survives screen-saver DPMS off -> on cycle
+	CHECK(hsw_edp_backlight_should_be_on(true, false));
+	CHECK(!hsw_edp_backlight_should_be_on(false, false));
+	CHECK(!hsw_edp_backlight_should_be_on(false, true));
+	CHECK(!hsw_edp_backlight_should_be_on(true, true));
 }
 int
 main()

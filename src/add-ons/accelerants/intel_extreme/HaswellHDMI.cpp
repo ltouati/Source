@@ -878,15 +878,20 @@ hsw_set_edp_backlight_power(const hsw_mmio_ops* ops, bool enable,
 		if ((pchCtl1 & HSW_BLM_PWM_ENABLE) != 0
 			&& (pchCtl1 & HSW_BLM_PCH_OVERRIDE_ENABLE) == 0
 			&& (cpuCtl2 & HSW_BLM_PWM_ENABLE) != 0) {
-			uint32 cpuDuty = ops->read32(ops->ctx, HSW_BLC_PWM_CPU_CTL_REG)
-				& 0xffffu;
 			uint32 pchCtl2 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL2_REG);
-			ops->write32(ops->ctx, HSW_BLC_PWM_PCH_CTL2_REG,
-				(pchCtl2 & 0xffff0000u) | cpuDuty);
-			ops->write32(ops->ctx, HSW_BLC_PWM_PCH_CTL1_REG,
-				pchCtl1 | HSW_BLM_PCH_OVERRIDE_ENABLE);
-			ops->write32(ops->ctx, HSW_BLC_PWM_CPU_CTL2_REG,
-				cpuCtl2 & ~HSW_BLM_PWM_ENABLE);
+			uint32 pchPeriod = pchCtl2 >> 16;
+			if (pchPeriod != 0) {
+				uint32 cpuDuty = ops->read32(ops->ctx, HSW_BLC_PWM_CPU_CTL_REG)
+					& 0xffffu;
+				if (cpuDuty > pchPeriod)
+					cpuDuty = pchPeriod;
+				ops->write32(ops->ctx, HSW_BLC_PWM_PCH_CTL2_REG,
+					(pchCtl2 & 0xffff0000u) | cpuDuty);
+				ops->write32(ops->ctx, HSW_BLC_PWM_PCH_CTL1_REG,
+					pchCtl1 | HSW_BLM_PCH_OVERRIDE_ENABLE);
+				ops->write32(ops->ctx, HSW_BLC_PWM_CPU_CTL2_REG,
+					cpuCtl2 & ~HSW_BLM_PWM_ENABLE);
+			}
 		}
 
 		state->pchCtl1 = ops->read32(ops->ctx, HSW_BLC_PWM_PCH_CTL1_REG);
@@ -918,4 +923,9 @@ hsw_set_edp_backlight_power(const hsw_mmio_ops* ops, bool enable,
 		| HSW_PANEL_REGISTER_UNLOCK;
 	hsw_write_posted(ops, HSW_PCH_PANEL_CONTROL_REG, panelOn);
 	state->saved = false;
+}
+bool
+hsw_edp_backlight_should_be_on(bool dpmsOn, bool lidSuppressed)
+{
+	return dpmsOn && !lidSuppressed;
 }

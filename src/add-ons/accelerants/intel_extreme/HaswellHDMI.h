@@ -158,6 +158,7 @@ void		hsw_disable_hdmi(const hsw_mmio_ops* ops, uint32 ddi,
 				uint32 transcoder);
 void		hsw_set_edp_backlight_power(const hsw_mmio_ops* ops, bool enable,
 				hsw_backlight_state* state);
+bool		hsw_edp_backlight_should_be_on(bool dpmsOn, bool lidSuppressed);
 
 
 #endif	// HASWELL_HDMI_H

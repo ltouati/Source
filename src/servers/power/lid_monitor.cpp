@@ -68,19 +68,17 @@ set_screen_power(bool on)
 
 
 static bool
-enter_clamshell_mode()
+set_internal_panel_power(bool on)
 {
 	BServer* server = dynamic_cast<BServer*>(be_app);
 	if (server == NULL || server->InitGUIContext() != B_OK)
 		return false;
 
-	BScreen screen(B_MAIN_SCREEN_ID);
-	if (!screen.IsValid())
-		return false;
-	if ((screen.DPMSCapabilites() & B_DPMS_REDUCED_ON) == 0)
-		return false;
-
-	return screen.SetDPMS(B_DPMS_REDUCED_ON) == B_OK;
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_INTERNAL_PANEL_POWER);
+	link.Attach<bool>(on);
+	status_t status = B_ERROR;
+	return link.FlushWithReply(status) == B_OK && status == B_OK;
 }
 
 
@@ -188,7 +186,7 @@ LidMonitor::HandleEvent(int fd)
 void
 LidMonitor::_LidClosed()
 {
-	if (enter_clamshell_mode()) {
+	if (set_internal_panel_power(false)) {
 		fClamshell = true;
 		syslog(LOG_INFO, "power_daemon: lid closed: clamshell mode "
 			"(internal panel off, external display and wireless active)\n");
@@ -245,6 +243,7 @@ LidMonitor::_LidOpened()
 {
 	if (fClamshell) {
 		fClamshell = false;
+		set_internal_panel_power(true);
 		set_screen_power(true);
 		return;
 	}

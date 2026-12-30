@@ -13,6 +13,7 @@
 
 
 static hsw_backlight_state sHaswellBacklightState = { false, 0, 0, 0 };
+static bool sInternalPanelSuppressed = false;
 
 
 static bool
@@ -24,10 +25,8 @@ has_lpt_internal_panel()
 	}
 
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (is_port_connected(gInfo->ports[i])
-			&& gInfo->ports[i]->IsInternalPanel()) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsInternalPanel())
 			return true;
-		}
 	}
 	return false;
 }
@@ -37,8 +36,9 @@ static bool
 has_connected_external_display()
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (is_port_connected(gInfo->ports[i])
-			&& !gInfo->ports[i]->IsInternalPanel()) {
+		if (gInfo->ports[i] != NULL
+			&& !gInfo->ports[i]->IsInternalPanel()
+			&& gInfo->ports[i]->IsConnected()) {
 			return true;
 		}
 	}
@@ -243,7 +243,6 @@ intel_set_dpms_mode(uint32 mode)
 	CALLED();
 	Autolock locker(gInfo->shared_info->accelerant_lock);
 
-	uint32 previousMode = gInfo->shared_info->dpms_mode;
 	gInfo->shared_info->dpms_mode = mode;
 
 	bool lptPanel = has_lpt_internal_panel();
@@ -251,19 +250,12 @@ intel_set_dpms_mode(uint32 mode)
 	if (lptPanel)
 		init_hsw_mmio_ops(&ops);
 
-	if (mode == B_DPMS_REDUCED_ON) {
-		if (lptPanel)
-			hsw_set_edp_backlight_power(&ops, false, &sHaswellBacklightState);
-		if (previousMode != B_DPMS_ON && previousMode != B_DPMS_REDUCED_ON)
-			set_display_power_mode(B_DPMS_ON);
-		return B_OK;
-	}
-
 	if (mode == B_DPMS_ON) {
-		if (previousMode != B_DPMS_REDUCED_ON)
-			set_display_power_mode(B_DPMS_ON);
-		if (lptPanel)
+		set_display_power_mode(B_DPMS_ON);
+		if (lptPanel
+			&& hsw_edp_backlight_should_be_on(true, sInternalPanelSuppressed)) {
 			hsw_set_edp_backlight_power(&ops, true, &sHaswellBacklightState);
+		}
 		return B_OK;
 	}
 
@@ -271,6 +263,37 @@ intel_set_dpms_mode(uint32 mode)
 		hsw_set_edp_backlight_power(&ops, false, &sHaswellBacklightState);
 	set_display_power_mode(mode);
 
+	return B_OK;
+}
+
+
+status_t
+intel_set_internal_panel_power(bool enabled)
+{
+	CALLED();
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+
+	if (!has_lpt_internal_panel())
+		return B_UNSUPPORTED;
+
+	hsw_mmio_ops ops;
+	init_hsw_mmio_ops(&ops);
+
+	if (!enabled) {
+		refresh_hotplug_ports_locked(false);
+		if (!has_connected_external_display())
+			return B_UNSUPPORTED;
+
+		sInternalPanelSuppressed = true;
+		hsw_set_edp_backlight_power(&ops, false, &sHaswellBacklightState);
+		return B_OK;
+	}
+
+	sInternalPanelSuppressed = false;
+	uint32 mode = gInfo->shared_info->dpms_mode;
+	bool dpmsOn = (mode == 0 || mode == B_DPMS_ON);
+	if (hsw_edp_backlight_should_be_on(dpmsOn, sInternalPanelSuppressed))
+		hsw_set_edp_backlight_power(&ops, true, &sHaswellBacklightState);
 	return B_OK;
 }
 

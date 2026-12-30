@@ -3087,6 +3087,14 @@ Desktop::Redraw()
 
 
 status_t
+Desktop::SetInternalPanelPower(bool enabled)
+{
+	AutoWriteLocker screenLocker(fScreenLock);
+	return HWInterface()->SetInternalPanelPower(enabled);
+}
+
+
+status_t
 Desktop::SetDisplaySuspended(bool suspended)
 {
 	{
