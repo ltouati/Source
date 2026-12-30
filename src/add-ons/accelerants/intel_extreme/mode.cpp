@@ -1025,12 +1025,27 @@ intel_get_preferred_mode(display_mode* preferredMode)
 
 		uint16 panelWidth = 0;
 		uint16 panelHeight = 0;
-		if (gInfo->has_edid)
-			get_edid_preferred_size(gInfo->edid_info, panelWidth, panelHeight);
-		if ((panelWidth == 0 || panelHeight == 0)
-			&& gInfo->shared_info->got_vbt) {
-			panelWidth = gInfo->shared_info->panel_timing.h_display;
-			panelHeight = gInfo->shared_info->panel_timing.v_display;
+		Port* internalPanel = NULL;
+		for (uint32 i = 0; i < gInfo->port_count; i++) {
+			if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsInternalPanel()
+				&& is_port_connected(gInfo->ports[i])) {
+				internalPanel = gInfo->ports[i];
+				break;
+			}
+		}
+		if (internalPanel != NULL) {
+			edid1_info panelEdid;
+			if (internalPanel->GetEDID(&panelEdid) == B_OK)
+				get_edid_preferred_size(panelEdid, panelWidth, panelHeight);
+			else if (gInfo->has_edid) {
+				get_edid_preferred_size(gInfo->edid_info, panelWidth,
+					panelHeight);
+			}
+			if ((panelWidth == 0 || panelHeight == 0)
+				&& gInfo->shared_info->got_vbt) {
+				panelWidth = gInfo->shared_info->panel_timing.h_display;
+				panelHeight = gInfo->shared_info->panel_timing.v_display;
+			}
 		}
 
 		uint32 targetSpace = gInfo->shared_info->current_mode.space;
@@ -1088,17 +1103,19 @@ intel_get_preferred_mode(display_mode* preferredMode)
 			}
 		}
 
-		uint16 targetWidth = externalConnected ? 1920 : panelWidth;
-		uint16 targetHeight = externalConnected ? 1080 : panelHeight;
+		if (externalConnected || panelWidth != 0) {
+			uint16 targetWidth = externalConnected ? 1920 : panelWidth;
+			uint16 targetHeight = externalConnected ? 1080 : panelHeight;
 
-		display_mode selected;
-		if (hsw_select_preferred_mode(gInfo->mode_list,
-				gInfo->shared_info->mode_count, targetSpace,
-				maxClock, extMaxWidth, extMaxHeight,
-				targetWidth, targetHeight, &selected)
-			&& ports_support_pixel_clock(selected.timing.pixel_clock)) {
-			*preferredMode = selected;
-			return B_OK;
+			display_mode selected;
+			if (hsw_select_preferred_mode(gInfo->mode_list,
+					gInfo->shared_info->mode_count, targetSpace,
+					maxClock, extMaxWidth, extMaxHeight,
+					targetWidth, targetHeight, &selected)
+				&& ports_support_pixel_clock(selected.timing.pixel_clock)) {
+				*preferredMode = selected;
+				return B_OK;
+			}
 		}
 	}
 

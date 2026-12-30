@@ -198,7 +198,6 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fHotplugSemaphore(-1),
 	fHotplugThread(-1),
 	fStopHotplugWatcher(0),
-	fHotplugPending(0),
 
 	fRectParams(new (nothrow) fill_rect_params[kDefaultParamsCount]),
 	fRectParamsCount(kDefaultParamsCount),
@@ -713,10 +712,8 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 	// maybe it needs to roll back changes in case of an
 	// error.
 
-	bool hotplugRefresh = atomic_get_and_set(&fHotplugPending, 0) != 0;
-
 	// prevent from doing the unnecessary
-	if (!hotplugRefresh && fModeCount > 0 && fFrontBuffer.IsSet()
+	if (fModeCount > 0 && fFrontBuffer.IsSet()
 		&& fDisplayMode == mode && !fModeSetPending) {
 		// TODO: better comparison of display modes
 		return B_OK;
@@ -1328,7 +1325,7 @@ AccelerantHWInterface::WaitForRetrace(bigtime_t timeout)
 void
 AccelerantHWInterface::_StartHotplugWatcher()
 {
-	if (fHotplugThread >= 0 || fAccelerantHook == NULL)
+	if (fHotplugThread >= 0 || fDisplayThread >= 0 || fAccelerantHook == NULL)
 		return;
 
 	accelerant_hotplug_semaphore hotplugHook
@@ -1401,8 +1398,11 @@ AccelerantHWInterface::_HotplugWatcher()
 				== B_OK) {
 		}
 
-		atomic_set(&fHotplugPending, 1);
-		_NotifyScreenChanged();
+		{
+			AutoWriteLocker _(this);
+			fModeSetPending = true;
+		}
+		_NotifyDisplaysChanged();
 	}
 
 	return B_OK;

@@ -290,7 +290,6 @@ private:
 			sem_id				fHotplugSemaphore;
 			thread_id			fHotplugThread;
 			int32				fStopHotplugWatcher;
-			int32				fHotplugPending;
 
 	mutable	fill_rect_params*	fRectParams;
 	mutable	uint32				fRectParamsCount;
