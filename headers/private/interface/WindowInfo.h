@@ -9,6 +9,7 @@
 #define _WINDOW_INFO_H_
 
 
+#include <Rect.h>
 #include <SupportDefs.h>
 
 
@@ -97,6 +98,7 @@ struct window_transform_spec {
 	int32	window_token;
 	BRect	target_frame;
 	uint8	alpha;
+	uint8	_reserved[3];
 	int32	z_order;
 };
 
@@ -105,6 +107,7 @@ struct window_transform_spec {
 // count == 0 restores all transforms owned by the calling team over durationMs.
 status_t set_window_transforms(const window_transform_spec* specs,
 	int32 count, uint32 durationMs = 0);
+
 }	// namespace BPrivate
 
 

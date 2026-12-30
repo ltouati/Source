@@ -58,6 +58,7 @@
 #include <utf8_functions.h>
 #include <WidthBuffer.h>
 #include <WindowInfo.h>
+#include <WindowTransformSolver.h>
 
 
 using namespace BPrivate;
@@ -2158,8 +2159,10 @@ status_t
 set_window_transforms(const window_transform_spec* specs, int32 count,
 	uint32 durationMs)
 {
-	if (count < 0 || count > 64 || (count > 0 && specs == NULL))
+	if (count < 0 || count > kMaxWindowTransforms
+		|| (count > 0 && specs == NULL)) {
 		return B_BAD_VALUE;
+	}
 
 	BPrivate::AppServerLink link;
 	link.StartMessage(AS_SET_WINDOW_TRANSFORMS);
@@ -2178,6 +2181,8 @@ set_window_transforms(const window_transform_spec* specs, int32 count,
 		return status;
 	return code;
 }
+
+
 }	// namespace BPrivate
 
 // These methods were marked with "Danger, will Robinson!" in

@@ -478,6 +478,7 @@ enum {
 enum {
 	AS_SET_WINDOW_TRANSFORMS	= 'RSzt',
 };
+
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

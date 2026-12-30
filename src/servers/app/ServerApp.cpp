@@ -4127,32 +4127,32 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_SET_WINDOW_TRANSFORMS:
 		{
-			// RenkuOS: see BPrivate::set_window_transforms().
 			uint32 durationMs = 0;
 			int32 count = 0;
 			status_t status = B_BAD_VALUE;
-			if (link.Read<uint32>(&durationMs) == B_OK
+			team_info teamInfo;
+			if (get_team_info(fClientTeam, &teamInfo) != B_OK
+				|| (teamInfo.uid != 0 && teamInfo.uid != fDesktop->UserID())) {
+				status = B_PERMISSION_DENIED;
+			} else if (link.Read<uint32>(&durationMs) == B_OK
 				&& link.Read<int32>(&count) == B_OK
 				&& count >= 0 && count <= BPrivate::kMaxWindowTransforms) {
-				BPrivate::window_transform_spec specs[BPrivate::kMaxWindowTransforms];
+				BPrivate::window_transform_spec
+					specs[BPrivate::kMaxWindowTransforms];
 				bool readOk = true;
-				for (int32 i = 0; i < count; i++) {
-					if (link.Read<int32>(&specs[i].window_token) != B_OK
-						|| link.Read<BRect>(&specs[i].target_frame) != B_OK
-						|| link.Read<uint8>(&specs[i].alpha) != B_OK
-						|| link.Read<int32>(&specs[i].z_order) != B_OK) {
-						readOk = false;
-						break;
-					}
+				for (int32 i = 0; i < count && readOk; i++) {
+					readOk = link.Read<int32>(&specs[i].window_token) == B_OK
+						&& link.Read<BRect>(&specs[i].target_frame) == B_OK
+						&& link.Read<uint8>(&specs[i].alpha) == B_OK
+						&& link.Read<int32>(&specs[i].z_order) == B_OK;
 				}
 				if (readOk) {
 					status = fDesktop->SetWindowTransforms(fClientTeam, specs,
 						count, durationMs);
-					if (status == B_OK)
+					if (status == B_OK && (count > 0 || durationMs == 0))
 						fHasWindowTransforms = (count > 0);
 				}
 			}
-
 			fLink.StartMessage(status);
 			fLink.Flush();
 			break;

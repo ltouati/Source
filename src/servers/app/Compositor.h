@@ -253,6 +253,13 @@ private:
 									std::vector<uint8>& columns);
 
 			void				_ScheduleFrame();
+			void				_DamageMoved(const BRegion& damage);
+			void				_EraseTransform(size_t index, BRegion& damage,
+									bool includeNative);
+			void				_RetargetTransform(Transform* tf,
+									const BRect& targetFrame, uint8 targetAlpha,
+									bigtime_t now, bigtime_t durationUs,
+									bool clearing, BRegion& damage);
 			bool				_StepWobbles();
 			bool				_StepWorkspaceTransition(bigtime_t now,
 									BRegion& damage);
