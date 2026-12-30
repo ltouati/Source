@@ -49,9 +49,12 @@ make_lnkcap(uint8_t aspmSupport, uint8_t l1ExitLat, bool clkpm)
 
 
 static uint32_t
-make_devcap(uint8_t l1AcceptLat)
+make_devcap(uint8_t l1AcceptLat, bool rber = true)
 {
-	return (uint32_t)(l1AcceptLat & 0x7u) << 9;
+	uint32_t val = (uint32_t)(l1AcceptLat & 0x7u) << 9;
+	if (rber)
+		val |= PCIE_DEVCAP_RBER_BIT;
+	return val;
 }
 
 
@@ -84,6 +87,7 @@ test_aspm_l1_and_clkpm_enabled()
 		make_lnkcap(PCIE_ASPM_L0S_BIT | PCIE_ASPM_L1_BIT, 2, false),
 		0x0041,
 		&plan));
+	CHECK(plan.preserve_l0s);
 	CHECK(plan.parent_lnkctl == 0x0043);
 	CHECK(plan.child_lnkctl == 0x0043);
 
@@ -96,6 +100,7 @@ test_aspm_l1_and_clkpm_enabled()
 		make_lnkcap(PCIE_ASPM_L1_BIT, 2, false),
 		0x0041,
 		&plan));
+	CHECK(!plan.preserve_l0s);
 	CHECK(plan.parent_lnkctl == 0x0042);
 	CHECK(plan.child_lnkctl == 0x0042);
 }
@@ -186,6 +191,21 @@ test_aspm_rejections_and_invalid_reads()
 		0xFFFFu, 0xFFFFFFFFu, 0xFFFFu,
 		0xFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFu,
 		&plan));
+
+	// Pre-PCIe 1.1 endpoint (missing RBER bit 15 in DEVCAP) -> L1 skipped
+	CHECK(!pci_aspm_compute_link(
+		make_pcie_caps(PCIE_PORT_ROOT),
+		make_lnkcap(PCIE_ASPM_L1_BIT, 1, false),
+		0x0040,
+		make_pcie_caps(PCIE_PORT_ENDPOINT),
+		make_devcap(7, false),
+		make_lnkcap(PCIE_ASPM_L1_BIT, 1, false),
+		0x0040,
+		&plan));
+
+	// Known no-ASPM quirk list (SK hynix PC300 NVMe)
+	CHECK(pci_aspm_device_has_quirk(0x1c5cu, 0x1285u));
+	CHECK(!pci_aspm_device_has_quirk(0x8086u, 0x8c10u));
 
 	// NULL plan
 	CHECK(!pci_aspm_compute_link(

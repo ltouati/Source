@@ -31,6 +31,7 @@ enum {
 	PCIE_ASPM_L0S_BIT		= 0x1u,
 	PCIE_ASPM_L1_BIT		= 0x2u,
 
+	PCIE_DEVCAP_RBER_BIT	= 1u << 15,
 	PCIE_LNKCAP_CLKPM_BIT	= 1u << 18,
 	PCIE_LNKCTL_ASPM_MASK	= 0x0003u,
 	PCIE_LNKCTL_ASPM_L0S	= 0x0001u,
@@ -43,10 +44,13 @@ enum {
 typedef struct pci_aspm_link_plan {
 	bool		enable_l1;
 	bool		enable_clkpm;
+	bool		preserve_l0s;
 	uint16_t	parent_lnkctl;
 	uint16_t	child_lnkctl;
 } pci_aspm_link_plan;
 
+
+bool	pci_aspm_device_has_quirk(uint16_t vendorId, uint16_t deviceId);
 
 bool	pci_aspm_compute_link(uint16_t parentPcieCaps, uint32_t parentLnkCap,
 			uint16_t parentLnkCtl, uint16_t childPcieCaps,

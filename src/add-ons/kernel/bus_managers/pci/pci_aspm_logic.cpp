@@ -27,6 +27,28 @@ apply_aspm_l1(uint16_t lnkCtl, bool bothSupportL0s)
 
 
 bool
+pci_aspm_device_has_quirk(uint16_t vendorId, uint16_t deviceId)
+{
+	// Known devices that fail or lose completions with ASPM active.
+	static const struct {
+		uint16_t vendor;
+		uint16_t device;
+	} kNoAspmQuirks[] = {
+		{ 0x1c5cu, 0x1285u },	// SK hynix PC300 NVMe (matches nvme_quirks.c)
+	};
+
+	for (size_t i = 0; i < sizeof(kNoAspmQuirks) / sizeof(kNoAspmQuirks[0]);
+		i++) {
+		if (kNoAspmQuirks[i].vendor == vendorId
+			&& kNoAspmQuirks[i].device == deviceId) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+bool
 pci_aspm_compute_link(uint16_t parentPcieCaps, uint32_t parentLnkCap,
 	uint16_t parentLnkCtl, uint16_t childPcieCaps, uint32_t childDevCap,
 	uint32_t childLnkCap, uint16_t childLnkCtl, pci_aspm_link_plan* out)
@@ -36,6 +58,7 @@ pci_aspm_compute_link(uint16_t parentPcieCaps, uint32_t parentLnkCap,
 
 	out->enable_l1 = false;
 	out->enable_clkpm = false;
+	out->preserve_l0s = false;
 	out->parent_lnkctl = parentLnkCtl;
 	out->child_lnkctl = childLnkCtl;
 
@@ -65,11 +88,14 @@ pci_aspm_compute_link(uint16_t parentPcieCaps, uint32_t parentLnkCap,
 		&& (childAspm & PCIE_ASPM_L1_BIT) != 0;
 
 	// Require Common Clock Configuration on both sides so advertised L1 exit
-	// latencies apply cleanly.
+	// latencies apply cleanly, and Role-Based Error Reporting (DEVCAP bit 15)
+	// on the endpoint so pre-PCIe 1.1 devices (often broken under ASPM) are
+	// left untouched.
 	bool commonClock = (parentLnkCtl & PCIE_LNKCTL_CCC_BIT) != 0
 		&& (childLnkCtl & PCIE_LNKCTL_CCC_BIT) != 0;
+	bool hasRber = (childDevCap & PCIE_DEVCAP_RBER_BIT) != 0;
 
-	bool enableL1 = bothSupportL1 && commonClock;
+	bool enableL1 = bothSupportL1 && commonClock && hasRber;
 	if (enableL1) {
 		uint8_t parentL1Exit = (uint8_t)((parentLnkCap >> 15) & 0x7u);
 		uint8_t childL1Exit = (uint8_t)((childLnkCap >> 15) & 0x7u);
@@ -87,6 +113,8 @@ pci_aspm_compute_link(uint16_t parentPcieCaps, uint32_t parentLnkCap,
 
 	if (enableL1) {
 		out->enable_l1 = true;
+		out->preserve_l0s = bothSupportL0s
+			&& (parentLnkCtl & PCIE_LNKCTL_ASPM_L0S) != 0;
 		out->parent_lnkctl = apply_aspm_l1(parentLnkCtl, bothSupportL0s);
 		out->child_lnkctl = apply_aspm_l1(childLnkCtl, bothSupportL0s);
 	}
