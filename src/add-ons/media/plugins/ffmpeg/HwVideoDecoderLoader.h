@@ -57,10 +57,7 @@ public:
 	}
 
 	~HwVideoDecoderBridge()
-	{
-		if (fHandle != NULL && fVTable != NULL && fVTable->destroy != NULL)
-			fVTable->destroy(fHandle);
-	}
+		{ if (fHandle && fVTable && fVTable->destroy) fVTable->destroy(fHandle); }
 
 	status_t DecodePacket(const uint8_t* data, size_t size, int64_t pts,
 		bool wantBgra32, bool exportScanout, bool skipCpuCopy,
@@ -85,51 +82,36 @@ public:
 	}
 
 	void Reset()
-	{
-		if (fHandle != NULL && fVTable != NULL && fVTable->reset != NULL)
-			fVTable->reset(fHandle);
-	}
+		{ if (fHandle && fVTable && fVTable->reset) fVTable->reset(fHandle); }
 
 	void ReleaseScanout(uint32 scanoutToken)
 	{
-		if (fHandle != NULL && fVTable != NULL
-			&& fVTable->release_scanout != NULL && scanoutToken != 0) {
+		if (fHandle && fVTable && fVTable->release_scanout && scanoutToken != 0)
 			fVTable->release_scanout(fHandle, scanoutToken);
-		}
 	}
 
 	const char* DriverName() const
 	{
-		if (fHandle != NULL && fVTable != NULL && fVTable->driver_name != NULL)
-			return fVTable->driver_name(fHandle);
-		return "hw-video";
+		return (fHandle && fVTable && fVTable->driver_name)
+			? fVTable->driver_name(fHandle) : "hw-video";
 	}
 
 private:
-	typedef void* (*create_fn)(int codecId, int width, int height,
-		const uint8_t* extradata, int extradataSize);
-	typedef void (*destroy_fn)(void* handle);
-	typedef status_t (*decode_fn)(void* handle, const uint8_t* data,
-		size_t size, int64_t pts, bool wantBgra32, bool exportScanout,
-		bool skipCpuCopy, AVFrame* outFrame, bool* outFrameReady,
-		uint32* outScanoutToken, bool* outSkippedCpuCopy);
-	typedef status_t (*flush_fn)(void* handle, bool wantBgra32,
-		bool exportScanout, bool skipCpuCopy, AVFrame* outFrame,
-		bool* outFrameReady, uint32* outScanoutToken,
-		bool* outSkippedCpuCopy);
-	typedef void (*reset_fn)(void* handle);
-	typedef void (*release_scanout_fn)(void* handle, uint32 scanoutToken);
-	typedef const char* (*driver_name_fn)(const void* handle);
+	typedef void* (*create_fn)(int, int, int, const uint8_t*, int);
+	typedef void (*destroy_fn)(void*);
+	typedef status_t (*decode_fn)(void*, const uint8_t*, size_t, int64_t, bool,
+		bool, bool, AVFrame*, bool*, uint32*, bool*);
+	typedef status_t (*flush_fn)(void*, bool, bool, bool, AVFrame*, bool*,
+		uint32*, bool*);
+	typedef void (*reset_fn)(void*);
+	typedef void (*release_scanout_fn)(void*, uint32);
+	typedef const char* (*driver_name_fn)(const void*);
 	typedef uint32 (*abi_version_fn)(void);
 
 	struct VTable {
-		create_fn			create;
-		destroy_fn			destroy;
-		decode_fn			decode;
-		flush_fn			flush;
-		reset_fn			reset;
-		release_scanout_fn	release_scanout;
-		driver_name_fn		driver_name;
+		create_fn create; destroy_fn destroy; decode_fn decode;
+		flush_fn flush; reset_fn reset; release_scanout_fn release_scanout;
+		driver_name_fn driver_name;
 	};
 
 	static const size_t kMaxBackends = 16;
@@ -150,16 +132,7 @@ private:
 	}
 
 	static inline uint32 ExpectedAbiVersion()
-	{
-		return ((uint32)LIBAVUTIL_VERSION_MAJOR << 16)
-			| ((uint32)sizeof(AVFrame) & 0xFFFFU);
-	}
-
-	static bool _HasSoSuffix(const char* name)
-	{
-		size_t len = strlen(name);
-		return len > 3 && strcmp(name + len - 3, ".so") == 0;
-	}
+		{ return ((uint32)LIBAVUTIL_VERSION_MAJOR << 16) | ((uint32)sizeof(AVFrame) & 0xFFFFU); }
 
 	static bool _TryLoadPlugin(const char* path, VTable* out)
 	{
@@ -167,7 +140,6 @@ private:
 		void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
 		if (lib == NULL)
 			return false;
-
 		abi_version_fn abiVersion = NULL;
 		_LoadSym(lib, "renku_hw_video_abi_version", &abiVersion);
 		_LoadSym(lib, "renku_hw_video_create", &out->create);
@@ -177,13 +149,10 @@ private:
 		_LoadSym(lib, "renku_hw_video_reset", &out->reset);
 		_LoadSym(lib, "renku_hw_video_release_scanout", &out->release_scanout);
 		_LoadSym(lib, "renku_hw_video_driver_name", &out->driver_name);
-
 		if (abiVersion != NULL && abiVersion() == ExpectedAbiVersion()
 			&& out->create != NULL && out->destroy != NULL
-			&& out->decode != NULL && out->flush != NULL
-			&& out->reset != NULL) {
+			&& out->decode != NULL && out->flush != NULL && out->reset != NULL)
 			return true;
-		}
 		dlclose(lib);
 		memset(out, 0, sizeof(*out));
 		return false;
@@ -205,19 +174,14 @@ private:
 				char names[kMaxBackends][NAME_MAX + 1];
 				size_t nameCount = 0;
 				struct dirent* ent;
-				while ((ent = readdir(dir)) != NULL
-					&& nameCount < kMaxBackends) {
-					if (!_HasSoSuffix(ent->d_name))
-						continue;
+				while ((ent = readdir(dir)) != NULL && nameCount < kMaxBackends) {
 					size_t nlen = strlen(ent->d_name);
-					if (nlen == 0 || nlen > NAME_MAX)
+					if (nlen <= 3 || nlen > NAME_MAX
+						|| strcmp(ent->d_name + nlen - 3, ".so") != 0)
 						continue;
-					memcpy(names[nameCount], ent->d_name, nlen + 1);
-					nameCount++;
+					memcpy(names[nameCount++], ent->d_name, nlen + 1);
 				}
 				closedir(dir);
-
-				// Sort deterministically by filename
 				for (size_t i = 1; i < nameCount; i++) {
 					char key[NAME_MAX + 1];
 					memcpy(key, names[i], sizeof(key));
@@ -228,18 +192,14 @@ private:
 					}
 					memcpy(names[j], key, sizeof(key));
 				}
-
-				for (size_t i = 0; i < nameCount && sCount < kMaxBackends;
-						i++) {
+				for (size_t i = 0; i < nameCount && sCount < kMaxBackends; i++) {
 					char path[PATH_MAX];
 					int plen = snprintf(path, sizeof(path), "%s/%s",
 						HW_VIDEO_DECODER_ADDONS_DIR, names[i]);
-					if (plen <= 0 || (size_t)plen >= sizeof(path))
-						continue;
 					struct stat st;
-					if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
-						continue;
-					if (_TryLoadPlugin(path, &sBackends[sCount]))
+					if (plen > 0 && (size_t)plen < sizeof(path)
+						&& stat(path, &st) == 0 && S_ISREG(st.st_mode)
+						&& _TryLoadPlugin(path, &sBackends[sCount]))
 						sCount++;
 				}
 			}

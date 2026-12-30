@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Host ASan/UBSan test: HwVideoDecoderLoader + AVCodecDecoder fallback, interlaced, EOF loop, and token release."""
-import os, pathlib, re, subprocess, tempfile
+import os, pathlib, subprocess, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[6]
 INC = ROOT / 'src/add-ons/media/plugins/ffmpeg'
 OVERLAY_INC = ROOT / 'headers/private/media'
-DECODER_H = (INC / 'AVCodecDecoder.h').read_text()
 DECODER_CPP = (INC / 'AVCodecDecoder.cpp').read_text()
 
 # Extract HwVideo-specific AVCodecDecoder methods cleanly from production source
 start = DECODER_CPP.index('void\nAVCodecDecoder::_ClearHwGopHistory()')
-end = DECODER_CPP.index('/*!\\t\\brief Applies all essential video' if '/*!\t\\brief Applies' in DECODER_CPP
-                        else '/*!\t\\brief Applies all essential video', start) if False else DECODER_CPP.index('void\nAVCodecDecoder::_ApplyEssentialVideoContainerPropertiesToContext()')
 decode_video_start = DECODER_CPP.index('status_t\nAVCodecDecoder::_DecodeVideo(')
 decode_video_end = DECODER_CPP.index('\n/*!\t\\brief Decodes next audio frame.', decode_video_start)
 decode_video_src = DECODER_CPP[decode_video_start:decode_video_end]
@@ -69,12 +66,7 @@ HOST_CPP = r'''
 #include <string.h>
 #include <limits.h>
 
-typedef int32_t status_t;
-typedef int64_t int64;
-typedef int32_t int32;
-typedef uint32_t uint32;
-typedef uintptr_t addr_t;
-typedef int64_t bigtime_t;
+typedef int32_t status_t; typedef int64_t int64; typedef int32_t int32; typedef uint32_t uint32; typedef uintptr_t addr_t; typedef int64_t bigtime_t;
 enum { B_OK = 0, B_ERROR = -1, B_NO_INIT = -2, B_NO_MEMORY = -3, B_BAD_DATA = -4, B_LAST_BUFFER_ERROR = -5 };
 #define B_PRId32 "d"
 #define B_PRId64 "lld"
@@ -93,22 +85,16 @@ enum AVFieldOrder { AV_FIELD_UNKNOWN = 0, AV_FIELD_PROGRESSIVE = 1 };
 #define EAGAIN 11
 #define AV_TS_MAX_STRING_SIZE 32
 struct AVRational { int num, den; };
-struct AVCodec {};
+struct AVCodec {}; struct SwrContext {}; struct AVFilterContext {}; struct AVFilterGraph {};
+class Decoder {}; class Reader {}; struct media_format {}; struct media_codec_info {};
 struct AVCodecContext { enum AVPixelFormat pix_fmt; enum AVFieldOrder field_order; AVRational time_base; int width, height; };
 struct AVPacket { uint8_t* data; int size; int64_t pts, dts, duration, pos; int stream_index, flags; };
 struct AVFrame { int format, width, height, flags; int64_t pts, best_effort_timestamp; uint8_t* data[4]; int linesize[4]; };
 struct SwsContext { int dummy; };
-struct SwrContext {};
-struct AVFilterContext {};
-struct AVFilterGraph {};
 typedef void (*gfx_convert_func)(void);
 struct media_raw_video_display { int line_width, line_count, bytes_per_row; };
 struct media_header { int64_t start_time; size_t size_used; struct { struct { int32 bytes_per_row; } raw_video; } u; };
-struct media_format {};
-struct media_codec_info {};
 struct media_decode_info { void* codec_data; size_t codec_data_size; };
-class Decoder {};
-class Reader {};
 
 static int sSwQueued = 0, sSwTotalFed = 0, sChunkIdx = 0, sHandleCalls = 0, sLastPixFmt = -1, sLastFlags = 0, sEofAt = 99;
 static void av_ts_make_time_string(char* b, int64_t, AVRational*) { b[0] = 0; }
@@ -220,7 +206,6 @@ int main(int argc, char** argv) {
 }
 '''
 
-# Strip unused tail of _DecodeNextVideoFrame? Keep exact extracted block
 prog = '\n'.join([HOST_CPP, AVCODEC_CLASS, hw_block_src, decode_video_src, TESTS_MAIN])
 with tempfile.TemporaryDirectory() as d:
     (pathlib.Path(d) / 'avcodec.h').write_text('/* mock */\n')
