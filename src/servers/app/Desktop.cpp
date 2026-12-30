@@ -53,10 +53,7 @@
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
 #include <WindowTransformSolver.h>
-<<<<<<< HEAD
 #include <WorkspaceSlideSolver.h>
-=======
->>>>>>> 83caaba648
 #include <driver_settings.h>
 #include <syscalls.h>
 

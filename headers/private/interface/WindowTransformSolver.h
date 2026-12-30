@@ -166,6 +166,28 @@ ScaleWindowRowBgra32(uint32* dstRow, int32 dstLeft, int32 dstRight,
 	}
 }
 
+static inline BRect
+MapSubRectThroughTransform(const BRect& sub, const BRect& srcBounds,
+	const BRect& dstBounds)
+{
+	float srcW = srcBounds.right - srcBounds.left + 1.0f;
+	float srcH = srcBounds.bottom - srcBounds.top + 1.0f;
+	float dstW = dstBounds.right - dstBounds.left + 1.0f;
+	float dstH = dstBounds.bottom - dstBounds.top + 1.0f;
+	if (srcW <= 0.0f || srcH <= 0.0f || dstW <= 0.0f || dstH <= 0.0f)
+		return dstBounds;
+
+	float sx = dstW / srcW;
+	float sy = dstH / srcH;
+	float left = dstBounds.left + (sub.left - srcBounds.left) * sx;
+	float top = dstBounds.top + (sub.top - srcBounds.top) * sy;
+	float right = dstBounds.left + (sub.right - srcBounds.left + 1.0f) * sx
+		- 1.0f;
+	float bottom = dstBounds.top + (sub.bottom - srcBounds.top + 1.0f) * sy
+		- 1.0f;
+	return BRect(left, top, right, bottom);
+}
+
 }	// namespace BPrivate
 
 
