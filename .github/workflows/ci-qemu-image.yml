@@ -137,8 +137,6 @@ jobs:
               CC="ccache gcc" CXX="ccache g++" \
                 ../configure --cross-tools-prefix /tmp/ccache-bin/x86_64-unknown-haiku- \
                 --distro-compatibility default
-              jam -q -j"$(nproc)" "<build>package_repo"
-              (cd /src && .github/scripts/prepare-haikuports-security-repo.sh)
               jam -q -j"$(nproc)" @nightly-raw
               echo "=== ccache statistics ==="
               ccache -s
