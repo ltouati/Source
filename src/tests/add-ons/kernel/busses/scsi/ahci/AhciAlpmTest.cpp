@@ -132,12 +132,41 @@ test_alpm_rejections()
 }
 
 
+static void
+test_alpm_interrupt_error_mask()
+{
+	const uint32_t kDhrs = 1u << 0;
+	const uint32_t kPc = 1u << 6;
+	const uint32_t kPrc = 1u << 22;
+	const uint32_t kTfe = 1u << 30;
+	const uint32_t kHbf = 1u << 29;
+	const uint32_t kBaseError = kTfe | kHbf | kPrc | kPc;
+	const uint32_t kPmChange = kPrc | kPc;
+
+	// With ALPM off, PRC/PC remain in the error mask.
+	uint32_t maskOff = ahci_interrupt_error_mask(false, kBaseError, kPmChange);
+	CHECK((maskOff & kPrc) != 0);
+	CHECK((maskOff & kPc) != 0);
+	CHECK(((kDhrs | kPrc) & maskOff) != 0);
+
+	// With ALPM active, a command completion accompanied by PRC/PC wake status
+	// must NOT trip the error handler, while real errors (TFE/HBF) still do.
+	uint32_t maskOn = ahci_interrupt_error_mask(true, kBaseError, kPmChange);
+	CHECK((maskOn & kPrc) == 0);
+	CHECK((maskOn & kPc) == 0);
+	CHECK(((kDhrs | kPrc | kPc) & maskOn) == 0);
+	CHECK(((kDhrs | kPrc | kTfe) & maskOn) == kTfe);
+	CHECK(((kHbf) & maskOn) == kHbf);
+}
+
+
 int
 main()
 {
 	RUN_TEST(test_alpm_full_support_and_devslp_gating);
 	RUN_TEST(test_alpm_partial_slumber_hipm_dipm_combinations);
 	RUN_TEST(test_alpm_rejections);
+	RUN_TEST(test_alpm_interrupt_error_mask);
 
 	printf("AhciAlpmTest: %d tests run, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;

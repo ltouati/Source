@@ -26,6 +26,7 @@
 #include <ATAInfoBlock.h>
 #include <AutoDeleter.h>
 #include <safemode.h>
+#include <safemode_defs.h>
 
 #include "ahci_controller.h"
 #include "ahci_tracing.h"
@@ -84,6 +85,7 @@ AHCIPort::AHCIPort(AHCIController* controller, int index)
 	fTrimSupported(false),
 	fTrimReturnsZeros(false),
 	fAlpmConfigured(0),
+	fAlpmActive(0),
 	fMaxTrimRangeBlocks(0)
 {
 	B_INITIALIZE_SPINLOCK(&fSpinlock);
@@ -157,6 +159,8 @@ AHCIPort::InitRegisters()
 	fRegs->fbu  = HI32(physAddr);
 
 	// disable transitions to partial or slumber state
+	atomic_set(&fAlpmActive, 0);
+	atomic_set(&fAlpmConfigured, 0);
 	fRegs->sctl |= (SCTL_PORT_IPM_NOPART | SCTL_PORT_IPM_NOSLUM);
 
 	// clear IRQ status bits
@@ -222,6 +226,7 @@ AHCIPort::Uninit()
 	}
 
 	// Clear ALPM and restore link PM restrictions on teardown
+	atomic_set(&fAlpmActive, 0);
 	fRegs->cmd = (fRegs->cmd & ~(PORT_CMD_ICC_MASK | PORT_CMD_ALPE
 		| PORT_CMD_ASP));
 	fRegs->sctl |= (SCTL_PORT_IPM_NOPART | SCTL_PORT_IPM_NOSLUM);
@@ -356,9 +361,12 @@ AHCIPort::PortReset()
 	}
 
 	// Clear ALPM before COMRESET so link power transitions cannot interfere
-	// with reset recovery; allow ALPM to be re-configured after recovery.
+	// with reset recovery; restore normal error-interrupt and IPM state.
+	atomic_set(&fAlpmActive, 0);
 	fRegs->cmd = (fRegs->cmd & ~(PORT_CMD_ICC_MASK | PORT_CMD_ALPE
 		| PORT_CMD_ASP));
+	fRegs->sctl |= (SCTL_PORT_IPM_NOPART | SCTL_PORT_IPM_NOSLUM);
+	fRegs->ie |= (PORT_INT_PRC | PORT_INT_PC);
 	atomic_set(&fAlpmConfigured, 0);
 	FlushPostedWrites();
 
@@ -481,7 +489,13 @@ AHCIPort::Interrupt()
 	uint32 is = fRegs->is;
 	fRegs->is = is; // clear interrupts
 
-	if (is & PORT_INT_ERROR) {
+	bool alpmActive = atomic_get(&fAlpmActive) != 0;
+	if (alpmActive && (is & (PORT_INT_PRC | PORT_INT_PC)) != 0)
+		_ClearErrorRegister();
+
+	uint32 errorMask = ahci_interrupt_error_mask(alpmActive, PORT_INT_ERROR,
+		PORT_INT_PRC | PORT_INT_PC);
+	if ((is & errorMask) != 0) {
 		InterruptErrorHandler(is);
 		return;
 	}
@@ -1016,7 +1030,8 @@ AHCIPort::_ConfigureLinkPowerManagement(const ata_device_infoblock& ataData)
 	if (atomic_test_and_set(&fAlpmConfigured, 1, 0) != 0)
 		return;
 
-	if (get_safemode_boolean("disable_alpm", false)) {
+	if (get_safemode_boolean(B_SAFEMODE_SAFE_MODE, false)
+		|| get_safemode_boolean(B_SAFEMODE_DISABLE_ALPM, false)) {
 		TRACE("ahci: port %d: ALPM disabled via safemode\n", fIndex);
 		return;
 	}
@@ -1050,15 +1065,23 @@ AHCIPort::_ConfigureLinkPowerManagement(const ata_device_infoblock& ataData)
 		dipmReq.WaitForCompletion();
 		dipmActive = (dipmReq.CompletionStatus()
 			& (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) == 0;
-		if (!dipmActive && !cfg.enable_alpe)
+		if (!dipmActive) {
+			TRACE("ahci: port %d: DIPM SET FEATURES rejected (status=0x%02x), "
+				"skipping ALPM\n", fIndex, dipmReq.CompletionStatus());
+			atomic_set(&fAlpmConfigured, 1);
 			return;
+		}
 	}
 
 	// Serialize MMIO register updates against concurrent commands/resets.
 	StartTransfer();
 
-	// Mask PhyRdy/Port Change interrupts while ALPM is active: waking from
-	// Partial/Slumber asserts PRCS, which must not preempt command completion.
+	// Mark ALPM active before enabling link transitions so AHCIPort::Interrupt()
+	// ignores benign PhyRdy/Port Change status bits raised on Partial/Slumber
+	// wakeups (even when PxIE masks them, hardware still latches them in PxIS).
+	atomic_set(&fAlpmActive, 1);
+
+	// Mask PhyRdy/Port Change interrupts while ALPM is active.
 	fRegs->ie &= ~(PORT_INT_PRC | PORT_INT_PC);
 
 	// Allow Partial/Slumber transitions in SControl IPM field.

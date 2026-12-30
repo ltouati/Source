@@ -76,3 +76,13 @@ ahci_compute_alpm_config(uint32_t hbaCap, bool supportsDevSlp,
 	out->sctl_ipm_restrictions = restrictions;
 	return true;
 }
+
+
+uint32_t
+ahci_interrupt_error_mask(bool alpmActive, uint32_t baseErrorMask,
+	uint32_t linkChangeMask)
+{
+	if (!alpmActive)
+		return baseErrorMask;
+	return baseErrorMask & ~linkChangeMask;
+}

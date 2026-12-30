@@ -97,6 +97,7 @@ private:
 	bool							fTrimSupported;
 	bool							fTrimReturnsZeros;
 	int32							fAlpmConfigured;
+	int32							fAlpmActive;
 	uint32							fMaxTrimRangeBlocks;
 
 	volatile fis *					fFIS;
