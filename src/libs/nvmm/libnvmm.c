@@ -437,6 +437,12 @@ nvmm_vcpu_intwin(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
 	struct nvmm_ioc_vcpu_intwin args;
 	int ret;
 
+	if (mach == NULL || vcpu == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
 	args.machid = mach->machid;
 	args.cpuid = vcpu->cpuid;
 	args.flags = flags;
@@ -629,6 +635,12 @@ nvmm_vlapic_read(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
 	struct nvmm_ioc_lapic_ctrl args;
 	int ret;
 
+	if (mach == NULL || vcpu == NULL || val == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
 	args.machid = mach->machid;
 	args.cpuid = vcpu->cpuid;
 	args.reg = reg;
@@ -650,6 +662,12 @@ nvmm_vlapic_write(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
 	struct nvmm_ioc_lapic_ctrl args;
 	int ret;
 
+	if (mach == NULL || vcpu == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
 	args.machid = mach->machid;
 	args.cpuid = vcpu->cpuid;
 	args.reg = reg;
