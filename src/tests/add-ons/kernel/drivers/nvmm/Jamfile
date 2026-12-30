@@ -33,3 +33,7 @@ SimpleTest libnvmm_irqchip_test :
 SimpleTest libnvmm_x86_logic_test :
 	h_x86_logic_test.c
 ;
+
+SimpleTest libnvmm_vtd_dmar_test :
+	h_vtd_dmar_test.c
+;
