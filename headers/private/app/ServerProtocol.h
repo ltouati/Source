@@ -439,7 +439,6 @@ enum {
 	AS_GET_APPEARANCE_SETTINGS	= 'RSag',
 	AS_SET_APPEARANCE_SETTINGS	= 'RSas',
 };
-
 // RenkuOS: Mission Control & Window Snapping server-token window actions.
 // Fixed FourCC values outside the sequential range so older app_server
 // instances reply B_ERROR safely.
@@ -469,6 +468,13 @@ enum {
 // reply B_ERROR safely.
 enum {
 	AS_BOUNCE_WORKSPACE_EDGE	= 'RSbw',
+};
+
+// RenkuOS: animate and render normal desktop windows at scaled/repositioned
+// compositor rects (e.g., live Mission Control Exposé / Quick-Zoom).
+// Fixed FourCC outside sequential range so older app_server replies B_ERROR.
+enum {
+	AS_SET_WINDOW_TRANSFORMS	= 'RSzt',
 };
 // bitmap allocation flags
 enum {

@@ -2152,6 +2152,32 @@ bounce_workspace_edge(int32 deltaX, int32 deltaY)
 		return status;
 	return code;
 }
+
+
+status_t
+set_window_transforms(const window_transform_spec* specs, int32 count,
+	uint32 durationMs)
+{
+	if (count < 0 || count > 64 || (count > 0 && specs == NULL))
+		return B_BAD_VALUE;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_WINDOW_TRANSFORMS);
+	link.Attach<uint32>(durationMs);
+	link.Attach<int32>(count);
+	for (int32 i = 0; i < count; i++) {
+		link.Attach<int32>(specs[i].window_token);
+		link.Attach<BRect>(specs[i].target_frame);
+		link.Attach<uint8>(specs[i].alpha);
+		link.Attach<int32>(specs[i].z_order);
+	}
+
+	int32 code;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
+	return code;
+}
 }	// namespace BPrivate
 
 // These methods were marked with "Danger, will Robinson!" in

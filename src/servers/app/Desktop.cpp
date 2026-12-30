@@ -52,6 +52,7 @@
 #include <SnapZoneSolver.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
+#include <WindowTransformSolver.h>
 #include <WorkspaceSlideSolver.h>
 #include <driver_settings.h>
 #include <syscalls.h>
@@ -3502,6 +3503,68 @@ Desktop::KeepWindowPreviews(bool keep)
 		if (window->IsBufferKept())
 			window->ReleaseBuffer();
 	}
+}
+
+
+status_t
+Desktop::SetWindowTransforms(team_id ownerTeam,
+	const BPrivate::window_transform_spec* specs, int32 count,
+	uint32 durationMs)
+{
+	if (!fCompositor.IsSet())
+		return B_NOT_SUPPORTED;
+	if (count < 0 || count > BPrivate::kMaxWindowTransforms
+		|| (count > 0 && specs == NULL)) {
+		return B_BAD_VALUE;
+	}
+
+	AutoReadLocker locker(fWindowLock);
+
+	Compositor::TransformInput resolved[BPrivate::kMaxWindowTransforms];
+	int32 validCount = 0;
+
+	if (count > 0) {
+		PthreadMutexLocker tokenLocker(BPrivate::gDefaultTokens.GetLock());
+		for (int32 i = 0; i < count; i++) {
+			if (!BPrivate::ValidateWindowTransformTarget(specs[i].target_frame))
+				continue;
+
+			::ServerWindow* serverWindow = NULL;
+			if (BPrivate::gDefaultTokens.GetToken(specs[i].window_token,
+					B_SERVER_TOKEN, (void**)&serverWindow) != B_OK
+				|| serverWindow == NULL) {
+				continue;
+			}
+			::Window* window = serverWindow->Window();
+			if (window == NULL || window->IsOffscreenWindow()
+				|| window->Feel() != B_NORMAL_WINDOW_FEEL) {
+				continue;
+			}
+
+			resolved[validCount].window = window;
+			resolved[validCount].targetFrame = specs[i].target_frame;
+			resolved[validCount].alpha = specs[i].alpha;
+			resolved[validCount].zOrder = specs[i].z_order;
+			validCount++;
+		}
+	}
+
+	if (durationMs > BPrivate::kMaxWindowTransformDurationMs)
+		durationMs = BPrivate::kMaxWindowTransformDurationMs;
+
+	fCompositor->SetWindowTransforms(ownerTeam, resolved, validCount,
+		durationMs);
+	return B_OK;
+}
+
+
+void
+Desktop::ClearWindowTransformsForTeam(team_id ownerTeam)
+{
+	if (!fCompositor.IsSet())
+		return;
+	AutoReadLocker locker(fWindowLock);
+	fCompositor->ClearWindowTransformsForTeam(ownerTeam);
 }
 
 

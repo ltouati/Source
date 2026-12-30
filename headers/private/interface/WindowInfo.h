@@ -91,6 +91,20 @@ status_t snap_window(int32 windowToken, BRect outerFrame);
 
 // RenkuOS: macOS-style elastic rubber-band bounce at workspace boundary.
 status_t bounce_workspace_edge(int32 deltaX, int32 deltaY);
+
+// RenkuOS: compositor-native live window zoom/repositioning transform.
+struct window_transform_spec {
+	int32	window_token;
+	BRect	target_frame;
+	uint8	alpha;
+	int32	z_order;
+};
+
+// RenkuOS: smoothly animate and render normal desktop windows at scaled
+// compositor target frames without resizing or redrawing them. Passing
+// count == 0 restores all transforms owned by the calling team over durationMs.
+status_t set_window_transforms(const window_transform_spec* specs,
+	int32 count, uint32 durationMs = 0);
 }	// namespace BPrivate
 
 

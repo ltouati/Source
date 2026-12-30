@@ -102,6 +102,19 @@ public:
 			// The window is going away.
 			void				ForgetWobble(Window* window);
 
+			// Compositor-native per-window live zoom/reposition transforms.
+			struct TransformInput {
+				Window*			window;
+				BRect			targetFrame;
+				uint8			alpha;
+				int32			zOrder;
+			};
+			void				SetWindowTransforms(team_id ownerTeam,
+									const TransformInput* inputs, int32 count,
+									uint32 durationMs);
+			void				ClearWindowTransformsForTeam(team_id ownerTeam);
+			void				ForgetWindowTransform(Window* window);
+
 			// What the glass setting says: 0 for no glass, 1 for window
 			// borders, 2 for whole windows; and how opaque, in percent, what
 			// is turned to glass is laid over the blur.
@@ -127,6 +140,7 @@ public:
 			void				CancelWorkspaceTransition();
 private:
 			struct Wobble;
+			struct Transform;
 			struct SceneEntry {
 				const Window*	window;
 				BRect			frame;
@@ -138,6 +152,9 @@ private:
 				BRegion			shadow;
 				uint8			alpha;
 				Wobble*			wobble;
+				Transform*		transform;
+				BRect			transformSrcBounds;
+				BRegion			transformOutline;
 				// The parts drawn by themselves, for a window that isn't
 				// wobbling
 				BRegion			opaque;
@@ -244,9 +261,14 @@ private:
 									int32 targetHeight);
 			void				_ClearWorkspaceTransition();
 			void				_InvalidateFullScreen();
+			bool				_StepTransforms();
 			bool				_StepLamp(Wobble* wobble, bigtime_t now,
 									BRegion& damage);
 			Wobble*				_WobbleFor(const Window* window) const;
+			Transform*			_TransformFor(const Window* window) const;
+			void				_DrawTransformed(RenderingBuffer* target,
+									const Layer* layer,
+									const BRegion& region) const;
 			Wobble*				_NewWobble(Window* window);
 			void				_WobbleMesh(const Wobble* wobble,
 									BPoint* points, int32& columns,
@@ -342,6 +364,8 @@ private:
 			std::vector<Wobble*>
 								fWobbles;
 			WorkspaceTransition	fWorkspaceTransition;
+			std::vector<Transform*>
+								fTransforms;
 
 			uint8				fGlass;
 			uint8				fGlassOpacity;

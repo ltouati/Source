@@ -46,7 +46,9 @@
 #include <PrivateScreen.h>
 #include <RosterPrivate.h>
 #include <ServerProtocol.h>
+#include <WindowInfo.h>
 #include <WindowPrivate.h>
+#include <WindowTransformSolver.h>
 
 #include "AppFontManager.h"
 #include "AppServer.h"
@@ -114,6 +116,7 @@ ServerApp::ServerApp(Desktop* desktop, port_id clientReplyPort,
 	fCursorHideLevel(0),
 	fIsActive(false),
 	fKeepsWindowPreviews(false),
+	fHasWindowTransforms(false),
 	fMemoryAllocator(new (std::nothrow) ClientMemoryAllocator(this), true),
 	fAppFontManager(NULL),
 	fScreenObserver(NULL),
@@ -182,6 +185,8 @@ ServerApp::~ServerApp()
 	fDesktop->RevertScreenModes(fTemporaryDisplayModeChange);
 	if (fKeepsWindowPreviews)
 		fDesktop->KeepWindowPreviews(false);
+	if (fHasWindowTransforms)
+		fDesktop->ClearWindowTransformsForTeam(fClientTeam);
 
 	_StopScreenObserver();
 
@@ -4097,6 +4102,39 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 
 			fLink.StartMessage(B_OK);
+			fLink.Flush();
+			break;
+		}
+
+		case AS_SET_WINDOW_TRANSFORMS:
+		{
+			// RenkuOS: see BPrivate::set_window_transforms().
+			uint32 durationMs = 0;
+			int32 count = 0;
+			status_t status = B_BAD_VALUE;
+			if (link.Read<uint32>(&durationMs) == B_OK
+				&& link.Read<int32>(&count) == B_OK
+				&& count >= 0 && count <= BPrivate::kMaxWindowTransforms) {
+				BPrivate::window_transform_spec specs[BPrivate::kMaxWindowTransforms];
+				bool readOk = true;
+				for (int32 i = 0; i < count; i++) {
+					if (link.Read<int32>(&specs[i].window_token) != B_OK
+						|| link.Read<BRect>(&specs[i].target_frame) != B_OK
+						|| link.Read<uint8>(&specs[i].alpha) != B_OK
+						|| link.Read<int32>(&specs[i].z_order) != B_OK) {
+						readOk = false;
+						break;
+					}
+				}
+				if (readOk) {
+					status = fDesktop->SetWindowTransforms(fClientTeam, specs,
+						count, durationMs);
+					if (status == B_OK)
+						fHasWindowTransforms = (count > 0);
+				}
+			}
+
+			fLink.StartMessage(status);
 			fLink.Flush();
 			break;
 		}
