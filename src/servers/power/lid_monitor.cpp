@@ -94,7 +94,9 @@ LidMonitor::LidMonitor()
 	fLowPower(true),
 	fDisableWifi(false),
 	fSchedulerMode(-1),
-	fACMonitor(NULL)
+	fACMonitor(NULL),
+	fClosedHasAC(false),
+	fClosedACOnline(false)
 {
 	DIR* dir = opendir(kPowerDevices);
 	if (dir != NULL) {
@@ -197,6 +199,8 @@ LidMonitor::_LidClosed()
 	set_screen_power(false);
 
 	fSchedulerMode = get_scheduler_mode();
+	fClosedHasAC = fACMonitor != NULL && fACMonitor->HasStatus();
+	fClosedACOnline = fClosedHasAC && fACMonitor->IsOnline();
 	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 
 	fInterfacesDown.MakeEmpty();
@@ -248,11 +252,15 @@ LidMonitor::_LidOpened()
 		return;
 	}
 
+	bool autoSwitch = fACMonitor != NULL
+		&& fACMonitor->RefreshAutoSchedulerEnabled();
 	bool hasACStatus = fACMonitor != NULL && fACMonitor->HasStatus();
 	bool acOnline = hasACStatus && fACMonitor->IsOnline();
-	int32 targetMode = power_scheduler_mode_on_lid_open(hasACStatus, acOnline,
-		fSchedulerMode, SCHEDULER_MODE_LOW_LATENCY,
-		SCHEDULER_MODE_POWER_SAVING);
+	bool acChangedWhileClosed = hasACStatus
+		&& (!fClosedHasAC || acOnline != fClosedACOnline);
+	int32 targetMode = power_scheduler_mode_on_lid_open(autoSwitch, hasACStatus,
+		acOnline, acChangedWhileClosed, fSchedulerMode,
+		SCHEDULER_MODE_LOW_LATENCY, SCHEDULER_MODE_POWER_SAVING);
 	fSchedulerMode = -1;
 	if (targetMode >= 0 && get_scheduler_mode() != targetMode)
 		set_scheduler_mode(targetMode);

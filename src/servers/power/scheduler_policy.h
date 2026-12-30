@@ -18,17 +18,19 @@ power_scheduler_mode_for_ac(bool acOnline, int32_t lowLatencyMode,
 
 
 static inline bool
-power_scheduler_should_apply_ac(bool hasACStatus, bool lidLowPowerActive)
+power_scheduler_should_apply_ac(bool autoSwitchEnabled, bool hasACStatus,
+	bool lidLowPowerActive)
 {
-	return hasACStatus && !lidLowPowerActive;
+	return autoSwitchEnabled && hasACStatus && !lidLowPowerActive;
 }
 
 
 static inline int32_t
-power_scheduler_mode_on_lid_open(bool hasACStatus, bool acOnline,
-	int32_t savedPreLidMode, int32_t lowLatencyMode, int32_t powerSavingMode)
+power_scheduler_mode_on_lid_open(bool autoSwitchEnabled, bool hasACStatus,
+	bool acOnline, bool acChangedWhileClosed, int32_t savedPreLidMode,
+	int32_t lowLatencyMode, int32_t powerSavingMode)
 {
-	if (hasACStatus) {
+	if (autoSwitchEnabled && hasACStatus && acChangedWhileClosed) {
 		return power_scheduler_mode_for_ac(acOnline, lowLatencyMode,
 			powerSavingMode);
 	}

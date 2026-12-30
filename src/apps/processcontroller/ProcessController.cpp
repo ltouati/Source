@@ -237,8 +237,6 @@ ProcessController::~ProcessController()
 		}
 	}
 
-	_SaveSettings();
-
 	delete fMessageRunner;
 	gPCView = NULL;
 
@@ -293,6 +291,10 @@ ProcessController::_LoadSettings()
 
 	Preferences preferences(kPreferencesFileName, NULL, false);
 
+	int32 manual = 0;
+	if (!preferences.ReadInt32(manual, "scheduler_mode_manual") || manual == 0)
+		return;
+
 	int32 currentMode = get_scheduler_mode();
 	int32 savedMode;
 	if (preferences.ReadInt32(savedMode, "scheduler_mode") && currentMode != savedMode)
@@ -306,6 +308,7 @@ ProcessController::_SaveSettings()
 	Preferences preferences(kPreferencesFileName);
 
 	preferences.SaveInt32(get_scheduler_mode(), "scheduler_mode");
+	preferences.SaveInt32(1, "scheduler_mode_manual");
 }
 
 

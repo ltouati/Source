@@ -12,6 +12,7 @@
 
 struct acpi_ac_state {
 	uint8_t		last_status;
+	bool		has_status;
 	uint64_t	generation;
 };
 
@@ -29,9 +30,19 @@ acpi_ac_normalize_status(uint64_t raw_value)
 
 
 static inline void
+acpi_ac_state_init_unknown(acpi_ac_state* state)
+{
+	state->last_status = 0;
+	state->has_status = false;
+	state->generation = 0;
+}
+
+
+static inline void
 acpi_ac_state_init(acpi_ac_state* state, uint64_t initial_raw_status)
 {
 	state->last_status = acpi_ac_normalize_status(initial_raw_status);
+	state->has_status = true;
 	state->generation = 0;
 }
 
@@ -40,8 +51,10 @@ static inline void
 acpi_ac_state_set_initial_if_unmodified(acpi_ac_state* state,
 	uint64_t initial_raw_status)
 {
-	if (state->generation == 0)
+	if (state->generation == 0) {
 		state->last_status = acpi_ac_normalize_status(initial_raw_status);
+		state->has_status = true;
+	}
 }
 
 
@@ -49,15 +62,20 @@ static inline void
 acpi_ac_state_update(acpi_ac_state* state, uint64_t raw_status)
 {
 	state->last_status = acpi_ac_normalize_status(raw_status);
+	state->has_status = true;
 	state->generation++;
 }
 
 
-static inline uint8_t
-acpi_ac_state_snapshot(const acpi_ac_state* state, uint64_t* generation)
+static inline bool
+acpi_ac_state_snapshot(const acpi_ac_state* state, uint8_t* statusOut,
+	uint64_t* generation)
 {
+	if (!state->has_status)
+		return false;
+	*statusOut = state->last_status;
 	*generation = state->generation;
-	return state->last_status;
+	return true;
 }
 
 

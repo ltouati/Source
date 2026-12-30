@@ -49,6 +49,8 @@ private:
 			BStringList			fInterfacesDown;
 				// the wireless interfaces taken down when it closed
 			ACMonitor*			fACMonitor;
+			bool				fClosedHasAC;
+			bool				fClosedACOnline;
 };
 
 

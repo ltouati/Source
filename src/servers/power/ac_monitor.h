@@ -13,10 +13,7 @@
 
 
 class BatteryMonitor;
-<<<<<<< HEAD
 class LidMonitor;
-=======
->>>>>>> renku/main
 
 
 class ACMonitor : public PowerMonitor {
@@ -31,13 +28,17 @@ public:
 								FDs() const { return fFDs; }
 
 			void				ApplySchedulerMode();
+			bool				RefreshAutoSchedulerEnabled();
 			bool				HasStatus() const { return fHasStatus; }
 			bool				IsOnline() const { return fACOnline; }
 
 private:
+			void				_LoadSettings();
+
 			std::set<int>		fFDs;
 			BatteryMonitor*		fBatteryMonitor;
 			LidMonitor*			fLidMonitor;
+			bool				fAutoSchedulerMode;
 			bool				fACOnline;
 			bool				fHasStatus;
 };

@@ -153,9 +153,28 @@ acpi_ac_read(void* _cookie, off_t position, void *buf, size_t* num_bytes)
 
 	uint64 generation = 0;
 	uint8 status = 0;
+	bool hasStatus = false;
 	{
 		MutexLocker locker(device->lock);
-		status = acpi_ac_state_snapshot(&device->state, &generation);
+		hasStatus = acpi_ac_state_snapshot(&device->state, &status,
+			&generation);
+	}
+
+	if (!hasStatus) {
+		uint64 rawStatus = 0;
+		status_t evalStatus = acpi_ac_evaluate_status(device, &rawStatus);
+		if (evalStatus != B_OK) {
+			*num_bytes = 0;
+			return B_IO_ERROR;
+		}
+		MutexLocker locker(device->lock);
+		acpi_ac_state_set_initial_if_unmodified(&device->state, rawStatus);
+		hasStatus = acpi_ac_state_snapshot(&device->state, &status,
+			&generation);
+		if (!hasStatus) {
+			*num_bytes = 0;
+			return B_IO_ERROR;
+		}
 	}
 
 	if (user_memcpy(buf, &status, sizeof(uint8)) < B_OK)
@@ -306,7 +325,7 @@ acpi_ac_init_driver(device_node *node, void **_driverCookie)
 	sDeviceManager->put_node(parent);
 
 	mutex_init(&device->lock, "acpi_ac");
-	acpi_ac_state_init(&device->state, 0);
+	acpi_ac_state_init_unknown(&device->state);
 	device->select_pool = NULL;
 	device->notify_installed = false;
 

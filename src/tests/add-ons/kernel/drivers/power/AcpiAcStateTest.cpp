@@ -54,14 +54,19 @@ static void
 TestInitialStateAndEarlyNotify()
 {
 	acpi_ac_state state;
-	acpi_ac_state_init(&state, 0);
-	CHECK_EQ(state.last_status, 0);
+	uint8_t snapStatus = 0;
+	uint64_t snapGen = 0;
+	acpi_ac_state_init_unknown(&state);
+	CHECK_TRUE(!state.has_status);
+	CHECK_TRUE(!acpi_ac_state_snapshot(&state, &snapStatus, &snapGen));
 	CHECK_EQ(state.generation, 0);
 
 	// Initial _PSR read populates last_status without bumping generation.
 	acpi_ac_state_set_initial_if_unmodified(&state, 1);
-	CHECK_EQ(state.last_status, 1);
-	CHECK_EQ(state.generation, 0);
+	CHECK_TRUE(state.has_status);
+	CHECK_TRUE(acpi_ac_state_snapshot(&state, &snapStatus, &snapGen));
+	CHECK_EQ(snapStatus, 1);
+	CHECK_EQ(snapGen, 0);
 
 	// Newly opened reader sees no spurious pending event.
 	acpi_ac_reader_state reader;
@@ -70,8 +75,9 @@ TestInitialStateAndEarlyNotify()
 
 	// If an early notify arrived before initial _PSR completed,
 	// set_initial_if_unmodified must not clobber the newer notify value.
-	acpi_ac_state_init(&state, 0);
+	acpi_ac_state_init_unknown(&state);
 	acpi_ac_state_update(&state, 0);
+	CHECK_TRUE(state.has_status);
 	CHECK_EQ(state.generation, 1);
 	acpi_ac_state_set_initial_if_unmodified(&state, 1);
 	CHECK_EQ(state.last_status, 0);
@@ -97,7 +103,8 @@ TestPerOpenIsolationPreventsDos()
 
 	// Unprivileged reader drains its fd first.
 	uint64_t unprivGen = 0;
-	uint8_t unprivStatus = acpi_ac_state_snapshot(&state, &unprivGen);
+	uint8_t unprivStatus = 0;
+	CHECK_TRUE(acpi_ac_state_snapshot(&state, &unprivStatus, &unprivGen));
 	CHECK_EQ(unprivStatus, 0);
 	acpi_ac_reader_acknowledge(&unprivilegedReader, unprivGen);
 	CHECK_TRUE(!acpi_ac_reader_has_update(&unprivilegedReader, &state));
@@ -106,7 +113,8 @@ TestPerOpenIsolationPreventsDos()
 	CHECK_TRUE(acpi_ac_reader_has_update(&daemonReader, &state));
 
 	uint64_t daemonGen = 0;
-	uint8_t daemonStatus = acpi_ac_state_snapshot(&state, &daemonGen);
+	uint8_t daemonStatus = 0;
+	CHECK_TRUE(acpi_ac_state_snapshot(&state, &daemonStatus, &daemonGen));
 	CHECK_EQ(daemonStatus, 0);
 	acpi_ac_reader_acknowledge(&daemonReader, daemonGen);
 	CHECK_TRUE(!acpi_ac_reader_has_update(&daemonReader, &state));
@@ -125,7 +133,8 @@ TestConcurrentNotifyDuringReadNotLost()
 	// First notify: unplug (gen 1).
 	acpi_ac_state_update(&state, 0);
 	uint64_t snapGen = 0;
-	uint8_t snapStatus = acpi_ac_state_snapshot(&state, &snapGen);
+	uint8_t snapStatus = 0;
+	CHECK_TRUE(acpi_ac_state_snapshot(&state, &snapStatus, &snapGen));
 	CHECK_EQ(snapStatus, 0);
 	CHECK_EQ(snapGen, 1);
 
@@ -158,7 +167,8 @@ TestFailedCopyDoesNotAcknowledge()
 
 	acpi_ac_state_update(&state, 1);
 	uint64_t snapGen = 0;
-	(void)acpi_ac_state_snapshot(&state, &snapGen);
+	uint8_t snapStatus = 0;
+	CHECK_TRUE(acpi_ac_state_snapshot(&state, &snapStatus, &snapGen));
 
 	// Simulate user_memcpy failure: do not call acknowledge.
 	CHECK_TRUE(acpi_ac_reader_has_update(&reader, &state));
