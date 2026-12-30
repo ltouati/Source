@@ -24,7 +24,16 @@
 #define USB3_MAX_U2_EXIT_LATENCY_US			2047U
 #define USB3_U1_TIMEOUT_MAX					0x7fU
 #define USB3_U2_TIMEOUT_MAX					0xfeU
+// Minimum host-initiated U2 inactivity timeout in 256 us units
+// (64 * 256 us = 16,384 us, ~16.4 ms) so inter-phase and inter-command gaps
+// in active bulk-only storage traffic stay in U0 without thrashing the link.
+#define USB3_U2_MIN_TIMEOUT_UNITS			64U
 #define USB3_BOS_MAX_LENGTH					512U
+
+// xHCI PORTSC bits checked before programming PORTPMSC U1/U2 timeouts
+// (xHCI 1.2 §5.4.8): PED (bit 1) must be set and PR (bit 4) must be clear.
+#define XHCI_PORTSC_PED						(1U << 1)
+#define XHCI_PORTSC_PR						(1U << 4)
 
 // Conservative host exit latencies when root hub does not advertise smaller
 // values via the standard USB 3.0 hub descriptor (USB 3.2 spec Table 9-14 /
@@ -113,29 +122,25 @@ usb3_compute_lpm_timeouts(const usb3_ss_cap* cap, bool hasPeriodicEndpoint,
 	if (cap == NULL || !cap->valid || hasPeriodicEndpoint)
 		return;
 
+	// Leave U1 disabled (u1_timeout = 0) and rely on host-initiated U2
+	// directly from U0 (xHCI 1.2 Table 5-28): the maximum U1 timeout is only
+	// 127 us, which is shorter than inter-phase/inter-command pauses on
+	// bulk-only USB 3.0 storage devices and causes ~30% sequential throughput
+	// drops and 2x 4 KiB read latency regressions. A >= 16.4 ms host-initiated
+	// U2 timeout keeps active bulk I/O in U0 while putting idle links into
+	// deeper U2.
+	//
 	// Treating 0 exit latency as disabled is a deliberate safety quirk
 	// (matching Linux): many buggy USB 3.0 devices report 0 when they do
 	// not reliably support U1/U2, even though USB 3.2 Table 9-15 defines 0
 	// as "< 1 us".
-	if (cap->u1_dev_exit_lat > 0
-		&& cap->u1_dev_exit_lat <= USB3_MAX_U1_EXIT_LATENCY_US) {
-		uint32_t totalU1Us = (uint32_t)cap->u1_dev_exit_lat
-			+ USB3_U1_DEFAULT_HOST_LATENCY_US;
-		uint32_t timeoutUs = totalU1Us * 2U;
-		if (timeoutUs < 1U)
-			timeoutUs = 1U;
-		if (timeoutUs > USB3_U1_TIMEOUT_MAX)
-			timeoutUs = USB3_U1_TIMEOUT_MAX;
-		out->u1_timeout = (uint8_t)timeoutUs;
-	}
-
 	if (cap->u2_dev_exit_lat > 0
 		&& cap->u2_dev_exit_lat <= USB3_MAX_U2_EXIT_LATENCY_US) {
 		uint32_t totalU2Us = (uint32_t)cap->u2_dev_exit_lat
 			+ USB3_U2_DEFAULT_HOST_LATENCY_US;
 		uint32_t units = (totalU2Us * 2U + 255U) / 256U;
-		if (units < 1U)
-			units = 1U;
+		if (units < USB3_U2_MIN_TIMEOUT_UNITS)
+			units = USB3_U2_MIN_TIMEOUT_UNITS;
 		if (units > USB3_U2_TIMEOUT_MAX)
 			units = USB3_U2_TIMEOUT_MAX;
 		out->u2_timeout = (uint8_t)units;
@@ -172,6 +177,14 @@ usb3_build_set_sel_data(const usb3_ss_cap* cap, uint8_t out[6])
 	out[3] = (uint8_t)((u2Lat >> 8) & 0xffU);
 	out[4] = (uint8_t)(u2Lat & 0xffU);
 	out[5] = (uint8_t)((u2Lat >> 8) & 0xffU);
+}
+
+
+static inline bool
+xhci_portsc_allows_lpm(uint32_t rawPortSc)
+{
+	return (rawPortSc & XHCI_PORTSC_PED) != 0
+		&& (rawPortSc & XHCI_PORTSC_PR) == 0;
 }
 
 

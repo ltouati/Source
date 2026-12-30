@@ -114,13 +114,14 @@ TestTimeoutCalculationBulkVsPeriodic()
 	cap.u1_dev_exit_lat = 10;
 	cap.u2_dev_exit_lat = 512;
 
-	// Bulk-only device (e.g., Apple SD Card Reader): both U1 and U2 enabled.
+	// Bulk-only device (e.g., Apple SD Card Reader / USB 3.0 storage):
+	// U1 stays disabled to avoid active-I/O thrashing; host-initiated U2 is
+	// enabled with at least the 16.4 ms floor (64 * 256 us).
 	usb3_lpm_timeouts timeouts;
 	usb3_compute_lpm_timeouts(&cap, false, &timeouts);
-	CHECK_TRUE(timeouts.u1_timeout >= 1
-		&& timeouts.u1_timeout <= USB3_U1_TIMEOUT_MAX);
-	CHECK_TRUE(timeouts.u2_timeout >= 1
-		&& timeouts.u2_timeout <= USB3_U2_TIMEOUT_MAX);
+	CHECK_EQ(timeouts.u1_timeout, 0);
+	CHECK_EQ(timeouts.u2_timeout, USB3_U2_MIN_TIMEOUT_UNITS);
+	CHECK_TRUE(timeouts.u2_timeout <= USB3_U2_TIMEOUT_MAX);
 
 	// Periodic (isochronous or interrupt) device: both U1 and U2 disabled.
 	usb3_compute_lpm_timeouts(&cap, true, &timeouts);
@@ -172,6 +173,24 @@ TestPortPmscBitHelpers()
 }
 
 
+static void
+TestPortScAllowsLpm()
+{
+	// Enabled port (CCS | PED | PP) allows LPM programming.
+	uint32_t enabled = 0x00000203U;
+	CHECK_TRUE(xhci_portsc_allows_lpm(enabled));
+
+	// Regression test: masking with ~PS_CLEAR (0x80FF00F7) strips PS_PED,
+	// which must not be passed to xhci_portsc_allows_lpm().
+	const uint32_t kPsClear = 0x80FF00F7U;
+	CHECK_TRUE(!xhci_portsc_allows_lpm(enabled & ~kPsClear));
+
+	// Port under reset (PR set) or disabled (PED clear) must be rejected.
+	CHECK_TRUE(!xhci_portsc_allows_lpm(enabled | XHCI_PORTSC_PR));
+	CHECK_TRUE(!xhci_portsc_allows_lpm(enabled & ~XHCI_PORTSC_PED));
+}
+
+
 int
 main()
 {
@@ -180,6 +199,7 @@ main()
 	TestTimeoutCalculationBulkVsPeriodic();
 	TestBuildSetSelData();
 	TestPortPmscBitHelpers();
+	TestPortScAllowsLpm();
 
 	if (sFailures != 0) {
 		fprintf(stderr, "Usb3LpmTest: %d failure(s)\n", sFailures);

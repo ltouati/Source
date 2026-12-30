@@ -824,9 +824,6 @@ Device::_DisableLinkPowerManagementLocked(Hub* parentHub)
 		return;
 	}
 
-	ClearFeature(USB_FEATURE_U1_ENABLE);
-	ClearFeature(USB_FEATURE_U2_ENABLE);
-
 	status_t u1Status = parentHub->DefaultPipe()->SendRequest(
 		USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
 		USB_REQUEST_SET_FEATURE, PORT_U1_TIMEOUT, fHubPort, 0, NULL, 0, NULL);
@@ -943,13 +940,18 @@ Device::_ConfigureLinkPowerManagement(bool enable)
 	if (!fAvailable || fCurrentConfiguration != config)
 		return;
 
-	// USB 3.2 §9.4.12: send SET_SEL before enabling device-initiated U1/U2.
+	// USB 3.2 §9.4.12: send SET_SEL before enabling host-initiated LPM so the
+	// device knows the system exit latencies. Keep device-initiated
+	// U1_ENABLE/U2_ENABLE disabled so the host port inactivity timeout governs
+	// link entry without the device dropping the link mid-transfer.
 	uint8 selData[6];
 	usb3_build_set_sel_data(&cap, selData);
-	bool selSent = fDefaultPipe->SendRequest(
-		USB_REQTYPE_DEVICE_OUT | USB_REQTYPE_STANDARD,
-		USB_REQUEST_SET_SEL, 0, 0, sizeof(selData), selData, sizeof(selData),
-		NULL) == B_OK;
+	if (fDefaultPipe->SendRequest(
+			USB_REQTYPE_DEVICE_OUT | USB_REQTYPE_STANDARD,
+			USB_REQUEST_SET_SEL, 0, 0, sizeof(selData), selData,
+			sizeof(selData), NULL) != B_OK) {
+		return;
+	}
 
 	bool u1Applied = false;
 	if (timeouts.u1_timeout > 0
@@ -959,8 +961,6 @@ Device::_ConfigureLinkPowerManagement(bool enable)
 			((uint16)timeouts.u1_timeout << 8) | fHubPort, 0, NULL, 0, NULL)
 		== B_OK) {
 		u1Applied = true;
-		if (selSent)
-			SetFeature(USB_FEATURE_U1_ENABLE);
 	}
 
 	bool u2Applied = false;
@@ -971,8 +971,6 @@ Device::_ConfigureLinkPowerManagement(bool enable)
 			((uint16)timeouts.u2_timeout << 8) | fHubPort, 0, NULL, 0, NULL)
 		== B_OK) {
 		u2Applied = true;
-		if (selSent)
-			SetFeature(USB_FEATURE_U2_ENABLE);
 	}
 
 	fLpmEnabled = u1Applied || u2Applied;

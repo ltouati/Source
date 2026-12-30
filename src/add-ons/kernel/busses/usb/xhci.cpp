@@ -3038,8 +3038,13 @@ XHCI::SetPortFeature(uint8 index, uint16 feature, uint8 value)
 
 	case PORT_U1_TIMEOUT:
 	case PORT_U2_TIMEOUT: {
+		// Re-read raw PORTSC: portStatus above masked out PS_CLEAR, which
+		// includes PS_PED so write-backs do not accidentally disable the port.
+		STATIC_ASSERT(PS_PED == XHCI_PORTSC_PED);
+		STATIC_ASSERT(PS_PR == XHCI_PORTSC_PR);
+		uint32 rawPortStatus = ReadOpReg(portRegister);
 		if (index >= XHCI_MAX_PORTS || fPortSpeeds[index] < USB_SPEED_SUPERSPEED
-			|| (portStatus & PS_PED) == 0 || (portStatus & PS_PR) != 0) {
+			|| !xhci_portsc_allows_lpm(rawPortStatus)) {
 			return B_BAD_VALUE;
 		}
 		if (feature == PORT_U1_TIMEOUT && value > USB3_U1_TIMEOUT_MAX
