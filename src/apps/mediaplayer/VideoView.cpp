@@ -177,7 +177,7 @@ VideoView::Draw(BRect updateRect)
 
 	if (fHasSubtitle)
 		_DrawSubtitle();
-	else
+	else if (!fSubtitleFrame.IsValid() || updateRect.Contains(fSubtitleFrame))
 		fSubtitleChanged = false;
 }
 

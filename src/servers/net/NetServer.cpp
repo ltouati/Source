@@ -213,7 +213,7 @@ get_80211(const char* name, int32 type, void* data, int32 length)
 }
 
 
-static bool
+bool
 wifi_scan_pending(const char* name)
 {
 	FileDescriptorCloser socket(::socket(AF_INET, SOCK_DGRAM, 0));
@@ -520,11 +520,11 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgJoinNetwork:
 		{
 			const char* device = message->GetString("device", NULL);
-			if (device != NULL && device[0] != '\0')
-				fHintedDevices.erase(device);
-
 			status_t status = _JoinNetwork(*message);
 			if (status == B_OK) {
+				if (device != NULL && device[0] != '\0')
+					fHintedDevices.erase(device);
+
 				// remembered once DHCP configured the interface
 				fPendingJoins[message->GetString("device", "")] = *message;
 

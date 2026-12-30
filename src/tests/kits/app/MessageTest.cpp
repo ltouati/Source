@@ -5,6 +5,8 @@
 
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <Looper.h>
 #include <MessageQueue.h>
@@ -13,6 +15,7 @@
 #include <Node.h>
 
 #include <MessagePrivate.h>
+#include <TokenSpace.h>
 
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
@@ -131,8 +134,12 @@ class MessageTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(NodeRef_AddAndReplace_StoreOnlyTheRef);
 	CPPUNIT_TEST(Constructor_WithWhat_WhatIsCorrect);
 	CPPUNIT_TEST(Constructor_Copy_Matches);
+	CPPUNIT_TEST(Unflatten_ByArea_SenderCannotChangeIt);
 	CPPUNIT_TEST(Destructor_WithReply_ReceivedReply);
 	CPPUNIT_TEST(Destructor_NoReply_ReceivedNoReply);
+	CPPUNIT_TEST(Destructor_ReplyPortFull_DoesNotBlock);
+	CPPUNIT_TEST(Destructor_KMessageReplyPortFull_DoesNotBlock);
+	CPPUNIT_TEST(SendReply_KMessageReplyFails_PortNotGivenToKernel);
 	CPPUNIT_TEST(EasyFind_OnEmpty_ReturnsDefaults);
 	CPPUNIT_TEST(Assignment_Typical_WhatMatches);
 	CPPUNIT_TEST(SendReply_ReplyPortFull_DoesNotBlock);
@@ -223,6 +230,59 @@ public:
 		_CheckNullConstruction(msg2);
 	}
 
+	/**
+		Unflatten(BDataIO*) of a message passed in an area
+		@case			the sender keeps a writable clone of the area and
+						writes to it after the message was received
+		@results		the received message doesn't change, and the
+						received area is deleted
+	 */
+	void Unflatten_ByArea_SenderCannotChangeIt()
+	{
+		BMessage source('area');
+		CPPUNIT_ASSERT_EQUAL(B_OK, source.AddString("name", "original"));
+		ssize_t flatSize = source.FlattenedSize();
+		char* flat = (char*)malloc(flatSize);
+		CPPUNIT_ASSERT(flat != NULL);
+		CPPUNIT_ASSERT_EQUAL(B_OK, source.Flatten(flat, flatSize));
+
+		// Do what BMessage::_SendMessage() does for a large message, and
+		// what a hostile sender would add: keep a clone of the area.
+		BMessage::message_header header;
+		memcpy(&header, flat, sizeof(header));
+		size_t bodySize = flatSize - sizeof(header);
+		size_t areaSize = (bodySize + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
+		void* address = NULL;
+		area_id area = create_area("BMessage data", &address, B_ANY_ADDRESS,
+			areaSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+		CPPUNIT_ASSERT(area >= 0);
+		memcpy(address, flat + sizeof(header), bodySize);
+		free(flat);
+
+		void* cloneAddress = NULL;
+		area_id clone = clone_area("BMessage data clone", &cloneAddress,
+			B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, area);
+		CPPUNIT_ASSERT(clone >= 0);
+
+		header.flags |= MESSAGE_FLAG_PASS_BY_AREA;
+		header.message_area = area;
+
+		BMessage message;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.Unflatten((const char*)&header));
+		CPPUNIT_ASSERT_EQUAL(std::string("original"),
+			std::string(message.GetString("name", "")));
+		area_info info;
+		CPPUNIT_ASSERT(get_area_info(area, &info) != B_OK);
+
+		char* string = (char*)memmem(cloneAddress, bodySize, "original", 8);
+		CPPUNIT_ASSERT(string != NULL);
+		memcpy(string, "changed", 8);
+		CPPUNIT_ASSERT_EQUAL(std::string("original"),
+			std::string(message.GetString("name", "")));
+
+		delete_area(clone);
+	}
+
 	void Destructor_WithReply_ReceivedReply()
 	{
 		BLooper* looper1 = new Looper1("looper1");
@@ -250,6 +310,107 @@ public:
 
 		looper1->Lock();
 		looper1->Quit();
+	}
+
+	static status_t _DeleteMessage(void* message)
+	{
+		delete (BMessage*)message;
+		return B_OK;
+	}
+
+	/**
+		~BMessage
+		@case			the sender waits for a reply, but its reply port is
+						full and nobody reads it
+		@results		deleting the message doesn't wait for the port
+	 */
+	void Destructor_ReplyPortFull_DoesNotBlock()
+	{
+		_CheckReplyPortFull(0);
+	}
+
+	void Destructor_KMessageReplyPortFull_DoesNotBlock()
+	{
+		// the reply goes out as a KMessage, which has its own send path
+		_CheckReplyPortFull(MESSAGE_FLAG_REPLY_AS_KMESSAGE);
+	}
+
+	void _CheckReplyPortFull(uint32 extraFlags)
+	{
+		port_id port = create_port(1, "full reply port");
+		CPPUNIT_ASSERT(port >= 0);
+		CPPUNIT_ASSERT_EQUAL(B_OK, write_port(port, 0, NULL, 0));
+
+		// what any team can send: a message that asks for a reply on a
+		// port it picked
+		BMessage source('test');
+		BMessage::message_header header;
+		CPPUNIT_ASSERT_EQUAL((ssize_t)sizeof(header), source.FlattenedSize());
+		CPPUNIT_ASSERT_EQUAL(B_OK, source.Flatten((char*)&header,
+			sizeof(header)));
+		header.flags |= MESSAGE_FLAG_REPLY_REQUIRED
+			| MESSAGE_FLAG_WAS_DELIVERED | extraFlags;
+		header.reply_port = port;
+		thread_info threadInfo;
+		get_thread_info(find_thread(NULL), &threadInfo);
+		header.reply_team = threadInfo.team;
+		header.reply_target = B_NULL_TOKEN;
+
+		BMessage* message = new BMessage;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message->Unflatten((const char*)&header));
+		CPPUNIT_ASSERT(message->IsSourceWaiting());
+
+		thread_id thread = spawn_thread(_DeleteMessage, "delete message",
+			B_NORMAL_PRIORITY, message);
+		CPPUNIT_ASSERT(thread >= 0);
+		resume_thread(thread);
+		status_t result;
+		status_t status = wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT,
+			2000000, &result);
+		if (status == B_TIMED_OUT) {
+			// let it go
+			delete_port(port);
+			wait_for_thread(thread, &result);
+		} else
+			delete_port(port);
+		CPPUNIT_ASSERT_EQUAL(B_OK, status);
+	}
+
+	/**
+		SendReply()
+		@case			a message that came as a KMessage, whose reply team
+						is B_SYSTEM_TEAM, can't be answered: the reply port
+						is full
+		@results		the reply port isn't given to the kernel team
+	 */
+	void SendReply_KMessageReplyFails_PortNotGivenToKernel()
+	{
+		port_id port = create_port(1, "full reply port");
+		CPPUNIT_ASSERT(port >= 0);
+		CPPUNIT_ASSERT_EQUAL(B_OK, write_port(port, 0, NULL, 0));
+
+		BMessage source('test');
+		BMessage::message_header header;
+		CPPUNIT_ASSERT_EQUAL(B_OK, source.Flatten((char*)&header,
+			sizeof(header)));
+		header.flags |= MESSAGE_FLAG_REPLY_REQUIRED
+			| MESSAGE_FLAG_WAS_DELIVERED | MESSAGE_FLAG_REPLY_AS_KMESSAGE;
+		header.reply_port = port;
+		header.reply_team = B_SYSTEM_TEAM;
+		header.reply_target = B_NULL_TOKEN;
+
+		BMessage message;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.Unflatten((const char*)&header));
+		BMessage reply(B_NO_REPLY);
+		status_t status = message.SendReply(&reply, BMessenger(), 0);
+
+		port_info info;
+		CPPUNIT_ASSERT_EQUAL(B_OK, get_port_info(port, &info));
+		delete_port(port);
+		CPPUNIT_ASSERT_EQUAL(B_WOULD_BLOCK, status);
+		thread_info threadInfo;
+		get_thread_info(find_thread(NULL), &threadInfo);
+		CPPUNIT_ASSERT_EQUAL(threadInfo.team, info.team);
 	}
 
 	void EasyFind_OnEmpty_ReturnsDefaults()

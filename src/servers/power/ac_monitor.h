@@ -13,7 +13,10 @@
 
 
 class BatteryMonitor;
+<<<<<<< HEAD
 class LidMonitor;
+=======
+>>>>>>> renku/main
 
 
 class ACMonitor : public PowerMonitor {

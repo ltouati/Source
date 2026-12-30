@@ -38,6 +38,8 @@ ACMonitor::ACMonitor(BatteryMonitor* batteryMonitor, LidMonitor* lidMonitor)
 		if (bytesRead == (ssize_t)sizeof(status)) {
 			fACOnline = status != 0;
 			fHasStatus = true;
+			if (fBatteryMonitor != NULL)
+				fBatteryMonitor->SetACOnline(fACOnline);
 			ApplySchedulerMode();
 		}
 	}
@@ -90,6 +92,8 @@ ACMonitor::HandleEvent(int fd)
 	fHasStatus = true;
 	ApplySchedulerMode();
 
-	if (fBatteryMonitor != NULL)
+	if (fBatteryMonitor != NULL) {
+		fBatteryMonitor->SetACOnline(fACOnline);
 		fBatteryMonitor->TriggerCheck();
+	}
 }

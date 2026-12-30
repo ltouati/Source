@@ -14,6 +14,8 @@ SimpleTest udp_disconnect_test : udp_disconnect_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_echo : udp_echo.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_server : udp_server.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest udp_sendmsg_size_test : udp_sendmsg_size_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_sendto_any_test : udp_sendto_any_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
@@ -28,6 +30,9 @@ SimpleTest ipv46_client : ipv46_client.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest getpeername : getpeername.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest send_copy_error_test : send_copy_error_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest empty_iovec_test : empty_iovec_test.cpp : $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest tunnel_nonblock_test : tunnel_nonblock_test.cpp
+	: be $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) ;
 
 SimpleTest if_nameindex : if_nameindex.c : $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs getifaddrs_device_count_test.c

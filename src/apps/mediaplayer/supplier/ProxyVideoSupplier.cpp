@@ -70,7 +70,10 @@ ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 		// brief startup/seek hitches converge instead of stalling until the
 		// next keyframe.
 		const int64 kSoftwareCatchUpFrames = 5;
-		const int64 kMaxCatchUpFrames = (overlayInfo != NULL) ? 12
+		bool allowZeroCopyCatchUp = overlayInfo != NULL
+			&& (overlayInfo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY) != 0;
+		const int64 kMaxCatchUpFrames = allowZeroCopyCatchUp ? 12
 			: kSoftwareCatchUpFrames;
 		if (!forceGeneration && startFrame - frame > kMaxCatchUpFrames)
 			return B_TIMED_OUT;

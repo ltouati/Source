@@ -3230,10 +3230,11 @@ ieee80211_ioctl_set80211(struct ieee80211vap *vap, u_long cmd, struct ieee80211r
 				}
 			}
 		}
-		vap->iv_scan_hint_freq = valid_freq;
+		error = EAGAIN;
 		if (vap->iv_state == IEEE80211_S_INIT &&
 		    (vap->iv_flags_ext & IEEE80211_FEXT_SCANREQ) == 0 &&
 		    hint.i_ssid_len > 0) {
+			vap->iv_scan_hint_freq = valid_freq;
 			vap->iv_scanreq_flags = IEEE80211_SCAN_ACTIVE |
 			    IEEE80211_SCAN_ONCE | IEEE80211_SCAN_NOJOIN |
 			    IEEE80211_SCAN_PICK1ST;
@@ -3250,6 +3251,7 @@ ieee80211_ioctl_set80211(struct ieee80211vap *vap, u_long cmd, struct ieee80211r
 			    IEEE80211_SCAN_HINT_ONCE |
 			    (vap->iv_des_nssid > 0
 			        ? IEEE80211_SCAN_HINT_NOJOIN : 0);
+			error = 0;
 		} else if ((ic->ic_flags & IEEE80211_F_SCAN) != 0 &&
 		    (ss = ic->ic_scan) != NULL && ss->ss_vap == vap &&
 		    (ss->ss_flags & (IEEE80211_SCAN_BGSCAN |
@@ -3261,6 +3263,7 @@ ieee80211_ioctl_set80211(struct ieee80211vap *vap, u_long cmd, struct ieee80211r
 			    (IEEE80211_SCAN_HINT_NOJOIN |
 			    IEEE80211_SCAN_HINT_ONCE));
 
+			vap->iv_scan_hint_freq = valid_freq;
 			/* what to take back if the hinted SSID is not there */
 			if ((vap->iv_scan_hint_flags &
 			    IEEE80211_SCAN_HINT_ACTIVE) == 0 &&
@@ -3296,9 +3299,9 @@ ieee80211_ioctl_set80211(struct ieee80211vap *vap, u_long cmd, struct ieee80211r
 			wmb();
 			ss->ss_flags |= IEEE80211_SCAN_PICK1ST |
 			    IEEE80211_SCAN_NOJOIN;
+			error = 0;
 		}
 		IEEE80211_UNLOCK(ic);
-		error = 0;
 		break;
 	}
 #endif

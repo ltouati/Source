@@ -77,6 +77,8 @@ PowerManagementDaemon::PowerManagementDaemon()
 		delete acMonitor;
 	}
 
+	fBatteryMonitor->Start();
+
 	fEventThread = spawn_thread(_EventLooper, "_power_daemon_event_loop_",
 		B_NORMAL_PRIORITY, this);
 	if (fEventThread < B_OK)

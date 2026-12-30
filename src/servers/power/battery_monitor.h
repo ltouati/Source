@@ -16,6 +16,8 @@ public:
 								BatteryMonitor();
 								~BatteryMonitor();
 
+			void				Start();
+			void				SetACOnline(bool online);
 			void				TriggerCheck();
 
 	static	bool				SendNotification(BatteryAlertLevel level,
@@ -31,6 +33,7 @@ private:
 			thread_id			fThread;
 			sem_id				fWakeSem;
 			int32				fQuit;
+			int32				fACStatus;
 			bool				fBeepEventsRegistered;
 			BatteryAlertTracker	fTracker;
 };
