@@ -413,7 +413,7 @@ Compositor::_Run()
 			fDesktop->UnlockSingleWindow();
 		}
 		if (present_should_wait_for_retrace(present.CountRects() > 0,
-				pendingOverlays.dirty || pendingOverlays.count > 0)) {
+				pendingOverlays.dirty)) {
 			// Taken from when the build was due, not from when it started: a
 			// late wake from the snooze counts, and the next build starts that
 			// much earlier.
