@@ -94,10 +94,10 @@ void *vtd_pool_alloc_page(void *ctx, uint64_t *out_pa);
 void *vtd_pool_pa_to_va(void *ctx, uint64_t pa);
 void vtd_pool_free_page(void *ctx, void *va, uint64_t pa);
 void vtd_pool_clflush(void *ctx, void *va, size_t len);
-int vtd_invalidate_context_cache(struct vtd_unit *u, uint64_t gran, uint16_t did, uint16_t sid);
-int vtd_invalidate_iotlb(struct vtd_unit *u, uint64_t gran, uint16_t did);
+int vtd_invalidate_context_cache(struct vtd_unit *u, uint64_t command);
+int vtd_invalidate_iotlb(struct vtd_unit *u, uint64_t command);
 int vtd_ensure_bus_context_table(struct vtd_unit *u, uint8_t bus);
-void vtd_log_unit_faults(struct vtd_unit *u, uint32_t unit_idx);
-int vtd_enable_unit_translation(struct vtd_unit *u, uint32_t unit_idx);
+void vtd_log_unit_faults(struct vtd_unit *u);
+int vtd_enable_unit_translation(struct vtd_unit *u, bool dedicated_single_device);
 
 #endif /* _NVMM_VTD_PRIV_H_ */
