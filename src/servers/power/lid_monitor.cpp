@@ -43,15 +43,22 @@ static const bigtime_t kGUIInitLockTimeout = 500000;
 /*!	Switches the screen on or off. The daemon starts without a connection to
 	the app_server, which may not run yet then: it connects the first time.
 */
-static void
-set_screen_power(bool on)
+bool
+power_ensure_gui_context()
 {
 	BServer* server = dynamic_cast<BServer*>(be_app);
 	if (server == NULL || be_app->LockWithTimeout(kGUIInitLockTimeout) != B_OK)
-		return;
+		return false;
 	status_t guiStatus = server->InitGUIContext();
 	be_app->Unlock();
-	if (guiStatus != B_OK)
+	return guiStatus == B_OK;
+}
+
+
+void
+power_set_screen_power(bool on)
+{
+	if (!power_ensure_gui_context())
 		return;
 
 	BPrivate::AppServerLink link;
@@ -67,11 +74,75 @@ set_screen_power(bool on)
 }
 
 
+void
+power_disable_wireless(BStringList& interfacesDown)
+{
+	interfacesDown.MakeEmpty();
+	BMessenger networkServer(kNetServerSignature);
+	BNetworkRoster& roster = BNetworkRoster::Default();
+	BNetworkInterface interface;
+	uint32 cookie = 0;
+	while (roster.GetNextInterface(&cookie, interface) == B_OK) {
+		int32 flags = interface.Flags();
+		if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0)
+			continue;
+		BNetworkDevice device(interface.Name());
+		if (!device.IsWireless())
+			continue;
+
+		// Ask net_server asynchronously so a busy net_server cannot block
+		// _power_daemon_event_loop_ (which also serves the power button).
+		status_t status = B_ERROR;
+		if (networkServer.IsValid()) {
+			BMessage disable(kMsgDisableInterface);
+			if (disable.AddString("device", interface.Name()) == B_OK) {
+				status = networkServer.SendMessage(&disable,
+					(BHandler*)NULL, kNetServerSendTimeout);
+			}
+		}
+		if (status != B_OK) {
+			status = interface.SetFlags(flags
+				& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING));
+		}
+		if (status == B_OK)
+			interfacesDown.Add(interface.Name());
+	}
+}
+
+
+void
+power_restore_wireless(BStringList& interfacesDown)
+{
+	// the network server joins the known networks again, and asks for an
+	// address, as at boot
+	BMessenger networkServer(kNetServerSignature);
+	for (int32 i = 0; i < interfacesDown.CountStrings(); i++) {
+		const char* name = interfacesDown.StringAt(i).String();
+		status_t status = B_ERROR;
+		if (networkServer.IsValid()) {
+			BMessage configure(kMsgConfigureInterface);
+			BMessage address;
+			if (configure.AddString("device", name) == B_OK
+				&& address.AddInt32("family", AF_INET) == B_OK
+				&& address.AddBool("auto_config", true) == B_OK
+				&& configure.AddMessage("address", &address) == B_OK) {
+				status = networkServer.SendMessage(&configure, (BHandler*)NULL,
+					kNetServerSendTimeout);
+			}
+		}
+		if (status != B_OK) {
+			BNetworkInterface interface(name);
+			interface.SetFlags(interface.Flags() | IFF_UP);
+		}
+	}
+	interfacesDown.MakeEmpty();
+}
+
+
 static bool
 set_internal_panel_power(bool on)
 {
-	BServer* server = dynamic_cast<BServer*>(be_app);
-	if (server == NULL || server->InitGUIContext() != B_OK)
+	if (!power_ensure_gui_context())
 		return false;
 
 	BPrivate::AppServerLink link;
@@ -93,10 +164,15 @@ LidMonitor::LidMonitor()
 	fClamshell(false),
 	fLowPower(true),
 	fDisableWifi(false),
+	fSleepOnLidClose(true),
+	fEnteredSleep(false),
+	fSleepMode(kSleepModeAuto),
 	fSchedulerMode(-1),
 	fACMonitor(NULL),
 	fClosedHasAC(false),
-	fClosedACOnline(false)
+	fClosedACOnline(false),
+	fSleepCallback(NULL),
+	fSleepCookie(NULL)
 {
 	DIR* dir = opendir(kPowerDevices);
 	if (dir != NULL) {
@@ -119,6 +195,14 @@ LidMonitor::LidMonitor()
 
 
 void
+LidMonitor::SetSleepCallback(LidSleepRequestFunc callback, void* cookie)
+{
+	fSleepCallback = callback;
+	fSleepCookie = cookie;
+}
+
+
+void
 LidMonitor::_LoadSettings()
 {
 	// "lid_closed_low_power false" in ~/config/settings/power_daemon keeps
@@ -126,8 +210,12 @@ LidMonitor::_LoadSettings()
 	// "lid_closed_disable_wifi true" takes down wireless interfaces while the
 	// lid is closed; the default (false) keeps Wi-Fi associated for instant
 	// wake when the lid reopens.
+	// "lid_closed_sleep false" skips kernel sleep and only dims/saves power.
+	// "sleep_mode auto|s3|s2idle" selects the sleep strategy (default: auto).
 	fLowPower = true;
 	fDisableWifi = false;
+	fSleepOnLidClose = true;
+	fSleepMode = kSleepModeAuto;
 
 	BPath path;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
@@ -138,6 +226,18 @@ LidMonitor::_LoadSettings()
 				"lid_closed_low_power", true, true);
 			fDisableWifi = get_driver_boolean_parameter(settings,
 				"lid_closed_disable_wifi", false, true);
+			fSleepOnLidClose = get_driver_boolean_parameter(settings,
+				"lid_closed_sleep", true, true);
+			const char* modeStr = get_driver_parameter(settings, "sleep_mode",
+				"auto", "auto");
+			SleepMode parsed = kSleepModeAuto;
+			if (power_try_parse_sleep_mode(modeStr, &parsed)) {
+				fSleepMode = parsed;
+			} else {
+				syslog(LOG_WARNING, "power_daemon: invalid sleep_mode '%s', "
+					"using 'auto'\n", modeStr);
+				fSleepMode = kSleepModeAuto;
+			}
 			unload_driver_settings(settings);
 		}
 	}
@@ -196,7 +296,19 @@ LidMonitor::_LidClosed()
 	}
 
 	fClamshell = false;
-	set_screen_power(false);
+	fEnteredSleep = false;
+	if (fSleepOnLidClose && fSleepCallback != NULL) {
+		syslog(LOG_INFO, "power_daemon: lid closed: requesting %s sleep\n",
+			power_sleep_mode_name(fSleepMode));
+		if (fSleepCallback(fSleepCookie, fSleepMode)) {
+			fEnteredSleep = true;
+			return;
+		}
+		syslog(LOG_WARNING, "power_daemon: async sleep rejected, falling back "
+			"to screen-off low-power mode\n");
+	}
+
+	power_set_screen_power(false);
 
 	fSchedulerMode = get_scheduler_mode();
 	fClosedHasAC = fACMonitor != NULL && fACMonitor->HasStatus();
@@ -204,37 +316,8 @@ LidMonitor::_LidClosed()
 	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 
 	fInterfacesDown.MakeEmpty();
-	if (fDisableWifi) {
-		BMessenger networkServer(kNetServerSignature);
-		BNetworkRoster& roster = BNetworkRoster::Default();
-		BNetworkInterface interface;
-		uint32 cookie = 0;
-		while (roster.GetNextInterface(&cookie, interface) == B_OK) {
-			int32 flags = interface.Flags();
-			if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0)
-				continue;
-			BNetworkDevice device(interface.Name());
-			if (!device.IsWireless())
-				continue;
-
-			// Ask net_server asynchronously so a busy net_server cannot block
-			// _power_daemon_event_loop_ (which also serves the power button).
-			status_t status = B_ERROR;
-			if (networkServer.IsValid()) {
-				BMessage disable(kMsgDisableInterface);
-				if (disable.AddString("device", interface.Name()) == B_OK) {
-					status = networkServer.SendMessage(&disable,
-						(BHandler*)NULL, kNetServerSendTimeout);
-				}
-			}
-			if (status != B_OK) {
-				status = interface.SetFlags(flags
-					& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING));
-			}
-			if (status == B_OK)
-				fInterfacesDown.Add(interface.Name());
-		}
-	}
+	if (fDisableWifi)
+		power_disable_wireless(fInterfacesDown);
 
 	syslog(LOG_INFO, "power_daemon: lid closed: screen off, power saving, "
 		"%" B_PRId32 " wireless interfaces down\n",
@@ -248,7 +331,12 @@ LidMonitor::_LidOpened()
 	if (fClamshell) {
 		fClamshell = false;
 		set_internal_panel_power(true);
-		set_screen_power(true);
+		power_set_screen_power(true);
+		return;
+	}
+
+	if (fEnteredSleep) {
+		fEnteredSleep = false;
 		return;
 	}
 
@@ -265,30 +353,8 @@ LidMonitor::_LidOpened()
 	if (targetMode >= 0 && get_scheduler_mode() != targetMode)
 		set_scheduler_mode(targetMode);
 
-	// the network server joins the known networks again, and asks for an
-	// address, as at boot
-	BMessenger networkServer(kNetServerSignature);
-	for (int32 i = 0; i < fInterfacesDown.CountStrings(); i++) {
-		const char* name = fInterfacesDown.StringAt(i).String();
-		status_t status = B_ERROR;
-		if (networkServer.IsValid()) {
-			BMessage configure(kMsgConfigureInterface);
-			BMessage address;
-			if (configure.AddString("device", name) == B_OK
-				&& address.AddInt32("family", AF_INET) == B_OK
-				&& address.AddBool("auto_config", true) == B_OK
-				&& configure.AddMessage("address", &address) == B_OK) {
-				status = networkServer.SendMessage(&configure, (BHandler*)NULL,
-					kNetServerSendTimeout);
-			}
-		}
-		if (status != B_OK) {
-			BNetworkInterface interface(name);
-			interface.SetFlags(interface.Flags() | IFF_UP);
-		}
-	}
-	fInterfacesDown.MakeEmpty();
+	power_restore_wireless(fInterfacesDown);
 
 	// last, as it waits for the app_server
-	set_screen_power(true);
+	power_set_screen_power(true);
 }

@@ -78,4 +78,33 @@ struct system_suspend_info {
 };
 
 
+// power_daemon authenticated sleep orchestration port IPC
+#define POWER_DAEMON_SIGNATURE				"application/x-vnd.Haiku-powermanagement"
+#define POWER_DAEMON_SLEEP_PORT_NAME		"power_daemon_sleep"
+#define POWER_DAEMON_MSG_SLEEP				'pSLP'
+#define POWER_DAEMON_MSG_SLEEP_REPLY		'pSLR'
+#define POWER_DAEMON_MAX_SLEEP_TIMEOUT_MS	(24U * 3600U * 1000U)
+
+enum {
+	POWER_SLEEP_MODE_AUTO	= 0,
+	POWER_SLEEP_MODE_S3		= 1,
+	POWER_SLEEP_MODE_S2IDLE	= 2
+};
+
+struct power_daemon_sleep_request {
+	port_id	reply_port;
+	uint32	mode;
+	uint32	timeout_ms;
+};
+
+struct power_daemon_sleep_reply {
+	status_t	status;
+	uint32		effective_mode;
+	uint8		used_s3;
+	uint8		fallback_s2idle;
+	uint8		progress_shown;
+	uint8		reserved;
+};
+
+
 #endif	/* _SYSTEM_SYSTEM_SUSPEND_DEFS_H */

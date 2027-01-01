@@ -13,6 +13,16 @@
 #include <StringList.h>
 
 #include "power_monitor.h"
+#include "sleep_policy.h"
+
+
+typedef bool (*LidSleepRequestFunc)(void* cookie, SleepMode mode);
+
+
+bool	power_ensure_gui_context();
+void	power_set_screen_power(bool on);
+void	power_disable_wireless(BStringList& interfacesDown);
+void	power_restore_wireless(BStringList& interfacesDown);
 
 
 class ACMonitor;
@@ -33,6 +43,8 @@ public:
 										&& !fClamshell; }
 			void				SetACMonitor(ACMonitor* acMonitor)
 									{ fACMonitor = acMonitor; }
+			void				SetSleepCallback(LidSleepRequestFunc callback,
+									void* cookie);
 private:
 			void				_LoadSettings();
 			void				_LidClosed();
@@ -45,6 +57,11 @@ private:
 				// what the settings ask for when the lid closes
 			bool				fDisableWifi;
 				// whether to disconnect and down Wi-Fi while lid is closed
+			bool				fSleepOnLidClose;
+				// whether closing the lid enters S3 (with s2idle fallback)
+			bool				fEnteredSleep;
+				// whether the last lid close was handed to async sleep
+			SleepMode			fSleepMode;
 			int32				fSchedulerMode;
 				// before the lid closed
 			BStringList			fInterfacesDown;
@@ -52,6 +69,8 @@ private:
 			ACMonitor*			fACMonitor;
 			bool				fClosedHasAC;
 			bool				fClosedACOnline;
+			LidSleepRequestFunc	fSleepCallback;
+			void*				fSleepCookie;
 };
 
 
