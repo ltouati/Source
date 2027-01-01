@@ -21,6 +21,7 @@
 #ifndef B_OK
 #define B_OK 0
 #define B_ERROR (-2147483647 - 1)
+#define B_BUSY (-2147483647 + 0x7000 + 14)
 #define B_BAD_VALUE (-2147483647 + 0x7000 + 5)
 #define B_NOT_SUPPORTED (-2147483647 + 0x7000 + 15)
 #define B_TIMED_OUT (-2147483647 + 0x7000 + 9)
@@ -146,7 +147,7 @@ power_should_fallback_to_s2idle(SleepMode mode, status_t s3Status)
 	if (mode != kSleepModeAuto)
 		return false;
 	return s3Status == B_NOT_SUPPORTED || s3Status == B_ERROR
-		|| s3Status == B_TIMED_OUT;
+		|| s3Status == B_TIMED_OUT || s3Status == B_BUSY;
 }
 
 
@@ -176,6 +177,12 @@ power_execute_sleep_sequence(SleepMode mode, uint32 timeoutMs,
 	if (mode == kSleepModeS2Idle) {
 		result.status = ops->enter_s2idle != NULL
 			? ops->enter_s2idle(ops->context, timeoutMs) : B_NOT_SUPPORTED;
+	} else if (mode == kSleepModeAuto && gpuPaused) {
+		// Active VFIO GPU (gpu_microvm) retains display scanout through VT-d
+		// while the guest i915 driver is still live; use s2idle safely.
+		result.status = ops->enter_s2idle != NULL
+			? ops->enter_s2idle(ops->context, timeoutMs) : B_NOT_SUPPORTED;
+		result.fallback_s2idle = true;
 	} else {
 		status_t s3Status = ops->enter_s3 != NULL
 			? ops->enter_s3(ops->context, timeoutMs) : B_NOT_SUPPORTED;

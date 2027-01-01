@@ -197,6 +197,8 @@ test_should_fallback()
 		"auto + B_ERROR");
 	CHECK(power_should_fallback_to_s2idle(kSleepModeAuto, B_TIMED_OUT),
 		"auto + B_TIMED_OUT");
+	CHECK(power_should_fallback_to_s2idle(kSleepModeAuto, B_BUSY),
+		"auto + B_BUSY");
 	CHECK(!power_should_fallback_to_s2idle(kSleepModeAuto, B_OK),
 		"auto + B_OK");
 	CHECK(!power_should_fallback_to_s2idle(kSleepModeAuto, B_BAD_VALUE),
@@ -214,6 +216,7 @@ static void
 test_s3_happy_path_order()
 {
 	TraceLog log;
+	log.gpuPaused = false;
 	SleepCoordinatorOps ops = make_ops(&log);
 	SleepResult result = power_execute_sleep_sequence(kSleepModeAuto, 3000,
 		&ops);
@@ -224,6 +227,7 @@ test_s3_happy_path_order()
 	CHECK(result.progress_shown, "progress_shown true");
 	CHECK(log.lastTimeoutMs == 3000, "timeout passed through");
 	CHECK(!log.Has("enter_s2idle"), "enter_s2idle not called");
+	CHECK(!log.Has("resume_gpu"), "resume_gpu not called when not paused");
 
 	CHECK(log.IndexOf("suspend_display") < log.IndexOf("pause_gpu"),
 		"display before gpu pause");
@@ -231,10 +235,8 @@ test_s3_happy_path_order()
 		"gpu pause before wifi off");
 	CHECK(log.IndexOf("disable_wifi") < log.IndexOf("enter_s3"),
 		"wifi off before s3");
-	CHECK(log.IndexOf("enter_s3") < log.IndexOf("resume_gpu"),
-		"s3 before gpu resume");
-	CHECK(log.IndexOf("resume_gpu") < log.IndexOf("restore_display"),
-		"gpu resume before display on");
+	CHECK(log.IndexOf("enter_s3") < log.IndexOf("restore_display"),
+		"s3 before display on");
 	CHECK(log.IndexOf("restore_display") < log.IndexOf("show_progress"),
 		"display on before progress bar");
 	CHECK(log.IndexOf("show_progress") < log.IndexOf("restore_wifi"),
@@ -252,9 +254,35 @@ test_s3_happy_path_order()
 
 
 static void
+test_auto_vfio_gpu_uses_s2idle()
+{
+	TraceLog log;
+	log.gpuPaused = true;
+	SleepCoordinatorOps ops = make_ops(&log);
+	SleepResult result = power_execute_sleep_sequence(kSleepModeAuto, 5000,
+		&ops);
+
+	CHECK(result.status == B_OK, "vfio auto s2idle succeeds");
+	CHECK(!result.used_s3, "used_s3 false with active vfio gpu");
+	CHECK(result.fallback_s2idle, "fallback_s2idle true with active vfio gpu");
+	CHECK(result.progress_shown, "progress_shown true");
+	CHECK(!log.Has("enter_s3"), "enter_s3 skipped with active vfio gpu");
+	CHECK(log.Has("enter_s2idle"), "enter_s2idle entered");
+	CHECK(log.IndexOf("pause_gpu") < log.IndexOf("enter_s2idle"),
+		"gpu paused before s2idle");
+	CHECK(log.IndexOf("enter_s2idle") < log.IndexOf("resume_gpu"),
+		"s2idle before gpu resume");
+	CHECK(log.IndexOf("resume_gpu") < log.IndexOf("restore_display"),
+		"gpu resumed before display on");
+	CHECK(log.Has("hide_progress"), "progress hidden");
+}
+
+
+static void
 test_auto_fallback_variants()
 {
 	TraceLog log;
+	log.gpuPaused = false;
 	log.s3Result = B_NOT_SUPPORTED;
 	SleepCoordinatorOps ops = make_ops(&log);
 	SleepResult result = power_execute_sleep_sequence(kSleepModeAuto, 5000,
@@ -269,6 +297,7 @@ test_auto_fallback_variants()
 
 	// Non-fallback error must NOT fall back to s2idle.
 	TraceLog noFbLog;
+	noFbLog.gpuPaused = false;
 	noFbLog.s3Result = B_BAD_VALUE;
 	SleepCoordinatorOps noFbOps = make_ops(&noFbLog);
 	SleepResult noFbRes = power_execute_sleep_sequence(kSleepModeAuto, 0,
@@ -279,6 +308,7 @@ test_auto_fallback_variants()
 
 	// Both S3 and s2idle failing still unwinds cleanly.
 	TraceLog bothFailLog;
+	bothFailLog.gpuPaused = false;
 	bothFailLog.s3Result = B_NOT_SUPPORTED;
 	bothFailLog.s2idleResult = B_TIMED_OUT;
 	SleepCoordinatorOps bothFailOps = make_ops(&bothFailLog);
@@ -286,11 +316,21 @@ test_auto_fallback_variants()
 		1000, &bothFailOps);
 	CHECK(bothFailRes.status == B_TIMED_OUT, "propagates s2idle error");
 	CHECK(bothFailRes.fallback_s2idle, "fallback flagged");
-	CHECK(bothFailLog.Has("resume_gpu"), "unwinds gpu on double failure");
 	CHECK(bothFailLog.Has("hide_progress"), "unwinds progress on failure");
+
+	// B_BUSY from S3 (e.g., active NVMM VM) falls back cleanly in auto mode.
+	TraceLog busyLog;
+	busyLog.gpuPaused = false;
+	busyLog.s3Result = B_BUSY;
+	SleepCoordinatorOps busyOps = make_ops(&busyLog);
+	SleepResult busyRes = power_execute_sleep_sequence(kSleepModeAuto, 1000,
+		&busyOps);
+	CHECK(busyRes.status == B_OK && busyRes.fallback_s2idle,
+		"B_BUSY falls back to s2idle");
 
 	// Missing enter_s3 hook in auto mode falls back cleanly.
 	TraceLog nullS3Log;
+	nullS3Log.gpuPaused = false;
 	SleepCoordinatorOps nullS3Ops = make_ops(&nullS3Log);
 	nullS3Ops.enter_s3 = NULL;
 	SleepResult nullS3Res = power_execute_sleep_sequence(kSleepModeAuto, 1000,
@@ -435,6 +475,7 @@ main()
 	test_parse_sleep_mode();
 	test_should_fallback();
 	test_s3_happy_path_order();
+	test_auto_vfio_gpu_uses_s2idle();
 	test_auto_fallback_variants();
 	test_s3_only_failure_unwinds();
 	test_s2idle_direct_and_no_gpu_microvm();
@@ -446,6 +487,6 @@ main()
 		fprintf(stderr, "SleepPolicyTest: FAIL (%d failures)\n", sFailures);
 		return 1;
 	}
-	printf("SleepPolicyTest: PASS (9/9 suites)\n");
+	printf("SleepPolicyTest: PASS (10/10 suites)\n");
 	return 0;
 }
