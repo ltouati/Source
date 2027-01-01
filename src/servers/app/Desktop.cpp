@@ -3395,11 +3395,14 @@ Desktop::WindowAction(int32 windowToken, int32 action)
 
 	::ServerWindow* serverWindow;
 	Window* window;
-	if (BPrivate::gDefaultTokens.GetToken(windowToken,
-			B_SERVER_TOKEN, (void**)&serverWindow) != B_OK
-		|| (window = serverWindow->Window()) == NULL) {
-		UnlockAllWindows();
-		return;
+	{
+		PthreadMutexLocker tokenLocker(BPrivate::gDefaultTokens.GetLock());
+		if (BPrivate::gDefaultTokens.GetToken(windowToken,
+				B_SERVER_TOKEN, (void**)&serverWindow) != B_OK
+			|| (window = serverWindow->Window()) == NULL) {
+			UnlockAllWindows();
+			return;
+		}
 	}
 
 	if (action == B_BRING_TO_FRONT && !window->IsMinimized()) {
