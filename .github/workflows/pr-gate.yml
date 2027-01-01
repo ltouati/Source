@@ -180,8 +180,13 @@ jobs:
             cat >> build/jam/UserBuildConfig <<'EOF'
           TARGET_CCFLAGS_x86_64 += -ftrivial-auto-var-init=zero ;
           TARGET_C++FLAGS_x86_64 += -ftrivial-auto-var-init=zero ;
+          TARGET_KERNEL_CCFLAGS += -ftrivial-auto-var-init=zero ;
+          TARGET_KERNEL_C++FLAGS += -ftrivial-auto-var-init=zero ;
           TARGET_WARNING_CCFLAGS_x86_64 += -Wuninitialized -Wunused-result -Wformat-security -Wvla ;
           TARGET_WARNING_C++FLAGS_x86_64 += -Wuninitialized -Wunused-result -Wformat-security -Wvla -Wmismatched-new-delete ;
+          TARGET_KERNEL_WARNING_CCFLAGS += -Wuninitialized -Wunused-result -Wformat-security -Wvla ;
+          TARGET_KERNEL_WARNING_C++FLAGS += -Wuninitialized -Wunused-result -Wformat-security -Wvla -Wmismatched-new-delete ;
+          TARGET_WERROR_FLAGS_x86_64 += -Wno-error=vla -Wno-error=format-security -Wno-error=unused-result -Wno-error=maybe-uninitialized ;
           EOF
           fi
           # Belt and braces. The UserBuildConfig above is the documented
@@ -341,12 +346,16 @@ jobs:
           if [ "${{ matrix.arch }}" = "x86_64" ] && [ -f "generated.x86_64/build.log" ]; then
             {
               echo ""
-              echo "### Hardening warning counts (x86_64)"
+              echo "### Hardening warning counts (x86_64 — kernel + userspace)"
               echo ""
-              echo "| Flag | Count |"
-              echo "|---|---|"
-              for w in Wuninitialized Wmaybe-uninitialized Wunused-result Wformat-security Wvla Wmismatched-new-delete; do
-                echo "| \`-${w}\` | $(grep -c "\\[-${w}" generated.x86_64/build.log || true) |"
+              echo "| Flag | Total | Kernel Core | Kernel Add-ons | Servers |"
+              echo "|---|---|---|---|---|"
+              for w in Wuninitialized Wmaybe-uninitialized Wunused-result Wformat-security Wvla Wmismatched-new-delete Warray-bounds Waddress-of-packed-member Wstringop-overflow; do
+                tot=$(grep -c "\\[-${w}" generated.x86_64/build.log || true)
+                kern=$(grep "\\[-${w}" generated.x86_64/build.log | grep -c 'src/system/kernel/' || true)
+                kadd=$(grep "\\[-${w}" generated.x86_64/build.log | grep -c 'src/add-ons/kernel/' || true)
+                srv=$(grep "\\[-${w}" generated.x86_64/build.log | grep -c 'src/servers/' || true)
+                echo "| \`-${w}\` | ${tot} | ${kern} | ${kadd} | ${srv} |"
               done
             } >> "$GITHUB_STEP_SUMMARY"
           fi
