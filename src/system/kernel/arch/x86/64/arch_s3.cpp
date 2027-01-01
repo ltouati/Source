@@ -217,20 +217,31 @@ ensure_trampoline_area()
 		S3_TRAMPOLINE_PAGES * B_PAGE_SIZE, B_CONTIGUOUS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &vRestr, &pRestr,
 		&address);
-	if (area < 0)
-		return area;
-
-	physical_entry entry;
-	status_t status = get_memory_map(address,
-		S3_TRAMPOLINE_PAGES * B_PAGE_SIZE, &entry, 1);
-	if (status != B_OK || entry.size < S3_TRAMPOLINE_PAGES * B_PAGE_SIZE) {
-		delete_area(area);
-		return status != B_OK ? status : B_NO_MEMORY;
+	phys_addr_t phys = 0;
+	if (area >= 0) {
+		physical_entry entry;
+		status_t status = get_memory_map(address,
+			S3_TRAMPOLINE_PAGES * B_PAGE_SIZE, &entry, 1);
+		if (status != B_OK || entry.size < S3_TRAMPOLINE_PAGES * B_PAGE_SIZE) {
+			delete_area(area);
+			return status != B_OK ? status : B_NO_MEMORY;
+		}
+		phys = entry.address;
+	} else {
+		/* Haiku bootloaders typically exclude < 1 MiB from vm_page. */
+		phys = 0x10000ULL;
+		area = map_physical_memory("s3_trampoline", phys,
+			S3_TRAMPOLINE_PAGES * B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+		if (area < 0)
+			return area;
 	}
 
 	sTrampolineArea = area;
 	sTrampolineVirt = (uint8*)address;
-	sTrampolinePhys = entry.address;
+	sTrampolinePhys = phys;
+	device_manager_suspend_trace("s3: trampoline phys=0x%" B_PRIxPHYSADDR
+		" virt=%p", sTrampolinePhys, sTrampolineVirt);
 	return B_OK;
 }
 
