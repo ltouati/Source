@@ -75,6 +75,8 @@ static phys_addr_t sTrampolinePhys = 0;
 static S3PerCpuState sCpuState[SMP_MAX_CPUS];
 static int32 sApParked[SMP_MAX_CPUS];
 static int32 sApOnline[SMP_MAX_CPUS];
+static uint64 sSavedBspTsc = 0;
+static uint64 sWakeTscDelta = 0;
 
 static inline bool
 is_amd_de_cfg_supported()
@@ -168,6 +170,15 @@ restore_cpu_msrs_and_fpu(const S3PerCpuState* state, int cpu)
 		x86_write_msr(IA32_MSR_TSC_AUX, state->tscAux);
 	if (state->hasTscAdjust)
 		x86_write_msr(IA32_MSR_TSC_ADJUST, state->tscAdjust);
+	if (sWakeTscDelta != 0) {
+		if (state->hasTscAdjust) {
+			x86_write_msr(IA32_MSR_TSC_ADJUST,
+				state->tscAdjust + sWakeTscDelta);
+		} else {
+			x86_write_msr(IA32_MSR_TSC,
+				x86_read_msr(IA32_MSR_TSC) + sWakeTscDelta);
+		}
+	}
 	if (state->hasDeCfg)
 		x86_write_msr(MSR_F10H_DE_CFG, state->deCfg);
 	asm volatile("wbinvd" : : : "memory");
@@ -447,6 +458,8 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 
 	cpu_status irqs = disable_interrupts();
 	save_cpu_msrs_and_fpu(&sCpuState[0]);
+	sSavedBspTsc = x86_read_msr(IA32_MSR_TSC);
+	sWakeTscDelta = 0;
 	status_t ioapicStatus = ioapic_suspend();
 	apic_suspend();
 
@@ -454,6 +467,11 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 	bool wokeFromS3 = (status == B_OK);
 	if (!wokeFromS3)
 		s3_set_tss_busy_bit(tss_gdt_entry(&sCpuState[0].ctx));
+	if (wokeFromS3) {
+		uint64 nowTsc = x86_read_msr(IA32_MSR_TSC);
+		if (nowTsc < sSavedBspTsc)
+			sWakeTscDelta = sSavedBspTsc - nowTsc;
+	}
 
 	restore_cpu_msrs_and_fpu(&sCpuState[0], 0);
 	if (wokeFromS3)
