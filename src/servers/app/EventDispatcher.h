@@ -98,6 +98,7 @@ class EventDispatcher : public BLocker {
 			// be delivered to the "current" target right away.
 
 		void SetDesktop(Desktop* desktop);
+		void SetSessionLocked(bool locked);
 
 	private:
 		status_t _Run();
@@ -138,6 +139,7 @@ class EventDispatcher : public BLocker {
 		EventTarget*	fPreviousMouseTarget;
 		EventTarget*	fFocus;
 		bool			fSuspendFocus;
+		bool			fSessionLocked;
 
 		ObjectDeleter <EventFilter>
 						fMouseFilter;

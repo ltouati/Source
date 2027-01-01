@@ -11,6 +11,8 @@
 
 #include <Path.h>
 #include <FindDirectory.h>
+#include <InterfaceDefs.h>
+#include <InterfacePrivate.h>
 
 #include "KeyCommandMap.h"
 #include "KeyInfos.h"
@@ -72,8 +74,16 @@ ShortcutsServerFilter::Filter(BMessage* message, BList* outList)
 		case B_KEY_UP:
 		case B_UNMAPPED_KEY_DOWN:
 		case B_UNMAPPED_KEY_UP:
+		{
+			int32 modifiers = 0;
+			message->FindInt32("modifiers", &modifiers);
+			bool hasShortcutMod = (modifiers & (B_COMMAND_KEY | B_CONTROL_KEY
+				| B_OPTION_KEY)) != 0;
+			if (hasShortcutMod && BPrivate::is_screen_session_locked())
+				break;
 			result = fMap->KeyEvent(message, outList, fMessenger);
 			break;
+		}
 
 		case B_MOUSE_MOVED:
 		case B_MOUSE_UP:

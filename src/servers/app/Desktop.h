@@ -34,6 +34,7 @@
 #include "DesktopListener.h"
 #include "DesktopSettings.h"
 #include "EventDispatcher.h"
+#include "LockSessionPolicy.h"
 #include "MessageLooper.h"
 #include "MultiLocker.h"
 #include "Screen.h"
@@ -141,6 +142,15 @@ public:
 									appearance_mode mode, rgb_color accent,
 									const appearance_schedule& schedule);
 			status_t			SetNightShift(bool enabled, uint32 kelvin);
+
+			status_t			LockSession(team_id callerTeam,
+									uid_t callerUid);
+			status_t			UnlockSession(team_id callerTeam);
+			bool				IsSessionLocked();
+			bool				AllowsTeamInput(team_id team);
+			bool				AllowsWindowActivation(team_id team);
+			bool				AllowsWorkspaceSwitch();
+			bool				AllowsGlobalShortcut();
 
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
@@ -439,6 +449,8 @@ private:
 
 			BLocker				fApplicationsLock;
 			BObjectList<ServerApp> fApplications;
+			BLocker				fLockSessionLock;
+			LockSessionState	fLockSession;
 
 			sem_id				fShutdownSemaphore;
 			int32				fShutdownCount;

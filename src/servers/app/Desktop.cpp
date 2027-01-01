@@ -212,7 +212,8 @@ KeyboardFilter::Filter(BMessage* message, EventTarget** _target,
 	message->FindInt32("key", &key);
 	message->FindInt32("modifiers", &modifiers);
 
-	if ((message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN)) {
+	if ((message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN)
+		&& fDesktop->AllowsGlobalShortcut()) {
 		// Check for safe video mode (shift + cmd + ctrl + escape)
 		if (key == 0x01 && (modifiers & B_COMMAND_KEY) != 0
 			&& (modifiers & B_CONTROL_KEY) != 0
@@ -269,6 +270,12 @@ KeyboardFilter::Filter(BMessage* message, EventTarget** _target,
 		|| message->what == B_INPUT_METHOD_EVENT)
 		_UpdateFocus(key, modifiers, _target);
 
+	if (!fDesktop->AllowsGlobalShortcut()) {
+		if (*_target == NULL)
+			return B_SKIP_MESSAGE;
+		return B_DISPATCH_MESSAGE;
+	}
+
 	return fDesktop->KeyEvent(message->what, key, modifiers);
 }
 
@@ -308,14 +315,28 @@ MouseFilter::Filter(BMessage* message, EventTarget** _target, int32* _viewToken,
 	if (message->FindInt32("buttons", &buttons) != B_OK)
 		buttons = 0;
 
-	if (!fDesktop->LockAllWindows())
+	if (!fDesktop->LockAllWindows()) {
+		if (fDesktop->IsSessionLocked())
+			return B_SKIP_MESSAGE;
 		return B_DISPATCH_MESSAGE;
+	}
 
 	int32 viewToken = B_NULL_TOKEN;
 
 	Window* window = fDesktop->MouseEventWindow();
 	if (window == NULL)
 		window = fDesktop->WindowAt(where);
+
+	if (fDesktop->IsSessionLocked()
+		&& (window == NULL || window->ServerWindow() == NULL
+			|| !fDesktop->AllowsTeamInput(
+				window->ServerWindow()->ClientTeam()))) {
+		if (window != NULL && fDesktop->MouseEventWindow() == window)
+			fDesktop->SetMouseEventWindow(NULL);
+		*_target = NULL;
+		fDesktop->UnlockAllWindows();
+		return B_SKIP_MESSAGE;
+	}
 
 	if (window != NULL) {
 		// dispatch event to the window
@@ -459,6 +480,7 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fSettings(NULL),
 	fSharedReadOnlyArea(-1),
 	fApplicationsLock("application list"),
+	fLockSessionLock("lock session"),
 	fShutdownSemaphore(-1),
 	fShutdownCount(0),
 	fScreenLock("screen lock"),
@@ -1209,6 +1231,9 @@ Desktop::SetScreenRotation(int32 id, int32 degrees)
 status_t
 Desktop::LockDirectScreen(team_id team)
 {
+	if (IsSessionLocked() && !AllowsTeamInput(team))
+		return B_PERMISSION_DENIED;
+
 	// TODO: BWindowScreens should use the same mechanism as BDirectWindow,
 	// which would make this method superfluous.
 
@@ -1312,6 +1337,10 @@ void
 Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 {
 	LockAllWindows();
+	if (!AllowsWorkspaceSwitch()) {
+		UnlockAllWindows();
+		return;
+	}
 	DesktopSettings settings(this);
 
 	if (index < 0 || index >= settings.WorkspacesCount()
@@ -1621,6 +1650,9 @@ Desktop::ActivateWindow(Window* window)
 		return;
 	}
 	if (window->Workspaces() == 0 && window->IsNormal())
+		return;
+	if (window->ServerWindow() != NULL
+		&& !AllowsWindowActivation(window->ServerWindow()->ClientTeam()))
 		return;
 
 	AutoWriteLocker allWindowLocker(fWindowLock);
@@ -2936,17 +2968,25 @@ Desktop::ViewUnderMouse(const Window* window)
 EventTarget*
 Desktop::KeyboardEventTarget()
 {
-	// Get the top most non-hidden window
+	// Get the top most non-hidden window (when locked, restrict to lock owner)
 	Window* window = CurrentWindows().LastWindow();
-	while (window != NULL && window->IsHidden()) {
+	while (window != NULL) {
+		if (!window->IsHidden()
+			&& (window->Flags() & kAcceptKeyboardFocusFlag) != 0
+			&& (window->ServerWindow() == NULL
+				|| AllowsTeamInput(window->ServerWindow()->ClientTeam()))) {
+			return &window->EventTarget();
+		}
+		if (!IsSessionLocked() && !window->IsHidden())
+			break;
 		window = window->PreviousWindow(fCurrentWorkspace);
 	}
 
-	if (window != NULL && (window->Flags() & kAcceptKeyboardFocusFlag) != 0)
-		return &window->EventTarget();
-
-	if (FocusWindow() != NULL)
+	if (FocusWindow() != NULL
+		&& (FocusWindow()->ServerWindow() == NULL
+			|| AllowsTeamInput(FocusWindow()->ServerWindow()->ClientTeam()))) {
 		return &FocusWindow()->EventTarget();
+	}
 
 	return NULL;
 }
@@ -3155,6 +3195,98 @@ Desktop::SetInternalPanelPower(bool enabled)
 {
 	AutoWriteLocker screenLocker(fScreenLock);
 	return HWInterface()->SetInternalPanelPower(enabled);
+}
+
+
+status_t
+Desktop::LockSession(team_id callerTeam, uid_t callerUid)
+{
+	if (!LockAllWindows())
+		return B_ERROR;
+
+	status_t status = B_ERROR;
+	{
+		BAutolock _(fLockSessionLock);
+		status = fLockSession.TryLock(callerTeam, callerUid);
+	}
+	if (status != B_OK) {
+		UnlockAllWindows();
+		return status;
+	}
+
+	if (fMouseEventWindow != NULL
+		&& (fMouseEventWindow->ServerWindow() == NULL
+			|| fMouseEventWindow->ServerWindow()->ClientTeam() != callerTeam)) {
+		fMouseEventWindow = NULL;
+	}
+	if (fLockedFocusWindow != NULL
+		&& (fLockedFocusWindow->ServerWindow() == NULL
+			|| fLockedFocusWindow->ServerWindow()->ClientTeam() != callerTeam)) {
+		fLockedFocusWindow = NULL;
+	}
+	if (fFocus != NULL
+		&& (fFocus->ServerWindow() == NULL
+			|| fFocus->ServerWindow()->ClientTeam() != callerTeam)) {
+		fFocus = NULL;
+	}
+	UnlockAllWindows();
+
+	fEventDispatcher.SetSessionLocked(true);
+	return B_OK;
+}
+
+
+status_t
+Desktop::UnlockSession(team_id callerTeam)
+{
+	status_t status;
+	{
+		BAutolock _(fLockSessionLock);
+		status = fLockSession.TryUnlock(callerTeam);
+	}
+	if (status == B_OK)
+		fEventDispatcher.SetSessionLocked(false);
+	return status;
+}
+
+
+bool
+Desktop::IsSessionLocked()
+{
+	BAutolock _(fLockSessionLock);
+	return fLockSession.IsLocked();
+}
+
+
+bool
+Desktop::AllowsTeamInput(team_id team)
+{
+	BAutolock _(fLockSessionLock);
+	return fLockSession.AllowsTeamInput(team);
+}
+
+
+bool
+Desktop::AllowsWindowActivation(team_id team)
+{
+	BAutolock _(fLockSessionLock);
+	return fLockSession.AllowsWindowActivation(team);
+}
+
+
+bool
+Desktop::AllowsWorkspaceSwitch()
+{
+	BAutolock _(fLockSessionLock);
+	return fLockSession.AllowsWorkspaceSwitch();
+}
+
+
+bool
+Desktop::AllowsGlobalShortcut()
+{
+	BAutolock _(fLockSessionLock);
+	return fLockSession.AllowsGlobalShortcut();
 }
 
 
@@ -4140,8 +4272,22 @@ Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			fApplicationsLock.Unlock();
 
-			if (removeApp != NULL)
+					if (removeApp != NULL) {
+				bool recovered = false;
+				{
+					BAutolock _(fLockSessionLock);
+					recovered = fLockSession.HandleTeamExited(
+						removeApp->ClientTeam());
+				}
+				if (recovered) {
+					fEventDispatcher.SetSessionLocked(false);
+					syslog(LOG_WARNING,
+						"app_server: lock owner team %" B_PRId32
+						" exited unexpectedly; session lock cleared\n",
+						removeApp->ClientTeam());
+				}
 				removeApp->Quit(fShutdownSemaphore);
+			}
 
 			if (fQuitting && count <= 1) {
 				// wait for the last app to die
@@ -5576,6 +5722,9 @@ Desktop::_ScreenChanged(Screen* screen, bool screenLocked)
 status_t
 Desktop::_ActivateApp(team_id team)
 {
+	if (!AllowsWindowActivation(team))
+		return B_PERMISSION_DENIED;
+
 	// search for an unhidden window in the current workspace
 
 	AutoWriteLocker locker(fWindowLock);

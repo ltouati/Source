@@ -240,6 +240,7 @@ EventDispatcher::EventDispatcher()
 	fPreviousMouseTarget(NULL),
 	fFocus(NULL),
 	fSuspendFocus(false),
+	fSessionLocked(false),
 	fMouseFilter(NULL),
 	fKeyboardFilter(NULL),
 	fTargets(10),
@@ -650,6 +651,19 @@ EventDispatcher::SetDesktop(Desktop* desktop)
 }
 
 
+void
+EventDispatcher::SetSessionLocked(bool locked)
+{
+	BAutolock _(this);
+	fSessionLocked = locked;
+	if (locked) {
+		fFocus = NULL;
+		fPreviousMouseTarget = NULL;
+		fSuspendFocus = false;
+	}
+}
+
+
 //	#pragma mark - Message methods
 
 
@@ -932,9 +946,11 @@ EventDispatcher::_EventLoop()
 				// TODO: the keyboard filter sets the focus - ie. no other
 				//	focus messages that go through the event dispatcher can
 				//	go through.
-				if (event->what == B_MOUSE_WHEEL_CHANGED)
+				if (event->what == B_MOUSE_WHEEL_CHANGED) {
+					if (fSessionLocked)
+						break;
 					current = fPreviousMouseTarget;
-				else
+				} else
 					current = fFocus;
 
 				if (current != NULL && (!fSuspendFocus || addedTokens)) {
@@ -957,7 +973,9 @@ EventDispatcher::_EventLoop()
 				event->RemoveName("_view_token");
 			}
 
-			for (int32 i = fTargets.CountItems(); i-- > 0;) {
+			// Do not leak keyboard/pointer events to background listeners
+			// while the desktop session is locked.
+			for (int32 i = fSessionLocked ? 0 : fTargets.CountItems(); i-- > 0;) {
 				EventTarget* target = fTargets.ItemAt(i);
 
 				// We already sent the event to the all focus and last focus

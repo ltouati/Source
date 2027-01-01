@@ -3641,6 +3641,40 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_LOCK_SCREEN:
+		{
+			STRACE(("ServerApp %s: AS_LOCK_SCREEN\n", Signature()));
+			team_info teamInfo;
+			status_t status = B_PERMISSION_DENIED;
+			if (get_team_info(fClientTeam, &teamInfo) == B_OK)
+				status = fDesktop->LockSession(fClientTeam, teamInfo.uid);
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
+		case AS_UNLOCK_SCREEN:
+		{
+			STRACE(("ServerApp %s: AS_UNLOCK_SCREEN\n", Signature()));
+			status_t status = fDesktop->UnlockSession(fClientTeam);
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
+		case AS_GET_LOCK_STATE:
+		{
+			STRACE(("ServerApp %s: AS_GET_LOCK_STATE\n", Signature()));
+			bool locked = fDesktop->IsSessionLocked();
+
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(locked);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_GET_DPMS_STATE:
 		{
 			STRACE(("ServerApp %s: AS_GET_DPMS_STATE\n", Signature()));
@@ -3741,6 +3775,13 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			BRect bounds;
 			link.Read<BRect>(&bounds);
+
+			if (fDesktop->IsSessionLocked()
+				&& !fDesktop->AllowsTeamInput(fClientTeam)) {
+				fLink.StartMessage(B_PERMISSION_DENIED);
+				fLink.Flush();
+				break;
+			}
 
 			bool success = false;
 
