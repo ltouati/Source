@@ -168,16 +168,16 @@ restore_cpu_msrs_and_fpu(const S3PerCpuState* state, int cpu)
 #endif
 	if (state->hasTscAux)
 		x86_write_msr(IA32_MSR_TSC_AUX, state->tscAux);
-	if (state->hasTscAdjust)
-		x86_write_msr(IA32_MSR_TSC_ADJUST, state->tscAdjust);
 	if (sWakeTscDelta != 0) {
 		if (state->hasTscAdjust) {
 			x86_write_msr(IA32_MSR_TSC_ADJUST,
-				state->tscAdjust + sWakeTscDelta);
+				x86_read_msr(IA32_MSR_TSC_ADJUST) + sWakeTscDelta);
 		} else {
 			x86_write_msr(IA32_MSR_TSC,
 				x86_read_msr(IA32_MSR_TSC) + sWakeTscDelta);
 		}
+	} else if (state->hasTscAdjust) {
+		x86_write_msr(IA32_MSR_TSC_ADJUST, state->tscAdjust);
 	}
 	if (state->hasDeCfg)
 		x86_write_msr(MSR_F10H_DE_CFG, state->deCfg);
@@ -469,8 +469,9 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 		s3_set_tss_busy_bit(tss_gdt_entry(&sCpuState[0].ctx));
 	if (wokeFromS3) {
 		uint64 nowTsc = x86_read_msr(IA32_MSR_TSC);
-		if (nowTsc < sSavedBspTsc)
-			sWakeTscDelta = sSavedBspTsc - nowTsc;
+		int64 delta = (int64)(sSavedBspTsc - nowTsc);
+		if (delta > 0)
+			sWakeTscDelta = (uint64)delta;
 	}
 
 	restore_cpu_msrs_and_fpu(&sCpuState[0], 0);
