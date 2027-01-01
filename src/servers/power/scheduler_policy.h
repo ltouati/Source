@@ -39,14 +39,13 @@ power_scheduler_mode_on_lid_open(bool autoSwitchEnabled, bool hasACStatus,
 
 
 static inline bool
-power_scheduler_is_manual_override(bool hasManualFlag, int32_t manualFlag,
-	bool hasSavedMode, int32_t savedMode, int32_t powerSavingMode)
+power_scheduler_is_manual_override(bool hasManualFlag, int32_t manualFlag)
 {
-	if (hasManualFlag)
-		return manualFlag != 0;
-	// Pre-upgrade prefs without scheduler_mode_manual: treat saved Power
-	// saving as manual, ignore legacy default Low latency saves on quit.
-	return hasSavedMode && savedMode == powerSavingMode;
+	// Automatic switching is opt-in: treat missing scheduler_mode_manual
+	// (fresh install or pre-upgrade prefs) as manual until enabled.
+	if (!hasManualFlag)
+		return true;
+	return manualFlag != 0;
 }
 
 

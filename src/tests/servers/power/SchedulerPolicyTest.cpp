@@ -142,15 +142,18 @@ test_manual_override_and_prefs()
 	d.OnLidOpen();
 	CHECK(d.currentMode == kLowLatency);
 
-	const int32_t kL = kLowLatency;
-	const int32_t kP = kPowerSaving;
-	CHECK(!power_scheduler_is_manual_override(false, 0, false, 0, kP));
-	CHECK(!power_scheduler_is_manual_override(false, 0, true, kL, kP));
-	CHECK(power_scheduler_is_manual_override(false, 0, true, kP, kP));
-	CHECK(!power_scheduler_is_manual_override(true, 0, true, kP, kP));
-	CHECK(!power_scheduler_is_manual_override(true, 0, true, kL, kP));
-	CHECK(power_scheduler_is_manual_override(true, 1, true, kL, kP));
-	CHECK(power_scheduler_is_manual_override(true, 1, true, kP, kP));
+	SimulatedDaemon defaultOff(true, false,
+		!power_scheduler_is_manual_override(false, 0));
+	CHECK(defaultOff.currentMode == kLowLatency);
+	defaultOff.OnACChange(true);
+	CHECK(defaultOff.currentMode == kLowLatency);
+	defaultOff.OnACChange(false);
+	CHECK(defaultOff.currentMode == kLowLatency);
+
+	CHECK(power_scheduler_is_manual_override(false, 0));
+	CHECK(power_scheduler_is_manual_override(false, 1));
+	CHECK(!power_scheduler_is_manual_override(true, 0));
+	CHECK(power_scheduler_is_manual_override(true, 1));
 }
 
 

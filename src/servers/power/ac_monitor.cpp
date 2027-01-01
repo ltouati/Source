@@ -30,7 +30,7 @@ ACMonitor::ACMonitor(BatteryMonitor* batteryMonitor, LidMonitor* lidMonitor)
 	:
 	fBatteryMonitor(batteryMonitor),
 	fLidMonitor(lidMonitor),
-	fAutoSchedulerMode(true),
+	fAutoSchedulerMode(false),
 	fACOnline(true),
 	fHasStatus(false)
 {
@@ -65,25 +65,27 @@ ACMonitor::~ACMonitor()
 void
 ACMonitor::_LoadSettings()
 {
-	// "ac_auto_scheduler_mode false" in power_daemon settings or
-	// "scheduler_mode_manual" != 0 in ProcessController Prefs disables auto.
-	fAutoSchedulerMode = true;
+	// "ac_auto_scheduler_mode false" in power_daemon settings disables
+	// Automatic; otherwise active only once enabled in ProcessController
+	// ("scheduler_mode_manual" == 0).
+	fAutoSchedulerMode = false;
 
 	BPath settingsDir;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &settingsDir) != B_OK)
 		return;
 
+	bool daemonAllowed = true;
 	BPath daemonPath(settingsDir);
 	if (daemonPath.Append("power_daemon") == B_OK) {
 		void* settings = load_driver_settings(daemonPath.Path());
 		if (settings != NULL) {
-			fAutoSchedulerMode = get_driver_boolean_parameter(settings,
+			daemonAllowed = get_driver_boolean_parameter(settings,
 				"ac_auto_scheduler_mode", true, true);
 			unload_driver_settings(settings);
 		}
 	}
 
-	if (!fAutoSchedulerMode)
+	if (!daemonAllowed)
 		return;
 
 	BPath pcPath(settingsDir);
@@ -94,13 +96,8 @@ ACMonitor::_LoadSettings()
 			int32 manual = 0;
 			bool hasManual
 				= prefs.FindInt32("scheduler_mode_manual", &manual) == B_OK;
-			int32 savedMode = 0;
-			bool hasSaved
-				= prefs.FindInt32("scheduler_mode", &savedMode) == B_OK;
-			if (power_scheduler_is_manual_override(hasManual, manual, hasSaved,
-					savedMode, SCHEDULER_MODE_POWER_SAVING)) {
-				fAutoSchedulerMode = false;
-			}
+			if (!power_scheduler_is_manual_override(hasManual, manual))
+				fAutoSchedulerMode = true;
 		}
 	}
 }

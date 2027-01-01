@@ -304,17 +304,18 @@ is_daemon_auto_scheduler_enabled()
 
 
 static bool
-read_manual_scheduler_pref(int32* savedModeOut)
+read_manual_scheduler_pref(int32* savedModeOut, bool* hasSavedOut)
 {
 	Preferences preferences(kPreferencesFileName, NULL, false);
 	int32 manual = 0;
 	bool hasManual = preferences.ReadInt32(manual, "scheduler_mode_manual");
-	int32 savedMode = 0;
-	bool hasSaved = preferences.ReadInt32(savedMode, "scheduler_mode");
-	if (savedModeOut != NULL && hasSaved)
-		*savedModeOut = savedMode;
-	return hasSaved && power_scheduler_is_manual_override(hasManual, manual,
-		hasSaved, savedMode, SCHEDULER_MODE_POWER_SAVING);
+	if (savedModeOut != NULL && hasSavedOut != NULL) {
+		int32 savedMode = 0;
+		*hasSavedOut = preferences.ReadInt32(savedMode, "scheduler_mode");
+		if (*hasSavedOut)
+			*savedModeOut = savedMode;
+	}
+	return power_scheduler_is_manual_override(hasManual, manual);
 }
 
 
@@ -322,7 +323,8 @@ void
 ProcessController::_LoadSettings()
 {
 	int32 savedMode = 0;
-	if (!read_manual_scheduler_pref(&savedMode))
+	bool hasSaved = false;
+	if (!read_manual_scheduler_pref(&savedMode, &hasSaved) || !hasSaved)
 		return;
 
 	if (get_scheduler_mode() != savedMode)
@@ -971,7 +973,7 @@ thread_popup(void *arg)
 	// Scheduler modes
 	bool daemonAutoEnabled = is_daemon_auto_scheduler_enabled();
 	bool effectiveAuto = daemonAutoEnabled
-		&& !read_manual_scheduler_pref(NULL);
+		&& !read_manual_scheduler_pref(NULL, NULL);
 	uint32 currentSchedulerMode = (uint32)get_scheduler_mode();
 	BMenu* schedulerMenu = new BMenu(B_TRANSLATE("Scheduler mode"));
 	schedulerMenu->SetFont(be_plain_font);
