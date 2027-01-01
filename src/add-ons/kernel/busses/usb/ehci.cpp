@@ -1046,7 +1046,7 @@ EHCI::_OpsHalt(void* cookie)
 			return 0;
 		snooze(1000);
 	}
-	TRACE_ERROR("Suspend: controller did not halt\n");
+	dprintf("ehci: Suspend: controller did not halt\n");
 	return -1;
 }
 
@@ -1100,18 +1100,18 @@ EHCI::_OpsResetAndReprogram(void* cookie)
 {
 	EHCI* self = static_cast<EHCI*>(cookie);
 	if (self->ReadOpReg(EHCI_USBCMD) == 0xffffffff) {
-		TRACE_ERROR("Resume: controller vanished (0xffffffff)\n");
+		dprintf("ehci: Resume: controller vanished (0xffffffff)\n");
 		return -1;
 	}
 	if (self->ControllerReset() != B_OK) {
-		TRACE_ERROR("Resume: ControllerReset() failed\n");
+		dprintf("ehci: Resume: ControllerReset() failed\n");
 		return -1;
 	}
 
 	bool hasPerPortChangeEvent = (self->ReadCapReg32(EHCI_HCCPARAMS)
 		& EHCI_HCCPARAMS_PPCEC) != 0;
 
-	self->WriteOpReg(EHCI_CTRLDSSEGMENT, 0);
+	self->WriteOpReg(EHCI_CTRDSSEGMENT, 0);
 	self->WriteOpReg(EHCI_PERIODICLISTBASE, (uint32)self->fPeriodicFrameListPhys);
 	self->WriteOpReg(EHCI_ASYNCLISTADDR, (uint32)self->fAsyncQueueHead->this_phy);
 
@@ -1142,7 +1142,7 @@ EHCI::_OpsResetAndReprogram(void* cookie)
 		snooze(1000);
 	}
 	if (!running) {
-		TRACE_ERROR("Resume: controller failed to exit halted state\n");
+		dprintf("ehci: Resume: controller failed to exit halted state\n");
 		irqs = disable_interrupts();
 		acquire_spinlock(&self->fInterruptLock);
 		self->WriteOpReg(EHCI_USBINTR, 0);
