@@ -37,9 +37,25 @@ test_alpm_full_support_and_devslp_gating()
 		| AHCI_CAP_SSC_BIT;
 	ahci_alpm_config cfg;
 
-	// AHCI >= 1.3.1 with CAP2.SDS: DevSleep restricted, Partial & Slumber allowed
+	// Default (allowDipm=false, allowAlpe=false): both off until opted in
+	CHECK(!ahci_compute_alpm_config(cap, true, 0, false,
+		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, false, false, &cfg));
+	CHECK(!cfg.supported);
+	CHECK(!cfg.enable_dipm);
+	CHECK(!cfg.enable_alpe);
+
+	// Opt-in DIPM only (allowDipm=true, allowAlpe=false): DIPM on, ALPE off
 	CHECK(ahci_compute_alpm_config(cap, true, 0, false,
-		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, &cfg));
+		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, false, &cfg));
+	CHECK(cfg.supported);
+	CHECK(cfg.enable_dipm);
+	CHECK(!cfg.enable_alpe);
+	CHECK(cfg.sctl_ipm_restrictions == AHCI_SCTL_IPM_NODEVSLP_BIT);
+
+	// Opt-in DIPM + ALPE (true, true) + AHCI >= 1.3.1 CAP2.SDS: DevSleep
+	// restricted, Partial & Slumber allowed, DIPM + ALPE enabled
+	CHECK(ahci_compute_alpm_config(cap, true, 0, false,
+		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, true, &cfg));
 	CHECK(cfg.supported);
 	CHECK(cfg.enable_dipm);
 	CHECK(cfg.enable_alpe);
@@ -47,7 +63,7 @@ test_alpm_full_support_and_devslp_gating()
 
 	// Pre-1.3.1 HBA (no DevSleep): must NOT set reserved NODEVSLP bit
 	CHECK(ahci_compute_alpm_config(cap, false, 0, false,
-		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, &cfg));
+		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, true, &cfg));
 	CHECK(cfg.supported);
 	CHECK(cfg.sctl_ipm_restrictions == 0u);
 }
@@ -58,33 +74,40 @@ test_alpm_partial_slumber_hipm_dipm_combinations()
 {
 	ahci_alpm_config cfg;
 
-	// PSC only + DIPM only (no HIPM)
+	// AHCI 1.3.1 §8.3.1.4: PSC only (no SSC) -> DIPM must stay off;
+	// without HIPM, nothing is enabled
+	CHECK(!ahci_compute_alpm_config(AHCI_CAP_SALP_BIT | AHCI_CAP_PSC_BIT, true,
+		0, false, 0x0002, AHCI_ATA_SATA_DIPM_BIT, true, true, &cfg));
+
+	// PSC only (no SSC) + HIPM + DIPM with allowAlpe=true -> ALPE only
 	CHECK(ahci_compute_alpm_config(AHCI_CAP_SALP_BIT | AHCI_CAP_PSC_BIT, true,
-		0, false, 0x0002, AHCI_ATA_SATA_DIPM_BIT, &cfg));
+		0, false, AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, true,
+		&cfg));
 	CHECK(cfg.supported);
-	CHECK(cfg.enable_dipm);
-	CHECK(!cfg.enable_alpe);
+	CHECK(!cfg.enable_dipm);
+	CHECK(cfg.enable_alpe);
 	CHECK((cfg.sctl_ipm_restrictions & AHCI_SCTL_IPM_NOSLUM_BIT) != 0);
 	CHECK((cfg.sctl_ipm_restrictions & AHCI_SCTL_IPM_NOPART_BIT) == 0);
 
-	// SSC only (no PSC) + DIPM: DIPM enabled, ALPE disabled (requires PSC)
-	CHECK(ahci_compute_alpm_config(AHCI_CAP_SALP_BIT | AHCI_CAP_SSC_BIT, false,
-		0, false, AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, &cfg));
-	CHECK(cfg.supported);
-	CHECK(cfg.enable_dipm);
-	CHECK(!cfg.enable_alpe);
-	CHECK(cfg.sctl_ipm_restrictions == AHCI_SCTL_IPM_NOPART_BIT);
+	// AHCI 1.3.1 §8.3.1.4: SSC only (no PSC) -> DIPM off and ALPE off
+	CHECK(!ahci_compute_alpm_config(AHCI_CAP_SALP_BIT | AHCI_CAP_SSC_BIT, false,
+		0, false, AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, true,
+		&cfg));
 
-	// HIPM only (no DIPM) with SALP + PSC: ALPE enabled
+	// HIPM only (no DIPM) with SALP + PSC: skipped when allowAlpe=false,
+	// ALPE enabled when allowAlpe=true
+	CHECK(!ahci_compute_alpm_config(AHCI_CAP_SALP_BIT | AHCI_CAP_PSC_BIT, false,
+		0, false, AHCI_ATA_SATA_HIPM_BIT, 0x0000, true, false, &cfg));
 	CHECK(ahci_compute_alpm_config(AHCI_CAP_SALP_BIT | AHCI_CAP_PSC_BIT, false,
-		0, false, AHCI_ATA_SATA_HIPM_BIT, 0x0000, &cfg));
+		0, false, AHCI_ATA_SATA_HIPM_BIT, 0x0000, true, true, &cfg));
 	CHECK(cfg.supported);
 	CHECK(!cfg.enable_dipm);
 	CHECK(cfg.enable_alpe);
 
-	// Missing SALP + HIPM + DIPM: DIPM still enabled, ALPE disabled
+	// Missing SALP + PSC + SSC + HIPM + DIPM: DIPM enabled, ALPE disabled
 	CHECK(ahci_compute_alpm_config(AHCI_CAP_PSC_BIT | AHCI_CAP_SSC_BIT, false,
-		0, false, AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, &cfg));
+		0, false, AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, true,
+		&cfg));
 	CHECK(cfg.supported);
 	CHECK(cfg.enable_dipm);
 	CHECK(!cfg.enable_alpe);
@@ -100,7 +123,7 @@ test_alpm_rejections()
 
 	// ATAPI optical drive -> skip ALPM
 	CHECK(!ahci_compute_alpm_config(fullCap, true, 0, true,
-		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, &cfg));
+		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, true, &cfg));
 
 	// Hot-plug / external / cold-presence / mechanical-presence / port-multiplier
 	const uint32_t excludedFlags[] = {
@@ -113,22 +136,22 @@ test_alpm_rejections()
 	for (size_t i = 0; i < sizeof(excludedFlags) / sizeof(excludedFlags[0]);
 			i++) {
 		CHECK(!ahci_compute_alpm_config(fullCap, true, excludedFlags[i], false,
-			AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, &cfg));
+			AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, true, &cfg));
 	}
 
 	// HBA has neither PSC nor SSC -> skip ALPM
 	CHECK(!ahci_compute_alpm_config(AHCI_CAP_SALP_BIT, false, 0, false,
-		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, &cfg));
+		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, true, &cfg));
 
 	// Invalid IDENTIFY words (0x0000 or 0xFFFF) -> skip ALPM
 	CHECK(!ahci_compute_alpm_config(fullCap, false, 0, false, 0x0000, 0x0000,
-		&cfg));
+		true, true, &cfg));
 	CHECK(!ahci_compute_alpm_config(fullCap, false, 0, false, 0xFFFF, 0xFFFF,
-		&cfg));
+		true, true, &cfg));
 
 	// NULL output
 	CHECK(!ahci_compute_alpm_config(fullCap, false, 0, false,
-		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, NULL));
+		AHCI_ATA_SATA_HIPM_BIT, AHCI_ATA_SATA_DIPM_BIT, true, true, NULL));
 }
 
 

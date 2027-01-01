@@ -15,6 +15,8 @@
 
 #define B_SAFEMODE_DISABLE_ACPI				"disable_acpi"
 #define B_SAFEMODE_DISABLE_ALPM				"disable_alpm"
+#define B_SAFEMODE_ENABLE_AHCI_ALPE			"enable_ahci_alpe"
+#define B_SAFEMODE_ENABLE_AHCI_DIPM			"enable_ahci_dipm"
 #define B_SAFEMODE_DISABLE_APIC				"disable_apic"
 #define B_SAFEMODE_DISABLE_APM				"disable_apm"
 #define B_SAFEMODE_DISABLE_ASPM				"disable_aspm"

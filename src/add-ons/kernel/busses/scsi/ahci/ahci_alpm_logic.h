@@ -47,7 +47,8 @@ typedef struct ahci_alpm_config {
 
 bool	ahci_compute_alpm_config(uint32_t hbaCap, bool supportsDevSlp,
 			uint32_t portCmd, bool isAtapi, uint16_t sataCapWord76,
-			uint16_t sataFeatWord78, ahci_alpm_config* out);
+			uint16_t sataFeatWord78, bool allowDipm, bool allowAlpe,
+			ahci_alpm_config* out);
 
 uint32_t ahci_interrupt_error_mask(bool alpmActive, uint32_t baseErrorMask,
 			uint32_t linkChangeMask);

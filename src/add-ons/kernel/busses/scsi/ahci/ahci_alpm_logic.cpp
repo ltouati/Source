@@ -18,7 +18,8 @@
 bool
 ahci_compute_alpm_config(uint32_t hbaCap, bool supportsDevSlp,
 	uint32_t portCmd, bool isAtapi, uint16_t sataCapWord76,
-	uint16_t sataFeatWord78, ahci_alpm_config* out)
+	uint16_t sataFeatWord78, bool allowDipm, bool allowAlpe,
+	ahci_alpm_config* out)
 {
 	if (out == NULL)
 		return false;
@@ -31,7 +32,7 @@ ahci_compute_alpm_config(uint32_t hbaCap, bool supportsDevSlp,
 	out->sctl_ipm_restrictions = AHCI_SCTL_IPM_NOPART_BIT
 		| AHCI_SCTL_IPM_NOSLUM_BIT | devSlpBit;
 
-	if (isAtapi)
+	if ((!allowDipm && !allowAlpe) || isAtapi)
 		return false;
 
 	// Never enable ALPM on hot-plug, external SATA, cold-presence,
@@ -55,10 +56,11 @@ ahci_compute_alpm_config(uint32_t hbaCap, bool supportsDevSlp,
 	bool driveDipm = word78Valid
 		&& (sataFeatWord78 & AHCI_ATA_SATA_DIPM_BIT) != 0;
 
-	// Safe default (med_power_with_dipm): allow DIPM (drive initiates Partial
-	// or Slumber when idle) and HBA Partial (ALPE with ASP=0) when supported.
-	bool enableDipm = driveDipm;
-	bool enableAlpe = driveHipm && hasPartial
+	// Keep both DIPM and HBA-initiated ALPE (Partial, ASP=0) opt-in until
+	// drive/controller quirks are tracked. Per AHCI 1.3.1 §8.3.1.4, keep
+	// DIPM off unless both CAP.PSC and CAP.SSC are supported by the HBA.
+	bool enableDipm = allowDipm && driveDipm && hasPartial && hasSlumber;
+	bool enableAlpe = allowAlpe && driveHipm && hasPartial
 		&& (hbaCap & AHCI_CAP_SALP_BIT) != 0;
 
 	if (!enableDipm && !enableAlpe)

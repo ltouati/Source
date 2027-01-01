@@ -362,6 +362,9 @@ AHCIPort::PortReset()
 
 	// Clear ALPM before COMRESET so link power transitions cannot interfere
 	// with reset recovery; restore normal error-interrupt and IPM state.
+	// ALPM intentionally stays off after a PortReset() unless a later
+	// ScsiInquiry() re-evaluates the drive, so a link that failed and needed
+	// reset recovery under ALPM is not automatically re-entered into ALPM.
 	atomic_set(&fAlpmActive, 0);
 	fRegs->cmd = (fRegs->cmd & ~(PORT_CMD_ICC_MASK | PORT_CMD_ALPE
 		| PORT_CMD_ASP));
@@ -392,6 +395,13 @@ AHCIPort::PortReset()
 	}
 
 	Enable();
+
+	// Wake a sleeping link (Partial/Slumber) before polling PxSSTS.DET == 3;
+	// AHCI 1.3.1 §7.3 allows a sleeping port to report DET=1 until returned to
+	// Active, which otherwise makes the check below falsely clear
+	// fDevicePresent after a timeout recovery.
+	fRegs->cmd = (fRegs->cmd & ~PORT_CMD_ICC_MASK) | PORT_CMD_ICC_ACTIVE;
+	FlushPostedWrites();
 
 	if (wait_until_set(&fRegs->ssts, SSTS_PORT_DET_PRESENT, 500000) < B_OK) {
 		TRACE("%s: port %d: no device detected\n", __func__, fIndex);
@@ -1036,6 +1046,11 @@ AHCIPort::_ConfigureLinkPowerManagement(const ata_device_infoblock& ataData)
 		return;
 	}
 
+	bool allowDipm = get_safemode_boolean(B_SAFEMODE_ENABLE_AHCI_DIPM, false);
+	bool allowAlpe = get_safemode_boolean(B_SAFEMODE_ENABLE_AHCI_ALPE, false);
+	if (!allowDipm && !allowAlpe)
+		return;
+
 	uint32 hbaCap = fController->fRegs->cap;
 	bool supportsDevSlp = fController->fRegs->vs >= 0x00010301
 		&& (fController->fRegs->cap2 & CAP2_SDS) != 0;
@@ -1045,7 +1060,7 @@ AHCIPort::_ConfigureLinkPowerManagement(const ata_device_infoblock& ataData)
 
 	ahci_alpm_config cfg;
 	if (!ahci_compute_alpm_config(hbaCap, supportsDevSlp, portCmd, fIsATAPI,
-			word76, word78, &cfg)) {
+			word76, word78, allowDipm, allowAlpe, &cfg)) {
 		TRACE("ahci: port %d: ALPM skipped (cap=0x%08" B_PRIx32
 			" cmd=0x%08" B_PRIx32 " atapi=%d w76=0x%04x w78=0x%04x)\n",
 			fIndex, hbaCap, portCmd, fIsATAPI ? 1 : 0, word76, word78);
