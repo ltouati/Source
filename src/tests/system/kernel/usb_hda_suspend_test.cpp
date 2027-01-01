@@ -138,7 +138,7 @@ make_usb_ops(UsbMock* m)
 	ops.has_controller = usb_has_ctrlr;
 	ops.begin_suspend = usb_begin_suspend;
 	ops.halt_controller = usb_halt;
-	ops.disable_interrupts = usb_disable_irqs;
+	ops.mask_interrupts = usb_disable_irqs;
 	ops.abort_suspend = usb_abort_suspend;
 	ops.commit_suspend = usb_commit_suspend;
 	ops.begin_resume = usb_begin_resume;

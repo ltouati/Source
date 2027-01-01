@@ -27,7 +27,7 @@ struct UsbHcSuspendOps {
 	bool	(*has_controller)(void* cookie);
 	bool	(*begin_suspend)(void* cookie);
 	int		(*halt_controller)(void* cookie);
-	void	(*disable_interrupts)(void* cookie);
+	void	(*mask_interrupts)(void* cookie);
 	void	(*abort_suspend)(void* cookie);
 	void	(*commit_suspend)(void* cookie);
 	bool	(*begin_resume)(void* cookie);
@@ -41,7 +41,7 @@ static inline status_t
 usb_hc_suspend_sequence(const struct UsbHcSuspendOps* ops)
 {
 	if (ops == NULL || ops->begin_suspend == NULL
-		|| ops->halt_controller == NULL || ops->disable_interrupts == NULL
+		|| ops->halt_controller == NULL || ops->mask_interrupts == NULL
 		|| ops->abort_suspend == NULL || ops->commit_suspend == NULL) {
 		return B_OK;
 	}
@@ -53,7 +53,7 @@ usb_hc_suspend_sequence(const struct UsbHcSuspendOps* ops)
 		return B_IO_ERROR;
 	}
 
-	ops->disable_interrupts(ops->cookie);
+	ops->mask_interrupts(ops->cookie);
 	ops->commit_suspend(ops->cookie);
 	return B_OK;
 }

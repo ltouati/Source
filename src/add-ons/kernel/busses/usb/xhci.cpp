@@ -1412,7 +1412,7 @@ XHCI::_OpsHalt(void* cookie)
 	cmd &= ~(CMD_RUN | CMD_INTE);
 	self->WriteOpReg(XHCI_CMD, cmd);
 	if (self->WaitOpBits(XHCI_STS, STS_HCH, STS_HCH, 100000) != B_OK) {
-		TRACE_ERROR("Suspend: controller did not halt\n");
+		dprintf("xhci: Suspend: controller did not halt\n");
 		return -1;
 	}
 	return 0;
@@ -1468,7 +1468,7 @@ XHCI::_OpsResetAndReprogram(void* cookie)
 {
 	XHCI* self = static_cast<XHCI*>(cookie);
 	if (self->ReadOpReg(XHCI_STS) == 0xffffffff) {
-		TRACE_ERROR("Resume: controller vanished (0xffffffff)\n");
+		dprintf("xhci: Resume: controller vanished (0xffffffff)\n");
 		self->_ControllerGone();
 		return -1;
 	}
@@ -1479,12 +1479,12 @@ XHCI::_OpsResetAndReprogram(void* cookie)
 	MutexLocker recoveryLocker(self->fRecoveryCommandLock);
 	MutexLocker eventLocker(self->fEventLock);
 	if (!self->Lock()) {
-		TRACE_ERROR("Resume: unable to acquire bus lock\n");
+		dprintf("xhci: Resume: unable to acquire bus lock\n");
 		return -1;
 	}
 
 	if (self->ControllerReset() != B_OK) {
-		TRACE_ERROR("Resume: ControllerReset() failed\n");
+		dprintf("xhci: Resume: ControllerReset() failed\n");
 		self->Unlock();
 		return -1;
 	}
@@ -1539,7 +1539,7 @@ XHCI::_OpsResetAndReprogram(void* cookie)
 	restore_interrupts(irqs);
 
 	if (self->WaitOpBits(XHCI_STS, STS_HCH, 0, 100000) != B_OK) {
-		TRACE_ERROR("Resume: HCH start up timeout\n");
+		dprintf("xhci: Resume: HCH start up timeout\n");
 		irqs = disable_interrupts();
 		acquire_spinlock(&self->fSpinlock);
 		self->WriteRunReg32(XHCI_IMAN(0),
