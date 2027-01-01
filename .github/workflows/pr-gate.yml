@@ -167,6 +167,14 @@ jobs:
           HAIKU_REVISION = "${REV}" ;
           RENKUOS_BUILD = "${BUILD}" ;
           EOF
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            cat >> build/jam/UserBuildConfig <<'EOF'
+          TARGET_CCFLAGS_x86_64 += -ftrivial-auto-var-init=zero ;
+          TARGET_C++FLAGS_x86_64 += -ftrivial-auto-var-init=zero ;
+          TARGET_WARNING_CCFLAGS_x86_64 += -Wuninitialized -Wunused-result -Wformat-security -Wvla ;
+          TARGET_WARNING_C++FLAGS_x86_64 += -Wuninitialized -Wunused-result -Wformat-security -Wvla -Wmismatched-new-delete ;
+          EOF
+          fi
           # Belt and braces. The UserBuildConfig above is the documented
           # route, but it demonstrably did not reach jam, whereas exporting
           # does -- build-toolchain.sh relies on the export and works.
@@ -255,7 +263,11 @@ jobs:
                   "/tools/cross-tools-${SECONDARY}/bin/${SECONDARY_TRIPLE}-"
               fi
               ../configure "$@" --distro-compatibility default ${NO_DOWNLOADS}
-              jam -q -j"$(nproc)" "${TARGET}"
+              if [ "${ARCH}" = "x86_64" ]; then
+                jam -q -j"$(nproc)" "${TARGET}" 2>&1 | tee build.log
+              else
+                jam -q -j"$(nproc)" "${TARGET}"
+              fi
             '
           echo "seconds=$(( $(date +%s) - START ))" >> "$GITHUB_OUTPUT"
 
@@ -317,6 +329,18 @@ jobs:
             echo "| Build tree | ${{ steps.iso.outputs.tree_size || 'n/a' }} |"
             echo "| Disk free after build | ${{ steps.iso.outputs.disk_left || 'n/a' }} |"
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ matrix.arch }}" = "x86_64" ] && [ -f "generated.x86_64/build.log" ]; then
+            {
+              echo ""
+              echo "### Hardening warning counts (x86_64)"
+              echo ""
+              echo "| Flag | Count |"
+              echo "|---|---|"
+              for w in Wuninitialized Wmaybe-uninitialized Wunused-result Wformat-security Wvla Wmismatched-new-delete; do
+                echo "| \`-${w}\` | $(grep -c "\\[-${w}" generated.x86_64/build.log || true) |"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Adds the 32-bit EFI loader from the x86_gcc2h image to the x86_64 image,
   # so the uploaded and boot-checked image also starts on 32-bit UEFI.

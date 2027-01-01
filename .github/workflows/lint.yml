@@ -210,3 +210,41 @@ jobs:
               echo "::error::Formatting differs on changed lines. Run: git clang-format ${BASE}"
               exit 1 ;;
           esac
+
+      # ---------------------------------------------------- Security lint
+      - name: Security lint on added lines
+        run: |
+          set -uo pipefail
+          fail=0
+          diff_out="$(git diff -U0 "${BASE}" HEAD -- \
+            'src/system/kernel/' 'src/add-ons/kernel/' 'src/servers/' \
+            ':!**/*.md' || true)"
+
+          check_pattern() {
+            local label="$1" regex="$2" mode="$3"
+            local hits
+            hits="$(printf '%s\n' "${diff_out}" | grep -E '^\+[^+]' | grep -E "${regex}" || true)"
+            if [ -n "${hits}" ]; then
+              echo "::${mode}::Security lint (${label}) matched added lines:"
+              printf '%s\n' "${hits}" | head -n 20
+              if [ "${mode}" = "error" ]; then
+                fail=1
+              fi
+            fi
+          }
+
+          check_pattern "unsafe C string/format API" '\b(strcpy|strcat|sprintf|vsprintf|gets)\s*\(' "error"
+          check_pattern "raw pointer IPC (FindPointer/GetPointer)" '\b(FindPointer|GetPointer)\s*\(' "error"
+          check_pattern "unauthenticated ReturnAddress().Team()" 'ReturnAddress\(\)\.Team\(' "warning"
+
+          {
+            echo "### Security baseline counts (existing tree)"
+            echo ""
+            echo "| Pattern | Kernel + Net + Servers |"
+            echo "|---|---|"
+            echo "| \`strcpy/strcat/sprintf/vsprintf/gets\` | $(grep -rnE '\b(strcpy|strcat|sprintf|vsprintf|gets)\s*\(' src/system/kernel/ src/add-ons/kernel/network/ src/servers/ | wc -l) |"
+            echo "| \`FindPointer/GetPointer\` | $(grep -rnE '\b(FindPointer|GetPointer)\s*\(' src/system/kernel/ src/add-ons/kernel/network/ src/servers/ | wc -l) |"
+            echo "| \`user_memcpy\` (kernel + add-ons) | $(grep -rn '\buser_memcpy\s*(' src/system/kernel/ src/add-ons/kernel/ | wc -l) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit "${fail}"
