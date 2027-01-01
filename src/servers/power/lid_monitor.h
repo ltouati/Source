@@ -12,6 +12,7 @@
 #include <String.h>
 #include <StringList.h>
 
+#include "gpu_microvm_control.h"
 #include "power_monitor.h"
 #include "sleep_policy.h"
 
@@ -61,6 +62,9 @@ private:
 				// whether closing the lid enters S3 (with s2idle fallback)
 			bool				fEnteredSleep;
 				// whether the last lid close was handed to async sleep
+			bool				fGpuPaused;
+				// whether gpu_microvm was paused in screen-off fallback
+			GpuMicrovmHandle	fGpuHandle;
 			SleepMode			fSleepMode;
 			int32				fSchedulerMode;
 				// before the lid closed

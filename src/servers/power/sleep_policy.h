@@ -142,6 +142,14 @@ power_sleep_mode_name(SleepMode mode)
 
 
 static inline bool
+power_can_lid_enter_kernel_sleep(bool sleepOnLidClose,
+	bool kernelCanWakeWithoutTimeout)
+{
+	return sleepOnLidClose && kernelCanWakeWithoutTimeout;
+}
+
+
+static inline bool
 power_should_fallback_to_s2idle(SleepMode mode, status_t s3Status)
 {
 	if (mode != kSleepModeAuto)

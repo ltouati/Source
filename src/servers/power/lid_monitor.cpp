@@ -8,6 +8,7 @@
 
 
 #include "lid_monitor.h"
+#include "resume_progress_window.h"
 
 #include "ac_monitor.h"
 #include "scheduler_policy.h"
@@ -166,6 +167,7 @@ LidMonitor::LidMonitor()
 	fDisableWifi(false),
 	fSleepOnLidClose(true),
 	fEnteredSleep(false),
+	fGpuPaused(false),
 	fSleepMode(kSleepModeAuto),
 	fSchedulerMode(-1),
 	fACMonitor(NULL),
@@ -309,6 +311,7 @@ LidMonitor::_LidClosed()
 	}
 
 	power_set_screen_power(false);
+	fGpuPaused = power_pause_gpu_microvm(&fGpuHandle);
 
 	fSchedulerMode = get_scheduler_mode();
 	fClosedHasAC = fACMonitor != NULL && fACMonitor->HasStatus();
@@ -319,9 +322,9 @@ LidMonitor::_LidClosed()
 	if (fDisableWifi)
 		power_disable_wireless(fInterfacesDown);
 
-	syslog(LOG_INFO, "power_daemon: lid closed: screen off, power saving, "
-		"%" B_PRId32 " wireless interfaces down\n",
-		fInterfacesDown.CountStrings());
+	syslog(LOG_INFO, "power_daemon: lid closed: screen off, gpu_paused=%d, "
+		"power saving, %" B_PRId32 " wireless interfaces down\n",
+		fGpuPaused ? 1 : 0, fInterfacesDown.CountStrings());
 }
 
 
@@ -340,6 +343,12 @@ LidMonitor::_LidOpened()
 		return;
 	}
 
+	bool wasGpuPaused = fGpuPaused;
+	if (fGpuPaused) {
+		power_resume_gpu_microvm(&fGpuHandle);
+		fGpuPaused = false;
+	}
+
 	bool autoSwitch = fACMonitor != NULL
 		&& fACMonitor->RefreshAutoSchedulerEnabled();
 	bool hasACStatus = fACMonitor != NULL && fACMonitor->HasStatus();
@@ -353,8 +362,23 @@ LidMonitor::_LidOpened()
 	if (targetMode >= 0 && get_scheduler_mode() != targetMode)
 		set_scheduler_mode(targetMode);
 
-	power_restore_wireless(fInterfacesDown);
-
 	// last, as it waits for the app_server
 	power_set_screen_power(true);
+
+	ResumeProgressWindow* overlay = wasGpuPaused
+		? ResumeProgressWindow::ShowOverlay() : NULL;
+	if (overlay != NULL) {
+		overlay->UpdateProgress(15, "Waking system");
+		snooze(350000);
+		overlay->UpdateProgress(50, "Restoring display");
+		snooze(250000);
+	}
+
+	power_restore_wireless(fInterfacesDown);
+
+	if (overlay != NULL) {
+		overlay->UpdateProgress(100, "Ready");
+		snooze(450000);
+		overlay->Dismiss();
+	}
 }

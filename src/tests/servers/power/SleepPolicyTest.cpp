@@ -189,6 +189,20 @@ test_parse_sleep_mode()
 
 
 static void
+test_lid_kernel_sleep_gate()
+{
+	CHECK(power_can_lid_enter_kernel_sleep(true, true),
+		"lid sleep allowed when kernel can wake without timeout");
+	CHECK(!power_can_lid_enter_kernel_sleep(true, false),
+		"lid sleep skipped when kernel lacks untimed wake source");
+	CHECK(!power_can_lid_enter_kernel_sleep(false, true),
+		"lid sleep skipped when disabled in settings");
+	CHECK(!power_can_lid_enter_kernel_sleep(false, false),
+		"lid sleep skipped when both false");
+}
+
+
+static void
 test_should_fallback()
 {
 	CHECK(power_should_fallback_to_s2idle(kSleepModeAuto, B_NOT_SUPPORTED),
@@ -473,6 +487,7 @@ int
 main()
 {
 	test_parse_sleep_mode();
+	test_lid_kernel_sleep_gate();
 	test_should_fallback();
 	test_s3_happy_path_order();
 	test_auto_vfio_gpu_uses_s2idle();
@@ -487,6 +502,6 @@ main()
 		fprintf(stderr, "SleepPolicyTest: FAIL (%d failures)\n", sFailures);
 		return 1;
 	}
-	printf("SleepPolicyTest: PASS (10/10 suites)\n");
+	printf("SleepPolicyTest: PASS (11/11 suites)\n");
 	return 0;
 }

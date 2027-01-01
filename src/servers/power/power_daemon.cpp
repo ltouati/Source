@@ -433,9 +433,25 @@ PowerManagementDaemon::_DispatchSleep(SleepMode mode, uint32 timeoutMs,
 }
 
 
+static bool
+kernel_can_wake_without_timeout()
+{
+	system_suspend_info info = {};
+	status_t status = _kern_generic_syscall(SYSTEM_SUSPEND_SYSCALLS,
+		SYSTEM_SUSPEND_GET_INFO, &info, sizeof(info));
+	return status == B_OK && info.can_sleep != 0;
+}
+
+
 bool
 PowerManagementDaemon::_OnLidSleepRequest(void* cookie, SleepMode mode)
 {
+	if (!power_can_lid_enter_kernel_sleep(true,
+		kernel_can_wake_without_timeout())) {
+		syslog(LOG_INFO, "power_daemon: kernel lacks untimed wake source; "
+			"keeping lid closed in screen-off low-power state\n");
+		return false;
+	}
 	PowerManagementDaemon* self = static_cast<PowerManagementDaemon*>(cookie);
 	return self->_DispatchSleep(mode, 0, -1, false);
 }
