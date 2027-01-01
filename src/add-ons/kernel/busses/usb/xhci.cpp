@@ -28,6 +28,7 @@
 #include "xhci.h"
 #include "usb3_lpm.h"
 #include "PhysicalMemoryAllocator.h"
+#include "usb3_lpm.h"
 #ifdef __riscv
 #include "xhci_jh7110.h"
 #endif
