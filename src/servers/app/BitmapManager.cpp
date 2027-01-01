@@ -159,7 +159,7 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 		}
 	} else {
 		// server side only bitmaps
-		buffer = (uint8*)malloc(bitmap->BitsLength());
+		buffer = new(std::nothrow) uint8[bitmap->BitsLength()];
 		if (buffer != NULL) {
 			bitmap->fMemory = NULL;
 
@@ -187,7 +187,7 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 		// Allocation failed for buffer or bitmap list. Only free buffer if
 		// it was heap-allocated (not client-allocator or overlay memory).
 		if (bitmap->fMemory == NULL && bitmap->Overlay() == NULL)
-			free(buffer);
+			delete[] buffer;
 		delete bitmap;
 		bitmap = NULL;
 	}
