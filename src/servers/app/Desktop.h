@@ -199,6 +199,9 @@ public:
 
 			void				StoreWorkspaceConfiguration(int32 index);
 
+			void				SetUIScale(int32 workspace, float scale);
+			float				UIScale(int32 workspace);
+
 			void				AddWorkspacesView(WorkspacesView* view);
 			void				RemoveWorkspacesView(WorkspacesView* view);
 
@@ -391,6 +394,7 @@ private:
 									const Window* lastWindowUnderMouse);
 			void				_SendFakeMouseMoved(Window* window = NULL);
 			bool				_DeskbarFrameLocked(BRect& deskbar);
+			void				_UpdateUIScale();
 			bool				_DeskbarPointFor(const Window* window,
 									BPoint& point);
 			void				_ApplySnapRect(Window* window,

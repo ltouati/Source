@@ -169,7 +169,8 @@ struct socket_timeout {
 	bigtime_t timeout; // in micro secs
 	uint8 tries;
 
-	bool Shift(int socket, bigtime_t stateMaxTime, const char* device);
+	bool Shift(int socket, bigtime_t stateMaxTime, bool renewing,
+		const char* device);
 	void UpdateSocket(int socket) const;
 };
 
@@ -536,7 +537,8 @@ socket_timeout::UpdateSocket(int socket) const
 
 
 bool
-socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
+socket_timeout::Shift(int socket, bigtime_t stateMaxTime, bool renewing,
+	const char* device)
 {
 	if (tries == UINT8_MAX)
 		return false;
@@ -547,8 +549,16 @@ socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
 		bigtime_t now = system_time();
 		if (stateMaxTime == -1 || stateMaxTime < now)
 			return false;
-		bigtime_t remaining = (stateMaxTime - now) / 2 + 1;
-		timeout = std::max(remaining, bigtime_t(AS_USECS(60)));
+		bigtime_t remaining = stateMaxTime - now;
+		if (renewing) {
+			// We still have an address: RFC 2131, section 4.4.5 asks for half
+			// of the remaining time, but at least 60 seconds.
+			timeout = std::max(remaining / 2 + 1, bigtime_t(AS_USECS(60)));
+		} else {
+			// Keep doubling (section 4.1), but start over when the time for
+			// this state is up.
+			timeout = std::min(timeout * 2, remaining + 1);
+		}
 	} else
 		timeout += timeout;
 
@@ -716,6 +726,19 @@ DHCPClient::_Negotiate()
 	if (bind(socket, local, local.Length()) < 0) {
 		close(socket);
 		return errno;
+	}
+
+	// The replies are usually sent to the address the server offers. The stack
+	// accepts them only while the interface has an unconfigured IPv4 address,
+	// which is gone when the last address was deleted. An interface that
+	// was removed must not come back, though.
+	BNetworkInterface interface(Device());
+	if (interface.Exists() && interface.FindFirstAddress(AF_INET) < 0) {
+		status_t status = interface.AddAddress(BNetworkInterfaceAddress());
+		if (status != B_OK) {
+			syslog(LOG_ERR, "%s: Could not add an empty address: %s\n",
+				Device(), strerror(status));
+		}
 	}
 
 	status_t status = B_OK;
@@ -1232,7 +1255,8 @@ DHCPClient::_TimeoutShift(int socket, dhcp_state& state,
 		return false;
 	}
 
-	return timeout.Shift(socket, stateMaxTime, Device());
+	return timeout.Shift(socket, stateMaxTime,
+		state == RENEWING || state == REBINDING, Device());
 }
 
 
