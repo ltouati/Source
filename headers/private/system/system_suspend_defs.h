@@ -30,6 +30,8 @@ enum {
 		// char buffer: the trace of the last suspend and resume
 	SYSTEM_SUSPEND_GET_INFO		= 3,
 		// struct system_suspend_info
+	SYSTEM_SUSPEND_ENTER_S3		= 4,
+		// struct system_suspend_s2idle_args (timeout_ms -> RTC alarm)
 };
 
 struct system_suspend_s2idle_args {

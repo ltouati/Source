@@ -14,6 +14,7 @@
 
 
 #include <getopt.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,11 +32,13 @@ extern "C" status_t _kern_generic_syscall(const char* subsystem,
 static void
 usage(const char* program)
 {
-	fprintf(stderr, "usage: %s [-t <seconds> | -u <time>] [-f <flags>] [-v]\n"
+	fprintf(stderr, "usage: %s [--s3] [-t <seconds> | -u <time>] [-f <flags>]"
+			" [-v]\n"
 		"       %s -q\n"
 		"       %s --trace\n"
 		"Puts the machine to sleep until something wakes it (the power "
 			"button).\n"
+		"  --s3          enter ACPI S3 suspend-to-RAM (default: s2idle)\n"
 		"  -t <seconds>  wake up after so many seconds at the latest\n"
 		"  -u <time>     wake up at this time at the latest: HH:MM[:SS] "
 			"(local,\n"
@@ -124,13 +127,18 @@ query()
 
 
 static int
-sleep_in_kernel(uint32 seconds, uint32 flags, bool verbose)
+sleep_in_kernel(uint32 seconds, uint32 flags, bool verbose, bool useS3)
 {
+	if (seconds > UINT32_MAX / 1000) {
+		fprintf(stderr, "timeout too large\n");
+		return 1;
+	}
 	system_suspend_s2idle_args args = {};
 	args.flags = flags;
 	args.timeout_ms = seconds * 1000;
 	status_t status = _kern_generic_syscall(SYSTEM_SUSPEND_SYSCALLS,
-		SYSTEM_SUSPEND_ENTER_S2IDLE, &args, sizeof(args));
+		useS3 ? SYSTEM_SUSPEND_ENTER_S3 : SYSTEM_SUSPEND_ENTER_S2IDLE,
+		&args, sizeof(args));
 	if (status != B_OK) {
 		fprintf(stderr, "cannot sleep: %s\n", strerror(status));
 		return 1;
@@ -153,10 +161,12 @@ int
 main(int argc, char** argv)
 {
 	bool verbose = false;
+	bool useS3 = false;
 	uint32 seconds = 0;
 	uint32 flags = 0;
 
 	static struct option kLongOptions[] = {
+		{ "s3", no_argument, NULL, 'S' },
 		{ "trace", no_argument, NULL, 'T' },
 		{ "until", required_argument, NULL, 'u' },
 		{ "help", no_argument, NULL, 'h' },
@@ -172,8 +182,17 @@ main(int argc, char** argv)
 				verbose = true;
 				break;
 			case 't':
-				seconds = strtoul(optarg, NULL, 0);
+			{
+				char* end = NULL;
+				unsigned long val = strtoul(optarg, &end, 0);
+				if (*optarg == '\0' || end == NULL || *end != '\0'
+					|| val > UINT32_MAX / 1000) {
+					fprintf(stderr, "%s: invalid timeout\n", optarg);
+					return 1;
+				}
+				seconds = (uint32)val;
 				break;
+			}
 			case 'u':
 				seconds = seconds_until(optarg);
 				if (seconds == 0) {
@@ -184,7 +203,10 @@ main(int argc, char** argv)
 					seconds);
 				break;
 			case 'f':
-				flags = strtoul(optarg, NULL, 0);
+				flags |= strtoul(optarg, NULL, 0);
+				break;
+			case 'S':
+				useS3 = true;
 				break;
 			case 'T':
 				print_trace();
@@ -196,5 +218,5 @@ main(int argc, char** argv)
 	if (optind != argc)
 		usage(argv[0]);
 
-	return sleep_in_kernel(seconds, flags, verbose);
+	return sleep_in_kernel(seconds, flags, verbose, useS3);
 }
