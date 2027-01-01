@@ -2,215 +2,63 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 RenkuOS Contributors
  * All rights reserved.
- *
- * Optional runtime dlopen() plugin loader for hardware video decoder add-ons
- * installed under /boot/system/add-ons/media/hw_decoders/ (.so). When no
- * compatible add-on is installed, Create() returns NULL and AVCodecDecoder
- * falls back to software decoding.
  */
-
 #ifndef HW_VIDEO_DECODER_LOADER_H
 #define HW_VIDEO_DECODER_LOADER_H
 
-#include <dirent.h>
-#include <dlfcn.h>
-#include <limits.h>
-#include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-
-#include <new>
-
-#include <SupportDefs.h>
+#include <HwVideoDecoderPlugin.h>
 
 extern "C" {
 	#include "avcodec.h"
 }
 
+
 class HwVideoDecoderBridge {
 public:
-	static HwVideoDecoderBridge* Create(AVCodecID codecId, int width,
-		int height, const uint8_t* extradata, int extradataSize)
-	{
-		size_t count = 0;
-		const VTable* backends = _LoadBackends(&count);
-		for (size_t i = 0; i < count; i++) {
-			const VTable* vt = &backends[i];
-			if (vt->create == NULL)
-				continue;
-			void* handle = vt->create((int)codecId, width, height, extradata,
-				extradataSize);
-			if (handle == NULL)
-				continue;
-			HwVideoDecoderBridge* bridge
-				= new(std::nothrow) HwVideoDecoderBridge(vt, handle);
-			if (bridge == NULL) {
-				if (vt->destroy != NULL)
-					vt->destroy(handle);
-				return NULL;
-			}
-			return bridge;
-		}
-		return NULL;
-	}
+	static	HwVideoDecoderBridge*	Create(AVCodecID codecId, int width,
+										int height, const uint8_t* extradata,
+										int extradataSize);
+									~HwVideoDecoderBridge()
+										{ fVTable->destroy(fHandle); }
 
-	~HwVideoDecoderBridge()
-		{ if (fHandle && fVTable && fVTable->destroy) fVTable->destroy(fHandle); }
-
-	status_t DecodePacket(const uint8_t* data, size_t size, int64_t pts,
-		bool wantBgra32, bool exportScanout, bool skipCpuCopy,
-		AVFrame* outFrame, bool* outFrameReady, uint32* outScanoutToken,
-		bool* outSkippedCpuCopy)
-	{
-		if (fHandle == NULL || fVTable == NULL || fVTable->decode == NULL)
-			return B_NO_INIT;
-		return fVTable->decode(fHandle, data, size, pts, wantBgra32,
-			exportScanout, skipCpuCopy, outFrame, outFrameReady,
-			outScanoutToken, outSkippedCpuCopy);
-	}
-
-	status_t FlushDrain(bool wantBgra32, bool exportScanout, bool skipCpuCopy,
-		AVFrame* outFrame, bool* outFrameReady, uint32* outScanoutToken,
-		bool* outSkippedCpuCopy)
-	{
-		if (fHandle == NULL || fVTable == NULL || fVTable->flush == NULL)
-			return B_NO_INIT;
-		return fVTable->flush(fHandle, wantBgra32, exportScanout, skipCpuCopy,
-			outFrame, outFrameReady, outScanoutToken, outSkippedCpuCopy);
-	}
-
-	void Reset()
-		{ if (fHandle && fVTable && fVTable->reset) fVTable->reset(fHandle); }
-
-	void ReleaseScanout(uint32 scanoutToken)
-	{
-		if (fHandle && fVTable && fVTable->release_scanout && scanoutToken != 0)
-			fVTable->release_scanout(fHandle, scanoutToken);
-	}
-
-	const char* DriverName() const
-	{
-		return (fHandle && fVTable && fVTable->driver_name)
-			? fVTable->driver_name(fHandle) : "hw-video";
-	}
+			status_t				DecodePacket(const uint8_t* data,
+										size_t size, int64_t pts,
+										bool wantBgra32, bool exportScanout,
+										bool skipCpuCopy, AVFrame* outFrame,
+										bool* outFrameReady,
+										uint32* outScanoutToken,
+										bool* outSkippedCpuCopy);
+			void					Reset() { fVTable->reset(fHandle); }
+			void					ReleaseScanout(uint32 token)
+										{ if (fVTable->release_scanout != NULL
+											&& token != 0)
+											fVTable->release_scanout(fHandle,
+												token); }
+			const char*				DriverName() const
+										{ return fVTable->driver_name != NULL
+											? fVTable->driver_name(fHandle)
+											: "hw-video"; }
 
 private:
-	typedef void* (*create_fn)(int, int, int, const uint8_t*, int);
-	typedef void (*destroy_fn)(void*);
-	typedef status_t (*decode_fn)(void*, const uint8_t*, size_t, int64_t, bool,
-		bool, bool, AVFrame*, bool*, uint32*, bool*);
-	typedef status_t (*flush_fn)(void*, bool, bool, bool, AVFrame*, bool*,
-		uint32*, bool*);
-	typedef void (*reset_fn)(void*);
-	typedef void (*release_scanout_fn)(void*, uint32);
-	typedef const char* (*driver_name_fn)(const void*);
-	typedef uint32 (*abi_version_fn)(void);
+	friend struct HwBackendRegistry;
 
 	struct VTable {
-		create_fn create; destroy_fn destroy; decode_fn decode;
-		flush_fn flush; reset_fn reset; release_scanout_fn release_scanout;
-		driver_name_fn driver_name;
+		__typeof__(&renku_hw_video_create)			create;
+		__typeof__(&renku_hw_video_destroy)			destroy;
+		__typeof__(&renku_hw_video_decode)			decode;
+		__typeof__(&renku_hw_video_flush)			flush;
+		__typeof__(&renku_hw_video_reset)			reset;
+		__typeof__(&renku_hw_video_release_scanout)	release_scanout;
+		__typeof__(&renku_hw_video_driver_name)		driver_name;
 	};
 
-	static const size_t kMaxBackends = 16;
+									HwVideoDecoderBridge(const VTable* vtable,
+										void* handle)
+										: fVTable(vtable), fHandle(handle) {}
+	static	const VTable*			_LoadBackends(size_t* outCount);
 
-	HwVideoDecoderBridge(const VTable* vt, void* handle)
-		: fVTable(vt), fHandle(handle) {}
-
-#ifndef HW_VIDEO_DECODER_ADDONS_DIR
-#define HW_VIDEO_DECODER_ADDONS_DIR "/boot/system/add-ons/media/hw_decoders"
-#endif
-
-	template <typename Fn>
-	static void _LoadSym(void* lib, const char* name, Fn* out)
-	{
-		void* sym = dlsym(lib, name);
-		if (sym != NULL)
-			memcpy(out, &sym, sizeof(*out));
-	}
-
-	static inline uint32 ExpectedAbiVersion()
-		{ return ((uint32)LIBAVUTIL_VERSION_MAJOR << 16) | ((uint32)sizeof(AVFrame) & 0xFFFFU); }
-
-	static bool _TryLoadPlugin(const char* path, VTable* out)
-	{
-		memset(out, 0, sizeof(*out));
-		void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-		if (lib == NULL)
-			return false;
-		abi_version_fn abiVersion = NULL;
-		_LoadSym(lib, "renku_hw_video_abi_version", &abiVersion);
-		_LoadSym(lib, "renku_hw_video_create", &out->create);
-		_LoadSym(lib, "renku_hw_video_destroy", &out->destroy);
-		_LoadSym(lib, "renku_hw_video_decode", &out->decode);
-		_LoadSym(lib, "renku_hw_video_flush", &out->flush);
-		_LoadSym(lib, "renku_hw_video_reset", &out->reset);
-		_LoadSym(lib, "renku_hw_video_release_scanout", &out->release_scanout);
-		_LoadSym(lib, "renku_hw_video_driver_name", &out->driver_name);
-		if (abiVersion != NULL && abiVersion() == ExpectedAbiVersion()
-			&& out->create != NULL && out->destroy != NULL
-			&& out->decode != NULL && out->flush != NULL && out->reset != NULL)
-			return true;
-		dlclose(lib);
-		memset(out, 0, sizeof(*out));
-		return false;
-	}
-
-	static const VTable* _LoadBackends(size_t* outCount)
-	{
-		static pthread_mutex_t sLock = PTHREAD_MUTEX_INITIALIZER;
-		static bool sLoaded = false;
-		static VTable sBackends[kMaxBackends];
-		static size_t sCount = 0;
-
-		pthread_mutex_lock(&sLock);
-		if (!sLoaded) {
-			sLoaded = true;
-			sCount = 0;
-			DIR* dir = opendir(HW_VIDEO_DECODER_ADDONS_DIR);
-			if (dir != NULL) {
-				char names[kMaxBackends][NAME_MAX + 1];
-				size_t nameCount = 0;
-				struct dirent* ent;
-				while ((ent = readdir(dir)) != NULL && nameCount < kMaxBackends) {
-					size_t nlen = strlen(ent->d_name);
-					if (nlen <= 3 || nlen > NAME_MAX
-						|| strcmp(ent->d_name + nlen - 3, ".so") != 0)
-						continue;
-					memcpy(names[nameCount++], ent->d_name, nlen + 1);
-				}
-				closedir(dir);
-				for (size_t i = 1; i < nameCount; i++) {
-					char key[NAME_MAX + 1];
-					memcpy(key, names[i], sizeof(key));
-					size_t j = i;
-					while (j > 0 && strcmp(names[j - 1], key) > 0) {
-						memcpy(names[j], names[j - 1], sizeof(key));
-						j--;
-					}
-					memcpy(names[j], key, sizeof(key));
-				}
-				for (size_t i = 0; i < nameCount && sCount < kMaxBackends; i++) {
-					char path[PATH_MAX];
-					int plen = snprintf(path, sizeof(path), "%s/%s",
-						HW_VIDEO_DECODER_ADDONS_DIR, names[i]);
-					struct stat st;
-					if (plen > 0 && (size_t)plen < sizeof(path)
-						&& stat(path, &st) == 0 && S_ISREG(st.st_mode)
-						&& _TryLoadPlugin(path, &sBackends[sCount]))
-						sCount++;
-				}
-			}
-		}
-		*outCount = sCount;
-		pthread_mutex_unlock(&sLock);
-		return sCount > 0 ? sBackends : NULL;
-	}
-
-	const VTable*	fVTable;
-	void*			fHandle;
+			const VTable*			fVTable;
+			void*					fHandle;
 };
 
 #endif // HW_VIDEO_DECODER_LOADER_H

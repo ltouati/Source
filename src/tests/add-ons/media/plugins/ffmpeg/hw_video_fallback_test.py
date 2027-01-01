@@ -1,82 +1,63 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Host ASan/UBSan test: HwVideoDecoderLoader + AVCodecDecoder fallback, interlaced, EOF loop, and token release."""
+"""Host ASan/UBSan test for HwVideoDecoderLoader and AVCodecDecoder HW paths."""
 import os, pathlib, subprocess, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[6]
-INC = ROOT / 'src/add-ons/media/plugins/ffmpeg'
-OVERLAY_INC = ROOT / 'headers/private/media'
-DECODER_CPP = (INC / 'AVCodecDecoder.cpp').read_text()
-
-# Extract HwVideo-specific AVCodecDecoder methods cleanly from production source
-start = DECODER_CPP.index('void\nAVCodecDecoder::_ClearHwGopHistory()')
-decode_video_start = DECODER_CPP.index('status_t\nAVCodecDecoder::_DecodeVideo(')
-decode_video_end = DECODER_CPP.index('\n/*!\t\\brief Decodes next audio frame.', decode_video_start)
-decode_video_src = DECODER_CPP[decode_video_start:decode_video_end]
-hw_block_src = DECODER_CPP[start:DECODER_CPP.index('\n/*!\t\\brief Applies all essential video', start)]
+INC, MEDIA_INC = ROOT / 'src/add-ons/media/plugins/ffmpeg', ROOT / 'headers/private/media'
+CPP = (INC / 'AVCodecDecoder.cpp').read_text()
+s1 = CPP.index('void\nAVCodecDecoder::_ResetHwState(')
+hw_src = CPP[s1:CPP.index('\n/*!\t\\brief Applies all essential video', s1)]
+s2 = CPP.index('status_t\nAVCodecDecoder::_DecodeVideo(')
+dv_src = CPP[s2:CPP.index('\n/*!\t\\brief Decodes next audio frame.', s2)]
+s3 = CPP.index('status_t\nAVCodecDecoder::_FlushOneVideoFrameFromDecoderBuffer()')
+fl_src = CPP[s3:CPP.index('\n/*! \\brief Updates relevant fields', s3)]
 
 STUB_C = r'''
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-typedef int32_t status_t;
-typedef uint32_t uint32;
-#define LIBAVUTIL_VERSION_MAJOR 59
+#include "HwVideoDecoderPlugin.h"
 struct AVFrame { int format, width, height, flags; int64_t pts, best_effort_timestamp; uint8_t* data[4]; int linesize[4]; };
-static int g_calls = 0, g_resets = 0, g_released[16], g_rel_cnt = 0;
-uint32_t renku_hw_video_abi_version(void) { return getenv("STUB_BAD_ABI") ? 0xdeadU : ((59U << 16) | (uint32_t)(sizeof(struct AVFrame) & 0xFFFFU)); }
-void* renku_hw_video_create(int id, int w, int h, const uint8_t* ex, int exs) { (void)id;(void)w;(void)h;(void)ex;(void)exs; g_calls = 0; return calloc(1, 8); }
+static int g_calls, g_rel_cnt, g_qlen; static uint32 g_last_rel; static int64_t g_q[8]; static char g_stat[64];
+__attribute__((destructor)) static void on_unload(void) { const char* p = getenv("STUB_UNLOAD_FILE"); FILE* f = p ? fopen(p, "w") : NULL; if (f) { fputs("unloaded", f); fclose(f); } }
+uint32 renku_hw_video_abi_version(void) { return getenv("STUB_BAD_ABI") ? 0xdeadU : RENKU_HW_VIDEO_ABI_VERSION(59U, sizeof(struct AVFrame)); }
+void* renku_hw_video_create(int i, int w, int h, const uint8_t* e, int es) { (void)i;(void)w;(void)h;(void)e;(void)es; g_calls = g_qlen = 0; return calloc(1, 8); }
 void renku_hw_video_destroy(void* h) { free(h); }
-void renku_hw_video_release_scanout(void* h, uint32 tok) { (void)h; if (g_rel_cnt < 16) g_released[g_rel_cnt++] = (int)tok; }
-int renku_test_get_resets(void) { return g_resets; }
-int renku_test_get_rel_count(void) { return g_rel_cnt; }
-int renku_test_get_rel(int i) { return g_released[i]; }
-void renku_hw_video_reset(void* h) { (void)h; g_resets++; g_calls = 0; }
+void renku_hw_video_release_scanout(void* h, uint32 t) { (void)h; g_rel_cnt++; g_last_rel = t; }
+void renku_hw_video_reset(void* h) { (void)h; g_calls = g_qlen = 0; }
+const char* renku_hw_video_driver_name(const void* h) { (void)h; snprintf(g_stat, sizeof(g_stat), "rel=%d,last=%u", g_rel_cnt, (unsigned)g_last_rel); return g_stat; }
 status_t renku_hw_video_decode(void* h, const uint8_t* d, size_t sz, int64_t pts, bool bgra, bool exp, bool skip,
     struct AVFrame* f, bool* ready, uint32* tok, bool* skipped) {
-    (void)h; (void)d; (void)sz;
-    const char* mode = getenv("STUB_MODE");
-    if (mode && strcmp(mode, "interlaced") == 0) {
-        static uint8_t dummy_buf[64];
-        f->width = 64; f->height = 64; f->pts = pts; f->best_effort_timestamp = pts;
-        f->flags = 1; /* AV_FRAME_FLAG_INTERLACED */
-        f->format = bgra ? 28 /* BGRA */ : 23 /* NV12 */;
-        f->data[0] = (bgra && skip) ? NULL : dummy_buf;
-        f->linesize[0] = bgra ? 256 : 64;
-        *ready = true; *tok = exp ? 5U : 0U; *skipped = (bgra && skip);
-        return 0;
+    (void)h;(void)d;(void)sz; const char* m = getenv("STUB_MODE"); static uint8_t buf[64];
+    if (f->pts != (int64_t)INT64_MIN || f->best_effort_timestamp != (int64_t)INT64_MIN) return -4;
+    f->width = f->height = 64; f->flags = 0; *tok = 0; *skipped = false;
+    if (m && (!strcmp(m, "delay2_fail") || !strcmp(m, "delay2_flush"))) {
+        if (!strcmp(m, "delay2_fail") && ++g_calls == 8) return -1;
+        g_q[g_qlen++] = pts; if (g_qlen <= 2) { *ready = false; return 0; }
+        f->pts = g_q[0]; memmove(g_q, g_q + 1, (size_t)(--g_qlen) * sizeof(g_q[0])); f->format = 28; f->data[0] = buf; f->linesize[0] = 256; *ready = true; return 0;
     }
-    if (mode && strcmp(mode, "fail3") == 0 && ++g_calls >= 3) return -1;
-    f->width = 64; f->height = 64; f->pts = pts; f->best_effort_timestamp = pts; f->flags = 0;
-    f->format = 28; *ready = true; *tok = exp ? 7U : 0U; *skipped = skip;
-    return 0;
+    f->pts = pts;
+    if (m && !strcmp(m, "interlaced")) { f->flags = 1; f->format = bgra ? 28 : 23; f->data[0] = (bgra && skip) ? NULL : buf; f->linesize[0] = bgra ? 256 : 64; *ready = true; *tok = exp ? 5U : 0U; *skipped = (bgra && skip); return 0; }
+    if (m && !strcmp(m, "fail3") && ++g_calls >= 3) return -1;
+    f->format = (m && !strcmp(m, "fmtchg") && ++g_calls >= 2) ? 0 : 28; *ready = true; *tok = exp ? 7U : 0U; *skipped = skip; return 0;
 }
-status_t renku_hw_video_flush(void* h, bool b, bool e, bool s, struct AVFrame* f, bool* r, uint32* t, bool* sk) {
-    (void)h;(void)b;(void)e;(void)s;(void)f;(void)t;(void)sk; *r = false; return (status_t)(-2147483647 - 1 + 10); /* B_LAST_BUFFER_ERROR stub match */
-}
+status_t renku_hw_video_flush(void* h, bool b, bool e, bool s, struct AVFrame* f, bool* r, uint32* t, bool* sk) { (void)h;(void)b;(void)e;(void)s;(void)f;(void)t;(void)sk; const char* m = getenv("STUB_MODE"); *r = false; return (m && !strcmp(m, "delay2_flush")) ? -1 : -5; }
 '''
 
 HOST_CPP = r'''
 #include <assert.h>
-#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <limits.h>
-
-typedef int32_t status_t; typedef int64_t int64; typedef int32_t int32; typedef uint32_t uint32; typedef uintptr_t addr_t; typedef int64_t bigtime_t;
-enum { B_OK = 0, B_ERROR = -1, B_NO_INIT = -2, B_NO_MEMORY = -3, B_BAD_DATA = -4, B_LAST_BUFFER_ERROR = -5 };
-#define B_PRId32 "d"
+#include "SupportDefs.h"
+#define LIBAVUTIL_VERSION_MAJOR 59
 #define B_PRId64 "lld"
 #define TRACE(...)
 #define DO_PROFILING 0
-#define USE_SWS_FOR_COLOR_SPACE_CONVERSION 1
-enum color_space { B_NO_COLOR_SPACE = 0, B_RGB32 = 1 };
-enum AVCodecID { AV_CODEC_ID_H264 = 27 };
-enum AVPixelFormat { AV_PIX_FMT_NONE = -1, AV_PIX_FMT_YUV420P = 0, AV_PIX_FMT_NV12 = 23, AV_PIX_FMT_BGRA = 28 };
-enum AVFieldOrder { AV_FIELD_UNKNOWN = 0, AV_FIELD_PROGRESSIVE = 1 };
 #define AV_FRAME_FLAG_INTERLACED 1
 #define AV_PKT_FLAG_KEY 1
 #define AV_NOPTS_VALUE ((int64_t)INT64_MIN)
@@ -84,140 +65,93 @@ enum AVFieldOrder { AV_FIELD_UNKNOWN = 0, AV_FIELD_PROGRESSIVE = 1 };
 #define AVERROR_EOF (-541478725)
 #define EAGAIN 11
 #define AV_TS_MAX_STRING_SIZE 32
-struct AVRational { int num, den; };
-struct AVCodec {}; struct SwrContext {}; struct AVFilterContext {}; struct AVFilterGraph {};
-class Decoder {}; class Reader {}; struct media_format {}; struct media_codec_info {};
+enum color_space { B_NO_COLOR_SPACE = 0, B_RGB32 = 1 }; enum AVCodecID { AV_CODEC_ID_H264 = 27 };
+enum AVPixelFormat { AV_PIX_FMT_NONE = -1, AV_PIX_FMT_YUV420P = 0, AV_PIX_FMT_NV12 = 23, AV_PIX_FMT_BGRA = 28 };
+enum AVFieldOrder { AV_FIELD_UNKNOWN = 0, AV_FIELD_PROGRESSIVE = 1 };
+struct AVRational { int num, den; }; struct media_header { int64_t start_time; size_t size_used; };
 struct AVCodecContext { enum AVPixelFormat pix_fmt; enum AVFieldOrder field_order; AVRational time_base; int width, height; };
 struct AVPacket { uint8_t* data; int size; int64_t pts, dts, duration, pos; int stream_index, flags; };
 struct AVFrame { int format, width, height, flags; int64_t pts, best_effort_timestamp; uint8_t* data[4]; int linesize[4]; };
-struct SwsContext { int dummy; };
-typedef void (*gfx_convert_func)(void);
-struct media_raw_video_display { int line_width, line_count, bytes_per_row; };
-struct media_header { int64_t start_time; size_t size_used; struct { struct { int32 bytes_per_row; } raw_video; } u; };
 struct media_decode_info { void* codec_data; size_t codec_data_size; };
-
-static int sSwQueued = 0, sSwTotalFed = 0, sChunkIdx = 0, sHandleCalls = 0, sLastPixFmt = -1, sLastFlags = 0, sEofAt = 99;
+static int sSwQ, sSwDelay, sSwEagain, sSwFlushing, sIdx, sKeyMod = 99, sHandled, sFmt = -1, sEof = 99, sEagainHits; static int64_t sSwPts[32], sOutPts[32];
 static void av_ts_make_time_string(char* b, int64_t, AVRational*) { b[0] = 0; }
-static AVPacket* av_packet_clone(const AVPacket* src) {
-    AVPacket* p = (AVPacket*)calloc(1, sizeof(*p)); *p = *src;
-    p->data = (uint8_t*)malloc(src->size); memcpy(p->data, src->data, src->size); return p;
-}
+static AVPacket* av_packet_clone(const AVPacket* s) { AVPacket* p = (AVPacket*)calloc(1, sizeof(*p)); *p = *s; p->data = (uint8_t*)malloc(s->size); memcpy(p->data, s->data, s->size); return p; }
 static void av_packet_free(AVPacket** p) { if (p && *p) { free((*p)->data); free(*p); *p = NULL; } }
-static void av_frame_unref(AVFrame* f) { memset(f, 0, sizeof(*f)); }
-static void avcodec_flush_buffers(AVCodecContext*) { sSwQueued = 0; }
-static int avcodec_send_packet(AVCodecContext*, const AVPacket* pkt) { if (pkt) { sSwQueued++; sSwTotalFed++; } return 0; }
-static int avcodec_receive_frame(AVCodecContext*, AVFrame* f) {
-    if (sSwQueued <= 0) return sChunkIdx >= sEofAt ? AVERROR_EOF : AVERROR(EAGAIN);
-    sSwQueued--; f->width = 64; f->height = 64; f->format = AV_PIX_FMT_YUV420P;
-    f->pts = f->best_effort_timestamp = sSwTotalFed * 100; f->flags = 0; return 0;
-}
-static void sws_freeContext(SwsContext*) {}
-static void av_freep(void* p) { void** pp = (void**)p; if (*pp) { free(*pp); *pp = NULL; } }
-static int av_image_alloc(uint8_t* d[4], int ls[4], int w, int h, AVPixelFormat, int) { d[0] = (uint8_t*)calloc(w * h, 4); ls[0] = w; return 0; }
-
-#define LIBAVUTIL_VERSION_MAJOR 59
+static void av_frame_unref(AVFrame* f) { memset(f, 0, sizeof(*f)); f->pts = f->best_effort_timestamp = AV_NOPTS_VALUE; }
+static void avcodec_flush_buffers(AVCodecContext*) { sSwQ = sSwFlushing = 0; }
+static int avcodec_send_packet(AVCodecContext*, const AVPacket* pkt) { if (!pkt) { sSwFlushing = 1; return 0; } if (sSwEagain && !sSwQ) { sSwEagain = 0; sEagainHits++; sSwPts[sSwQ++] = 100; return AVERROR(EAGAIN); } sSwPts[sSwQ++] = pkt->pts; return 0; }
+static int avcodec_receive_frame(AVCodecContext*, AVFrame* f) { if (!sSwQ || (!sSwFlushing && sSwQ <= sSwDelay)) return (!sSwQ && sSwFlushing) ? AVERROR_EOF : AVERROR(EAGAIN); f->width = f->height = 64; f->format = AV_PIX_FMT_YUV420P; f->flags = 0; f->pts = f->best_effort_timestamp = sSwPts[0]; memmove(sSwPts, sSwPts + 1, (size_t)(--sSwQ) * sizeof(sSwPts[0])); return 0; }
 #include "VideoOverlayIO.h"
 #include "HwVideoDecoderLoader.h"
-'''
-
-AVCODEC_CLASS = r'''
 class AVCodecDecoder {
 public:
-    media_header fHeader; int64 fFrame; bool fIsAudio; const AVCodec* fCodec; AVCodecContext* fCodecContext;
-    uint8_t* fDecodedData; size_t fDecodedDataSizeInBytes; uint8_t* fConvertTarget; bool fConvertedToTarget;
-    AVFrame* fPostProcessedDecodedPicture; AVFrame* fRawDecodedPicture; AVPixelFormat fDecodedPixelFormat;
-    color_space fOutputColorSpace; int32 fOutputWidth, fOutputHeight;
-    uint8_t* fChunkBuffer; size_t fChunkBufferSize; AVPacket* fTempPacket; SwsContext* fSwsContext;
+    media_header fHeader; int64 fFrame; AVCodecContext* fCodecContext; uint8_t* fDecodedData; size_t fDecodedDataSizeInBytes;
+    uint8_t* fConvertTarget; bool fConvertedToTarget; AVFrame* fRawDecodedPicture; AVPixelFormat fDecodedPixelFormat;
+    color_space fOutputColorSpace; int32 fOutputWidth, fOutputHeight; size_t fChunkBufferSize; AVPacket* fTempPacket;
     HwVideoDecoderBridge* fHwVideo; renku_video_overlay_io* fHwOverlayIo; uint32 fHwScanoutToken;
     bool fHwSkippedCpuCopy, fHwInterlacedSeen, fHwFormatChangePending, fTempPacketRecorded;
-    AVPacket** fHwGopPackets; size_t fHwGopCount, fHwGopBytes; int64 fHwGopDecodedCount, fHwSoftwareSkipCount; bool fHwGopOverflow;
-    uint8_t fDummyPkt[4];
-    AVCodecDecoder() { memset(this, 0, sizeof(*this)); fRawDecodedPicture = new AVFrame(); fTempPacket = new AVPacket(); fCodecContext = new AVCodecContext(); fOutputColorSpace = B_RGB32; fDecodedPixelFormat = AV_PIX_FMT_NONE; }
-    ~AVCodecDecoder() { _ClearHwGopHistory(); free(fHwGopPackets); delete fHwVideo; delete fRawDecodedPicture; delete fTempPacket; delete fCodecContext; }
+    AVPacket** fHwGopPackets; size_t fHwGopCount, fHwGopBytes, fHwCurrGopStart, fHwReplayIndex;
+    int64 fHwGopDecodedCount, fHwLastPts, fHwSoftwareSkipPts, fHwSoftwareSkipCount; bool fHwGopOverflow; uint8_t fDummy[4];
+    AVCodecDecoder() { memset(this, 0, sizeof(*this)); fRawDecodedPicture = new AVFrame(); fTempPacket = new AVPacket(); fCodecContext = new AVCodecContext(); fOutputColorSpace = B_RGB32; fDecodedPixelFormat = AV_PIX_FMT_NONE; fHwLastPts = fHwSoftwareSkipPts = AV_NOPTS_VALUE; }
+    ~AVCodecDecoder() { _PruneHwGop(fHwGopCount); free(fHwGopPackets); delete fHwVideo; delete fRawDecodedPicture; delete fTempPacket; delete fCodecContext; }
     void _ResetTempPacket() { fTempPacket->size = 0; fTempPacket->data = NULL; fTempPacketRecorded = false; }
     status_t _LoadNextChunkIfNeededAndAssignStartTime() {
         if (fTempPacket->size > 0) return B_OK;
-        if (sChunkIdx >= sEofAt) return B_LAST_BUFFER_ERROR;
-        fDummyPkt[0] = (uint8_t)sChunkIdx; fTempPacket->data = fDummyPkt; fTempPacket->size = 4;
-        fTempPacket->flags = (sChunkIdx == 0) ? AV_PKT_FLAG_KEY : 0;
-        fTempPacket->pts = fTempPacket->dts = (sChunkIdx + 1) * 100; sChunkIdx++; return B_OK;
+        if (sIdx >= sEof) return B_LAST_BUFFER_ERROR;
+        fDummy[0] = (uint8_t)sIdx; fTempPacket->data = fDummy; fTempPacket->size = 4; fTempPacket->flags = (sIdx % sKeyMod == 0) ? AV_PKT_FLAG_KEY : 0; fTempPacket->pts = fTempPacket->dts = (sIdx + 1) * 100; sIdx++; return B_OK;
     }
     status_t _HandleNewVideoFrameAndUpdateSystemState() {
-        if (fOutputWidth == 0) { fOutputWidth = fRawDecodedPicture->width; fOutputHeight = fRawDecodedPicture->height; fDecodedPixelFormat = (AVPixelFormat)fRawDecodedPicture->format; }
-        else if (fRawDecodedPicture->format != fDecodedPixelFormat) {
-            if (!fHwFormatChangePending) return B_LAST_BUFFER_ERROR;
-            fHwFormatChangePending = false; fDecodedPixelFormat = (AVPixelFormat)fRawDecodedPicture->format;
-        } else fHwFormatChangePending = false;
-        sHandleCalls++; sLastPixFmt = fRawDecodedPicture->format; sLastFlags = fRawDecodedPicture->flags;
-        fHeader.size_used = 64 * 64 * 4; fDecodedData = fDummyPkt; fConvertedToTarget = true; fFrame++; return B_OK;
+        if (!fOutputWidth) { fOutputWidth = fRawDecodedPicture->width; fOutputHeight = fRawDecodedPicture->height; fDecodedPixelFormat = (AVPixelFormat)fRawDecodedPicture->format; }
+        else if (fRawDecodedPicture->format != fDecodedPixelFormat) { if (!fHwFormatChangePending) return B_LAST_BUFFER_ERROR; fHwFormatChangePending = false; fDecodedPixelFormat = (AVPixelFormat)fRawDecodedPicture->format; }
+        else fHwFormatChangePending = false;
+        assert(fRawDecodedPicture->best_effort_timestamp == fRawDecodedPicture->pts);
+        sOutPts[sHandled++] = fRawDecodedPicture->best_effort_timestamp; sFmt = fRawDecodedPicture->format; fHeader.size_used = 64 * 64 * 4; fDecodedData = fDummy; fConvertedToTarget = true; fFrame++; return B_OK;
     }
-    void _ClearHwGopHistory();
-    void _RecordHwGopPacket(const AVPacket* packet);
-    void _HwDecodeOptions(bool* wantBgra, bool* exportScanout, bool* skipCpuCopy) const;
-    bool _ReplayHwGop(bool stayOnHw, bool* gotFrame);
-    status_t _FinishHwFrame(bool exportScanout, bool skipCpuCopy, uint32 scanoutToken, bool skippedCpu, bool canReplayGop);
-    status_t _DecodeNextVideoFrame();
-    status_t _FlushOneVideoFrameFromDecoderBuffer() {
-        bool w=0,e=0,s=0,r=0,sk=0; uint32 tok=0; _HwDecodeOptions(&w,&e,&s);
-        status_t rc = fHwVideo->FlushDrain(w, e, s, fRawDecodedPicture, &r, &tok, &sk);
-        if (rc != B_OK || !r) { fHwVideo->Reset(); _ClearHwGopHistory(); return B_LAST_BUFFER_ERROR; }
-        return B_OK;
-    }
-    status_t _DecodeVideo(void* outBuffer, int64* outFrameCount, media_header* mediaHeader, media_decode_info* info);
+    void _ResetHwState(bool); void _PruneHwGop(size_t); void _RecordHwGopPacket(const AVPacket*); bool _ShouldSkipHwReplayFrame(); bool _DrainHwSwReplay(bool*); bool _ReplayHwGop(bool, bool*);
+    status_t _FinishHwFrame(bool, bool, uint32, bool, bool*); status_t _DecodeHwVideoFrame(bool, bool*); status_t _DecodeNextVideoFrame(); status_t _FlushOneVideoFrameFromDecoderBuffer(); status_t _DecodeVideo(void*, int64*, media_header*, media_decode_info*);
 };
 '''
 
-TESTS_MAIN = r'''
+MAIN_CPP = r'''
+static void run_seq(const char* mode, int n, int keyMod, int swDelay, int swEagain, bool expHwNull) {
+    setenv("STUB_MODE", mode, 1); sIdx = sSwQ = sSwFlushing = sHandled = sEagainHits = 0; sEof = n; sKeyMod = keyMod; sSwDelay = swDelay; sSwEagain = swEagain;
+    uint8_t out[64 * 64 * 4] = {}; int64 cnt = 0; media_header hdr = {};
+    AVCodecDecoder d; d.fHwVideo = HwVideoDecoderBridge::Create(AV_CODEC_ID_H264, 64, 64, NULL, 0); assert(d.fHwVideo);
+    for (int f = 0; f < n; f++) assert(d._DecodeVideo(out, &cnt, &hdr, NULL) == B_OK && cnt == 1);
+    assert((d.fHwVideo == NULL) == expHwNull && sHandled == n && d._DecodeVideo(out, &cnt, &hdr, NULL) == B_LAST_BUFFER_ERROR);
+    for (int f = 0; f < n; f++) assert(sOutPts[f] == (f + 1) * 100);
+    if (swEagain) assert(sEagainHits == 1);
+}
 int main(int argc, char** argv) {
-    if (argc > 1 && argv[1][0] == 'b') { assert(!HwVideoDecoderBridge::Create(AV_CODEC_ID_H264, 1920, 1080, NULL, 0)); return 0; }
-    // 1. Mid-stream fail at frame 3 on a short 1-keyframe clip (no later keyframe!): GOP replay delivers frame 3+ without ending
-    setenv("STUB_MODE", "fail3", 1); sChunkIdx = 0; sEofAt = 4; sSwQueued = 0; sSwTotalFed = 0; sHandleCalls = 0;
-    {
-        AVCodecDecoder dec; dec.fHwVideo = HwVideoDecoderBridge::Create(AV_CODEC_ID_H264, 64, 64, NULL, 0); assert(dec.fHwVideo != NULL);
-        uint8_t out[64 * 64 * 4] = {}; int64 cnt = 0; media_header hdr = {}; renku_video_overlay_io io = {RENKU_VIDEO_OVERLAY_MAGIC, RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT | RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY, 0,0,0,0, 1, {42,0,0,0}};
-        media_decode_info info = { &io, sizeof(io) };
-        for (int f = 0; f < 4; f++) {
-            assert(dec._DecodeVideo(out, &cnt, &hdr, &info) == B_OK && cnt == 1);
-            assert(io.in_release_count == 0);
-        }
-        assert(dec.fHwVideo == NULL && sHandleCalls == 4); // seamlessly decoded all 4 frames across fallback!
-        assert(dec._DecodeVideo(out, &cnt, &hdr, &info) == B_LAST_BUFFER_ERROR);
-    }
-    // 2. Interlaced video (frame 1 arrives BGRA+interlaced with skipCpuCopy): re-decodes in NV12, clears skippedCpu, frame 2 continues cleanly!
-    setenv("STUB_MODE", "interlaced", 1); sChunkIdx = 0; sEofAt = 3; sHandleCalls = 0;
-    {
-        AVCodecDecoder dec; dec.fHwVideo = HwVideoDecoderBridge::Create(AV_CODEC_ID_H264, 64, 64, NULL, 0);
-        uint8_t out[64 * 64 * 4] = {}; int64 cnt = 0; media_header hdr = {}; renku_video_overlay_io io = {RENKU_VIDEO_OVERLAY_MAGIC, RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT | RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY, 0,0,0,0, 0, {}};
-        media_decode_info info = { &io, sizeof(io) };
-        assert(dec._DecodeVideo(out, &cnt, &hdr, &info) == B_OK && dec.fHwInterlacedSeen && !dec.fHwSkippedCpuCopy && dec.fHwScanoutToken == 0 && sLastPixFmt == AV_PIX_FMT_NV12);
-        assert(dec._DecodeVideo(out, &cnt, &hdr, &info) == B_OK && sLastPixFmt == AV_PIX_FMT_NV12);
-    }
-    // 3. Clean EOF preserves fHwVideo across seek/loop back!
-    setenv("STUB_MODE", "ok", 1); sChunkIdx = 0; sEofAt = 1; sHandleCalls = 0;
-    {
-        AVCodecDecoder dec; dec.fHwVideo = HwVideoDecoderBridge::Create(AV_CODEC_ID_H264, 64, 64, NULL, 0);
-        uint8_t out[64 * 64 * 4] = {}; int64 cnt = 0; media_header hdr = {};
-        assert(dec._DecodeVideo(out, &cnt, &hdr, NULL) == B_OK);
-        assert(dec._DecodeVideo(out, &cnt, &hdr, NULL) == B_LAST_BUFFER_ERROR && dec.fHwVideo != NULL);
-        sChunkIdx = 0; dec.fHwVideo->Reset();
-        assert(dec._DecodeVideo(out, &cnt, &hdr, NULL) == B_OK && sHandleCalls == 2);
-    }
+    if (argc > 1 && argv[1][0] == 'b') { assert(HwVideoDecoderBridge::Create(AV_CODEC_ID_H264, 1920, 1080, NULL, 0) == NULL); return 0; }
+    uint8_t out[64 * 64 * 4] = {}; int64 cnt = 0; media_header hdr = {}; const uint32 kReq = RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT | RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY;
+    run_seq("fail3", 4, 99, 0, 0, true); run_seq("delay2_fail", 8, 4, 0, 1, true); run_seq("delay2_flush", 6, 4, 2, 0, true);
+    setenv("STUB_MODE", "interlaced", 1); sIdx = sHandled = 0; sEof = 3; sKeyMod = 99;
+    { AVCodecDecoder d; d.fHwVideo = HwVideoDecoderBridge::Create(AV_CODEC_ID_H264, 64, 64, NULL, 0); renku_video_overlay_io io = {RENKU_VIDEO_OVERLAY_MAGIC, kReq, 0,0,0,0, 1, {42,0,0,0}}; media_decode_info inf = {&io, sizeof(io)};
+      assert(d._DecodeVideo(out, &cnt, &hdr, &inf) == B_OK && io.in_release_count == 0 && d.fHwInterlacedSeen && !d.fHwSkippedCpuCopy && !d.fHwScanoutToken && sFmt == AV_PIX_FMT_NV12);
+      assert(d._DecodeVideo(out, &cnt, &hdr, &inf) == B_OK && sFmt == AV_PIX_FMT_NV12); }
+    setenv("STUB_MODE", "ok", 1); sIdx = sHandled = 0; sEof = 1;
+    { AVCodecDecoder d; d.fHwVideo = HwVideoDecoderBridge::Create(AV_CODEC_ID_H264, 64, 64, NULL, 0);
+      assert(d._DecodeVideo(out, &cnt, &hdr, NULL) == B_OK && d._DecodeVideo(out, &cnt, &hdr, NULL) == B_LAST_BUFFER_ERROR && d.fHwVideo);
+      sIdx = 0; d.fHwVideo->Reset(); assert(d._DecodeVideo(out, &cnt, &hdr, NULL) == B_OK && sHandled == 2); }
+    setenv("STUB_MODE", "fmtchg", 1); sIdx = sHandled = 0; sEof = 3;
+    { AVCodecDecoder d; d.fHwVideo = HwVideoDecoderBridge::Create(AV_CODEC_ID_H264, 64, 64, NULL, 0); renku_video_overlay_io io = {RENKU_VIDEO_OVERLAY_MAGIC, kReq, 0,0,0,0, 0, {}}; media_decode_info inf = {&io, sizeof(io)};
+      assert(d._DecodeVideo(out, &cnt, &hdr, &inf) == B_OK && io.out_scanout_token == 7U); int rb = 0, ra = 0; unsigned lr = 0; sscanf(d.fHwVideo->DriverName(), "rel=%d", &rb);
+      assert(d._DecodeVideo(out, &cnt, &hdr, &inf) == B_LAST_BUFFER_ERROR && !d.fHwScanoutToken && !d.fHwSkippedCpuCopy && !io.out_scanout_token);
+      sscanf(d.fHwVideo->DriverName(), "rel=%d,last=%u", &ra, &lr); assert(ra == rb + 1 && lr == 7U); }
     puts("hw_video_fallback_test: PASS"); return 0;
 }
 '''
 
-prog = '\n'.join([HOST_CPP, AVCODEC_CLASS, hw_block_src, decode_video_src, TESTS_MAIN])
+SDEFS = '#pragma once\ntypedef int32_t status_t; typedef int64_t int64; typedef int32_t int32; typedef uint32_t uint32;\nenum { B_OK = 0, B_ERROR = -1, B_NO_INIT = -2, B_NO_MEMORY = -3, B_BAD_DATA = -4, B_LAST_BUFFER_ERROR = -5 };\n'
+AVSTUB = '#define LIBAVUTIL_VERSION_MAJOR 59\n#include <stdint.h>\nenum AVCodecID { AV_CODEC_ID_H264 = 27 };\nstruct AVFrame { int format, width, height, flags; int64_t pts, best_effort_timestamp; uint8_t* data[4]; int linesize[4]; };\n'
 with tempfile.TemporaryDirectory() as d:
-    (pathlib.Path(d) / 'avcodec.h').write_text('/* mock */\n')
-    (pathlib.Path(d) / 'SupportDefs.h').write_text('typedef uint32_t uint32;\n')
-    (pathlib.Path(d) / 'stub.c').write_text(STUB_C)
-    (pathlib.Path(d) / 'host.cpp').write_text(prog)
-    plugins_dir = pathlib.Path(d) / 'plugins'
-    plugins_dir.mkdir()
-    so, exe = str(plugins_dir / '10_hw_video_stub.so'), f'{d}/host'
-    subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', f'{d}/stub.c', '-o', so], check=True)
-    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter',
-        '-fsanitize=address,undefined', f'-DHW_VIDEO_DECODER_ADDONS_DIR="{plugins_dir}"',
-        '-I', d, '-I', str(INC), '-I', str(OVERLAY_INC), f'{d}/host.cpp', '-ldl', '-lpthread', '-o', exe], check=True)
+    for fn, txt in [('avcodec.h', '/* host stub */\n'), ('SupportDefs.h', SDEFS), ('stub.c', STUB_C), ('host.cpp', '\n'.join([HOST_CPP, hw_src, dv_src, fl_src, MAIN_CPP])), ('loader.cpp', AVSTUB + '#include "HwVideoDecoderLoader.cpp"\n')]:
+        (pathlib.Path(d) / fn).write_text(txt)
+    pdir = pathlib.Path(d) / 'plugins'; pdir.mkdir()
+    so, exe, ufile = str(pdir / '10_hw_video_stub.so'), f'{d}/host', pathlib.Path(d) / 'unloaded'
+    subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', '-I', d, '-I', str(MEDIA_INC), f'{d}/stub.c', '-o', so], check=True)
+    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter', '-fsanitize=address,undefined', f'-DHW_VIDEO_DECODER_ADDONS_DIR="{pdir}"', '-I', d, '-I', str(INC), '-I', str(MEDIA_INC), f'{d}/host.cpp', f'{d}/loader.cpp', '-ldl', '-lpthread', '-o', exe], check=True)
     subprocess.run([exe, 'bad'], env=dict(os.environ, STUB_BAD_ABI='1'), check=True)
-    subprocess.run([exe], check=True)
+    subprocess.run([exe], env=dict(os.environ, STUB_UNLOAD_FILE=str(ufile)), check=True)
+    assert ufile.read_text() == 'unloaded', 'plugin destructor did not run on registry teardown'

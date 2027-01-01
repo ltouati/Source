@@ -119,6 +119,19 @@ private:
 							const AVFrame *src, enum AVPixelFormat pixfmt,
 							int32 width, int32 height);
 
+			// optional hardware video decoder helpers
+			void		_ResetHwState(bool destroyBridge);
+			void		_PruneHwGop(size_t dropCount);
+			void		_RecordHwGopPacket(const AVPacket* packet);
+			bool		_ShouldSkipHwReplayFrame();
+			bool		_DrainHwSwReplay(bool* gotFrame);
+			bool		_ReplayHwGop(bool stayOnHw, bool* gotFrame);
+			status_t	_FinishHwFrame(bool exportScanout, bool skipCpuCopy,
+							uint32 scanoutToken, bool skippedCpu,
+							bool* continueInSoftware);
+			status_t	_DecodeHwVideoFrame(bool flush,
+							bool* continueInSoftware);
+
 			media_header		fHeader;
 									// Contains the properties of the current
 									// decoded audio / video frame
@@ -198,17 +211,6 @@ private:
 			int32				fLastHeight;
 			enum AVPixelFormat	fLastPixfmt;
 
-			void				_ClearHwGopHistory();
-			void				_RecordHwGopPacket(const AVPacket* packet);
-			void				_HwDecodeOptions(bool* wantBgra,
-									bool* exportScanout,
-									bool* skipCpuCopy) const;
-			bool				_ReplayHwGop(bool stayOnHw,
-									bool* gotFrame);
-			status_t			_FinishHwFrame(bool exportScanout,
-									bool skipCpuCopy, uint32 scanoutToken,
-									bool skippedCpu, bool canReplayGop);
-
 			HwVideoDecoderBridge*	fHwVideo;
 			struct renku_video_overlay_io* fHwOverlayIo;
 			uint32				fHwScanoutToken;
@@ -219,7 +221,11 @@ private:
 			AVPacket**			fHwGopPackets;
 			size_t				fHwGopCount;
 			size_t				fHwGopBytes;
+			size_t				fHwCurrGopStart;
+			size_t				fHwReplayIndex;
 			int64				fHwGopDecodedCount;
+			int64				fHwLastPts;
+			int64				fHwSoftwareSkipPts;
 			int64				fHwSoftwareSkipCount;
 			bool				fHwGopOverflow;
 };
