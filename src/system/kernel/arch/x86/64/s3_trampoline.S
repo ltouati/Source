@@ -122,6 +122,8 @@ FUNCTION(x86_64_s3_save_ap_context):
 FUNCTION_END(x86_64_s3_save_ap_context)
 
 FUNCTION(x86_64_s3_restore_context):
+	/* Switch to the kernel stack before CR3 drops the low identity map. */
+	movq	S3_CTX_RSP(%rdi), %rsp
 	/* Restore CR4 before CR3 for PCIDE safety. */
 	movq	S3_CTX_CR4(%rdi), %rax
 	movq	%rax, %cr4
