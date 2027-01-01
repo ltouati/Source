@@ -77,6 +77,80 @@ static int32 sApParked[SMP_MAX_CPUS];
 static int32 sApOnline[SMP_MAX_CPUS];
 static uint64 sSavedBspTsc = 0;
 static uint64 sWakeTscDelta = 0;
+static uint32 sSavedLpcPmbase = 0;
+static uint32 sSavedLpcAcpiCntl = 0;
+static bool sHasSavedLpcAcpi = false;
+
+static const uint16 kPciMech1ReqPort = 0xcf8;
+static const uint16 kPciMech1DataPort = 0xcfc;
+static const uint32 kVendorIntel = 0x8086;
+static const uint32 kClassIsaBridge = 0x0601;
+static const uint32 kLpcPmbaseOffset = 0x40;
+static const uint32 kLpcAcpiCntlOffset = 0x44;
+static const uint32 kLpcAcpiEnable = 0x80;
+
+static uint32
+pci_mech1_read32(uint8 bus, uint8 device, uint8 function, uint8 offset)
+{
+	uint32 addr = 0x80000000U | ((uint32)bus << 16) | ((uint32)device << 11)
+		| ((uint32)function << 8) | (offset & 0xfc);
+	out32(addr, kPciMech1ReqPort);
+	return in32(kPciMech1DataPort);
+}
+
+static void
+pci_mech1_write32(uint8 bus, uint8 device, uint8 function, uint8 offset,
+	uint32 value)
+{
+	uint32 addr = 0x80000000U | ((uint32)bus << 16) | ((uint32)device << 11)
+		| ((uint32)function << 8) | (offset & 0xfc);
+	out32(addr, kPciMech1ReqPort);
+	out32(value, kPciMech1DataPort);
+}
+
+static bool
+is_intel_lpc_bridge()
+{
+	uint32 vendorDevice = pci_mech1_read32(0, 31, 0, 0x00);
+	uint32 classRev = pci_mech1_read32(0, 31, 0, 0x08);
+	return (vendorDevice & 0xffff) == kVendorIntel
+		&& ((classRev >> 16) & 0xffff) == kClassIsaBridge;
+}
+
+static void
+save_intel_lpc_acpi()
+{
+	sHasSavedLpcAcpi = false;
+	if (!is_intel_lpc_bridge())
+		return;
+
+	uint32 pmbase = pci_mech1_read32(0, 31, 0, kLpcPmbaseOffset);
+	uint32 acpiCntl = pci_mech1_read32(0, 31, 0, kLpcAcpiCntlOffset);
+	if ((acpiCntl & kLpcAcpiEnable) != 0 && (pmbase & 0xff80) != 0) {
+		sSavedLpcPmbase = pmbase;
+		sSavedLpcAcpiCntl = acpiCntl;
+		sHasSavedLpcAcpi = true;
+	}
+}
+
+static void
+restore_intel_lpc_acpi_if_needed()
+{
+	if (!sHasSavedLpcAcpi || !is_intel_lpc_bridge())
+		return;
+
+	uint32 curPmbase = pci_mech1_read32(0, 31, 0, kLpcPmbaseOffset);
+	uint32 curAcpiCntl = pci_mech1_read32(0, 31, 0, kLpcAcpiCntlOffset);
+	if ((curAcpiCntl & kLpcAcpiEnable) != 0 && curPmbase == sSavedLpcPmbase)
+		return;
+
+	dprintf("s3: restoring Intel LPC PMBASE/ACPI_CNTL "
+		"(0x40: %#" B_PRIx32 "->%#" B_PRIx32
+		", 0x44: %#" B_PRIx32 "->%#" B_PRIx32 ")\n",
+		curPmbase, sSavedLpcPmbase, curAcpiCntl, sSavedLpcAcpiCntl);
+	pci_mech1_write32(0, 31, 0, kLpcPmbaseOffset, sSavedLpcPmbase);
+	pci_mech1_write32(0, 31, 0, kLpcAcpiCntlOffset, sSavedLpcAcpiCntl);
+}
 
 static inline bool
 is_amd_de_cfg_supported()
@@ -458,6 +532,7 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 
 	cpu_status irqs = disable_interrupts();
 	save_cpu_msrs_and_fpu(&sCpuState[0]);
+	save_intel_lpc_acpi();
 	sSavedBspTsc = x86_read_msr(IA32_MSR_TSC);
 	sWakeTscDelta = 0;
 	status_t ioapicStatus = ioapic_suspend();
@@ -468,6 +543,7 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 	if (!wokeFromS3)
 		s3_set_tss_busy_bit(tss_gdt_entry(&sCpuState[0].ctx));
 	if (wokeFromS3) {
+		restore_intel_lpc_acpi_if_needed();
 		uint64 nowTsc = x86_read_msr(IA32_MSR_TSC);
 		int64 delta = (int64)(sSavedBspTsc - nowTsc);
 		if (delta > 0)
