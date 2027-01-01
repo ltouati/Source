@@ -340,6 +340,18 @@ test_s2idle_direct_and_no_gpu_microvm()
 	CHECK(!log.Has("hide_progress"), "hide skipped when not shown");
 	CHECK(log.Has("restore_display"), "display restored");
 	CHECK(log.Has("restore_wifi"), "wifi restored");
+
+	// Opt-in Wi-Fi teardown: NULL wifi hooks keep Wi-Fi associated cleanly.
+	TraceLog keepWifiLog;
+	SleepCoordinatorOps keepWifiOps = make_ops(&keepWifiLog);
+	keepWifiOps.disable_wifi = NULL;
+	keepWifiOps.restore_wifi = NULL;
+	SleepResult keepWifiRes = power_execute_sleep_sequence(kSleepModeS2Idle, 0,
+		&keepWifiOps);
+	CHECK(keepWifiRes.status == B_OK, "keep-wifi s2idle ok");
+	CHECK(keepWifiRes.progress_shown, "keep-wifi progress shown");
+	CHECK(!keepWifiLog.Has("disable_wifi"), "wifi disable skipped");
+	CHECK(!keepWifiLog.Has("restore_wifi"), "wifi restore skipped");
 }
 
 

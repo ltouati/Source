@@ -16,10 +16,13 @@
 #include "resume_progress_window.h"
 #include "sleep_policy.h"
 
+#include <FindDirectory.h>
 #include <OS.h>
+#include <Path.h>
 #include <Server.h>
 #include <system_suspend_defs.h>
 
+#include <driver_settings.h>
 #include <map>
 #include <new>
 #include <string.h>
@@ -209,25 +212,44 @@ send_sleep_reply(port_id replyPort, const SleepResult& result,
 }
 
 
+static bool
+should_disable_wifi_for_sleep()
+{
+	bool disableWifi = false;
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
+		&& path.Append("power_daemon") == B_OK) {
+		void* settings = load_driver_settings(path.Path());
+		if (settings != NULL) {
+			disableWifi = get_driver_boolean_parameter(settings,
+				"lid_closed_disable_wifi", false, true);
+			unload_driver_settings(settings);
+		}
+	}
+	return disableWifi;
+}
+
+
 static status_t
 sleep_worker_entry(void* cookie)
 {
 	SleepWorkerArgs* args = static_cast<SleepWorkerArgs*>(cookie);
 	SleepFlagGuard flagGuard(args->sleepInProgress);
 
+	bool toggleWifi = should_disable_wifi_for_sleep();
 	DaemonSleepContext ctx;
 	SleepCoordinatorOps ops;
 	ops.context = &ctx;
 	ops.suspend_display = daemon_suspend_display;
 	ops.pause_gpu_microvm = daemon_pause_gpu;
-	ops.disable_wifi = daemon_disable_wifi;
+	ops.disable_wifi = toggleWifi ? daemon_disable_wifi : NULL;
 	ops.enter_s3 = daemon_enter_s3;
 	ops.enter_s2idle = daemon_enter_s2idle;
 	ops.resume_gpu_microvm = daemon_resume_gpu;
 	ops.restore_display = daemon_restore_display;
 	ops.show_resume_progress = daemon_show_progress;
 	ops.update_resume_progress = daemon_update_progress;
-	ops.restore_wifi = daemon_restore_wifi;
+	ops.restore_wifi = toggleWifi ? daemon_restore_wifi : NULL;
 	ops.hide_resume_progress = daemon_hide_progress;
 
 	SleepResult result = power_execute_sleep_sequence(args->mode,
