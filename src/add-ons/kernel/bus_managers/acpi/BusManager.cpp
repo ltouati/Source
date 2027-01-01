@@ -810,8 +810,9 @@ prepare_sleep_state(uint8 state, void (*wakeFunc)(void), size_t size)
 				"vector, but we have a physical address >= 4 GB\n");
 		}
 #	endif
-		acpiStatus = AcpiSetFirmwareWakingVector(wakeVector.address,
-			wakeVector.address);
+		// Pass 0 for PhysicalAddress64 (X_FirmwareWakingVector) so UEFI
+		// firmware enters the x86 S3 wakeup trampoline in 16-bit real mode.
+		acpiStatus = AcpiSetFirmwareWakingVector(wakeVector.address, 0);
 		if (acpiStatus != AE_OK)
 			return B_ERROR;
 	}
