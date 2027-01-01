@@ -7,6 +7,8 @@
 
 #include "ProcessController.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +31,7 @@
 #include <Screen.h>
 #include <TextView.h>
 
+#include <driver_settings.h>
 #include <scheduler.h>
 #include <syscalls.h>
 
@@ -40,6 +43,7 @@
 #include "PCWorld.h"
 #include "Preferences.h"
 #include "QuitMenu.h"
+#include "scheduler_policy.h"
 #include "TeamBarMenu.h"
 #include "TeamBarMenuItem.h"
 #include "ThreadBarMenu.h"
@@ -281,34 +285,58 @@ ProcessController::_HandleDebugRequest(team_id team, thread_id thread)
 }
 
 
+static bool
+is_daemon_auto_scheduler_enabled()
+{
+	BPath daemonPath;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &daemonPath) != B_OK
+		|| daemonPath.Append("power_daemon") != B_OK) {
+		return true;
+	}
+	void* settings = load_driver_settings(daemonPath.Path());
+	if (settings == NULL)
+		return true;
+	bool enabled = get_driver_boolean_parameter(settings,
+		"ac_auto_scheduler_mode", true, true);
+	unload_driver_settings(settings);
+	return enabled;
+}
+
+
+static bool
+read_manual_scheduler_pref(int32* savedModeOut)
+{
+	Preferences preferences(kPreferencesFileName, NULL, false);
+	int32 manual = 0;
+	bool hasManual = preferences.ReadInt32(manual, "scheduler_mode_manual");
+	int32 savedMode = 0;
+	bool hasSaved = preferences.ReadInt32(savedMode, "scheduler_mode");
+	if (savedModeOut != NULL && hasSaved)
+		*savedModeOut = savedMode;
+	return hasSaved && power_scheduler_is_manual_override(hasManual, manual,
+		hasSaved, savedMode, SCHEDULER_MODE_POWER_SAVING);
+}
+
+
 void
 ProcessController::_LoadSettings()
 {
-	// On systems with an AC adapter, power_daemon manages the initial
-	// AC/battery scheduler mode; do not clobber it on Deskbar startup.
-	if (access("/dev/power/acpi_ac/0", F_OK) == 0)
+	int32 savedMode = 0;
+	if (!read_manual_scheduler_pref(&savedMode))
 		return;
 
-	Preferences preferences(kPreferencesFileName, NULL, false);
-
-	int32 manual = 0;
-	if (!preferences.ReadInt32(manual, "scheduler_mode_manual") || manual == 0)
-		return;
-
-	int32 currentMode = get_scheduler_mode();
-	int32 savedMode;
-	if (preferences.ReadInt32(savedMode, "scheduler_mode") && currentMode != savedMode)
+	if (get_scheduler_mode() != savedMode)
 		set_scheduler_mode(savedMode);
 }
 
 
 void
-ProcessController::_SaveSettings()
+ProcessController::_SaveSettings(bool manual)
 {
 	Preferences preferences(kPreferencesFileName);
 
 	preferences.SaveInt32(get_scheduler_mode(), "scheduler_mode");
-	preferences.SaveInt32(1, "scheduler_mode_manual");
+	preferences.SaveInt32(manual ? 1 : 0, "scheduler_mode_manual");
 }
 
 
@@ -516,16 +544,35 @@ ProcessController::MessageReceived(BMessage *message)
 
 		case 'Schd':
 		{
-			BMenuItem* source;
-			if (message->FindPointer("source", (void**)&source) != B_OK)
+			bool automatic = false;
+			if (message->FindBool("automatic", &automatic) == B_OK
+				&& automatic) {
+				int32 targetMode = SCHEDULER_MODE_LOW_LATENCY;
+				int acFd = open("/dev/power/acpi_ac/0",
+					O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+				if (acFd >= 0) {
+					uint8 acStatus = 0;
+					ssize_t bytesRead;
+					do {
+						bytesRead = pread(acFd, &acStatus, sizeof(acStatus), 0);
+					} while (bytesRead < 0 && errno == EINTR);
+					close(acFd);
+					if (bytesRead == (ssize_t)sizeof(acStatus)) {
+						targetMode = power_scheduler_mode_for_ac(acStatus != 0,
+							SCHEDULER_MODE_LOW_LATENCY,
+							SCHEDULER_MODE_POWER_SAVING);
+					}
+				}
+				set_scheduler_mode(targetMode);
+				_SaveSettings(false);
 				break;
+			}
 
-			if (!source->IsMarked())
-				set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
-			else
-				set_scheduler_mode(SCHEDULER_MODE_LOW_LATENCY);
-
-			_SaveSettings();
+			int32 mode = SCHEDULER_MODE_LOW_LATENCY;
+			if (message->FindInt32("mode", &mode) == B_OK
+				&& set_scheduler_mode(mode) == B_OK) {
+				_SaveSettings(true);
+			}
 			break;
 		}
 
@@ -922,11 +969,39 @@ thread_popup(void *arg)
 	}
 
 	// Scheduler modes
+	bool daemonAutoEnabled = is_daemon_auto_scheduler_enabled();
+	bool effectiveAuto = daemonAutoEnabled
+		&& !read_manual_scheduler_pref(NULL);
+	uint32 currentSchedulerMode = (uint32)get_scheduler_mode();
+	BMenu* schedulerMenu = new BMenu(B_TRANSLATE("Scheduler mode"));
+	schedulerMenu->SetFont(be_plain_font);
+	schedulerMenu->SetRadioMode(true);
+
 	BMessage* msg = new BMessage('Schd');
-	item = new BMenuItem(B_TRANSLATE("Power saving"), msg);
-	item->SetMarked((uint32)get_scheduler_mode() == SCHEDULER_MODE_POWER_SAVING);
+	msg->AddBool("automatic", true);
+	item = new BMenuItem(B_TRANSLATE("Automatic"), msg);
+	item->SetEnabled(daemonAutoEnabled);
+	item->SetMarked(effectiveAuto);
 	item->SetTarget(gPCView);
-	addtopbottom(item);
+	schedulerMenu->AddItem(item);
+
+	msg = new BMessage('Schd');
+	msg->AddInt32("mode", SCHEDULER_MODE_LOW_LATENCY);
+	item = new BMenuItem(B_TRANSLATE("Low latency"), msg);
+	item->SetMarked(!effectiveAuto
+		&& currentSchedulerMode == SCHEDULER_MODE_LOW_LATENCY);
+	item->SetTarget(gPCView);
+	schedulerMenu->AddItem(item);
+
+	msg = new BMessage('Schd');
+	msg->AddInt32("mode", SCHEDULER_MODE_POWER_SAVING);
+	item = new BMenuItem(B_TRANSLATE("Power saving"), msg);
+	item->SetMarked(!effectiveAuto
+		&& currentSchedulerMode == SCHEDULER_MODE_POWER_SAVING);
+	item->SetTarget(gPCView);
+	schedulerMenu->AddItem(item);
+
+	addtopbottom(schedulerMenu);
 	addtopbottom(new BSeparatorItem());
 
 	if (!be_roster->IsRunning(kTrackerSig)) {

@@ -65,10 +65,8 @@ ACMonitor::~ACMonitor()
 void
 ACMonitor::_LoadSettings()
 {
-	// "ac_auto_scheduler_mode false" in ~/config/settings/power_daemon
-	// disables automatic AC/battery scheduler mode switching. An explicit
-	// manual pick in ProcessController ("scheduler_mode_manual" != 0 in
-	// ~/config/settings/ProcessController Prefs) also disables auto-switching.
+	// "ac_auto_scheduler_mode false" in power_daemon settings or
+	// "scheduler_mode_manual" != 0 in ProcessController Prefs disables auto.
 	fAutoSchedulerMode = true;
 
 	BPath settingsDir;
@@ -92,11 +90,17 @@ ACMonitor::_LoadSettings()
 	if (pcPath.Append("ProcessController Prefs") == B_OK) {
 		BFile file(pcPath.Path(), B_READ_ONLY);
 		BMessage prefs;
-		int32 manual = 0;
-		if (file.InitCheck() == B_OK && prefs.Unflatten(&file) == B_OK
-			&& prefs.FindInt32("scheduler_mode_manual", &manual) == B_OK
-			&& manual != 0) {
-			fAutoSchedulerMode = false;
+		if (file.InitCheck() == B_OK && prefs.Unflatten(&file) == B_OK) {
+			int32 manual = 0;
+			bool hasManual
+				= prefs.FindInt32("scheduler_mode_manual", &manual) == B_OK;
+			int32 savedMode = 0;
+			bool hasSaved
+				= prefs.FindInt32("scheduler_mode", &savedMode) == B_OK;
+			if (power_scheduler_is_manual_override(hasManual, manual, hasSaved,
+					savedMode, SCHEDULER_MODE_POWER_SAVING)) {
+				fAutoSchedulerMode = false;
+			}
 		}
 	}
 }

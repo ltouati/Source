@@ -29,7 +29,8 @@ public:
 								FDs() const { return fFDs; }
 
 			bool				IsLowPowerActive() const
-									{ return fClosed && fLowPower; }
+									{ return fClosed && fLowPower
+										&& !fClamshell; }
 			void				SetACMonitor(ACMonitor* acMonitor)
 									{ fACMonitor = acMonitor; }
 private:
