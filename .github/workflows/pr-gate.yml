@@ -97,7 +97,11 @@ jobs:
           fi
           REV="${BUILDTOOLS_REV:-master}"
           OWNER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
-          echo "image=ghcr.io/${OWNER}/cross-compiler:${{ matrix.arch }}-${REV}" >> "$GITHUB_OUTPUT"
+          IMG="ghcr.io/${OWNER}/cross-compiler:${{ matrix.arch }}-${REV}"
+          if ! docker manifest inspect "${IMG}" >/dev/null 2>&1; then
+            IMG="ghcr.io/renkuos/cross-compiler:${{ matrix.arch }}-${REV}"
+          fi
+          echo "image=${IMG}" >> "$GITHUB_OUTPUT"
 
 
       - name: Pull toolchain
@@ -156,8 +160,13 @@ jobs:
           # haiku >= r1~beta6_hrev59866_5-1 and that version is built from this
           # string, so it must be hrev-shaped. Temporary -- see ci-design.md
           # 12.1 and DECISIONS.md D2.
-          REV="$(git describe --dirty --tags --match='hrev*' --abbrev=1 \
-                 | sed 's/-g[0-9a-z]\+//' | sed 's/-/+/g')"
+          REV="$(git describe --dirty --tags --match='hrev*' --abbrev=1 2>/dev/null \
+                 | sed 's/-g[0-9a-z]\+//' | sed 's/-/+/g' || true)"
+          if [ -z "${REV}" ]; then
+            git fetch --tags --quiet https://github.com/RenkuOS/Source.git || true
+            REV="$(git describe --dirty --tags --match='hrev*' --abbrev=1 2>/dev/null \
+                   | sed 's/-g[0-9a-z]\+//' | sed 's/-/+/g' || true)"
+          fi
           if [ -z "${REV}" ]; then
             echo "::error::no hrev tag reachable; checkout is missing tags"
             exit 1
