@@ -175,6 +175,9 @@ SourceHdrs usb_hda_suspend_test.cpp
 	: [ FDirName $(HAIKU_TOP) src add-ons kernel busses usb ]
 	  [ FDirName $(HAIKU_TOP) src add-ons kernel drivers audio hda ] ;
 SimpleTest usb_hda_suspend_test : usb_hda_suspend_test.cpp ;
+ObjectHdrs usb_suspend_test.cpp
+	: [ FDirName $(HAIKU_TOP) src add-ons kernel busses usb ] ;
+SimpleTest usb_suspend_test : usb_suspend_test.cpp ;
 
 SimpleTest sigsuspend_test : sigsuspend_test.cpp ;
 SimpleTest sig_fault_blocked_test : sig_fault_blocked_test.cpp ;
