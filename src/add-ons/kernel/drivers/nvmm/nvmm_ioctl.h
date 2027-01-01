@@ -367,4 +367,22 @@ struct nvmm_ioc_pci_kdl_fb {
 #define NVMM_IOC_PCI_CHECK		_IOW ('N', 39, struct nvmm_ioc_pci_check)
 #define NVMM_IOC_PCI_KDL_FB		_IOW ('N', 40, struct nvmm_ioc_pci_kdl_fb)
 
+struct nvmm_ioc_lapic_ctrl {
+	nvmm_machid_t machid;
+	nvmm_cpuid_t cpuid;
+	uint32_t reg;
+	uint64_t val;
+	bool write;
+};
+
+struct nvmm_ioc_vlapic_msi {
+	nvmm_machid_t machid;
+	uint64_t addr;
+	uint32_t data;
+};
+
+#define NVMM_IOC_LAPIC_CTRL		_IOWR('N', 22, struct nvmm_ioc_lapic_ctrl)
+/* Stub: validates/accepts MSI until backend interrupt routing consumes it. */
+#define NVMM_IOC_VLAPIC_MSI		_IOW ('N', 26, struct nvmm_ioc_vlapic_msi)
+
 #endif /* _NVMM_IOCTL_H_ */
