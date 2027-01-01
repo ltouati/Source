@@ -393,7 +393,6 @@ private:
 			bool				_CheckSendFakeMouseMoved(
 									const Window* lastWindowUnderMouse);
 			void				_SendFakeMouseMoved(Window* window = NULL);
-			bool				_DeskbarFrameLocked(BRect& deskbar);
 			void				_UpdateUIScale();
 			bool				_DeskbarFrameLocked(BRect& deskbar);
 			bool				_DeskbarPointFor(const Window* window,
