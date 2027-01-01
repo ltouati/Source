@@ -19,9 +19,7 @@
 extern "C" {
 #endif
 
-/* -------------------------------------------------------------------------- */
-/* Intel VT-d Register Offsets & Bit Definitions (VT-d Spec Rev 4.1)          */
-/* -------------------------------------------------------------------------- */
+/* Intel VT-d Register Offsets & Bit Definitions (VT-d Spec Rev 4.1) */
 
 #define VTD_REG_VER		0x000U	/* 32-bit Version */
 #define VTD_REG_CAP		0x008U	/* 64-bit Capability */
@@ -97,9 +95,7 @@ extern "C" {
 #define VTD_DOMAIN_ID_PASSTHROUGH	1U	/* Host non-passthrough devices */
 #define VTD_DOMAIN_ID_FIRST_VM		2U
 
-/* -------------------------------------------------------------------------- */
-/* Capability & Fault Decoding Helpers                                        */
-/* -------------------------------------------------------------------------- */
+/* Capability & Fault Decoding Helpers */
 
 struct vtd_caps {
 	uint32_t max_domains;		/* 16..65536 */
@@ -132,6 +128,8 @@ vtd_decode_caps(uint64_t cap, uint64_t ecap, struct vtd_caps *out)
 		16, 64, 256, 1024, 4096, 16384, 65536, 65536
 	};
 	memset(out, 0, sizeof(*out));
+	if (cap == ~0ULL || ecap == ~0ULL)
+		return;
 	out->max_domains = nd_table[cap & 7ULL];
 	out->rwbf = ((cap >> 4) & 1ULL) != 0;
 	out->sagaw_mask = (uint8_t)((cap >> 8) & 0x1FULL);
@@ -169,7 +167,7 @@ vtd_caps_required_reg_size(const struct vtd_caps *caps, size_t *out_size)
 {
 	if (caps == NULL || caps->levels == 0 || caps->nfr == 0)
 		return false;
-	/* Core architectural registers occupy 0x00..0x3F; QEMU & Intel use >= 0xA0 */
+	/* Core fixed registers occupy 0x00..0x3F (QEMU/Intel use >= 0xA0) */
 	if (caps->iro_offset < 0x40U || caps->fro_offset < 0x40U)
 		return false;
 
@@ -211,9 +209,7 @@ vtd_decode_frcd(uint64_t frcd_lo, uint64_t frcd_hi, struct vtd_fault_info *out)
 	out->fault_addr = frcd_lo & ~0xFFFULL;
 }
 
-/* -------------------------------------------------------------------------- */
-/* Root & Context Table Encoding                                              */
-/* -------------------------------------------------------------------------- */
+/* Root & Context Table Encoding */
 
 struct vtd_root_entry {
 	uint64_t lo;
@@ -270,9 +266,7 @@ vtd_encode_context_passthrough(uint16_t domain_id, uint8_t aw_code)
 	return ce;
 }
 
-/* -------------------------------------------------------------------------- */
-/* ACPI DMAR Table Parser                                                     */
-/* -------------------------------------------------------------------------- */
+/* ACPI DMAR Table Parser */
 
 #define VTD_DMAR_MAX_DRHD	8U
 #define VTD_DMAR_MAX_SCOPES	32U
@@ -425,14 +419,16 @@ vtd_resolve_scope_list(uint16_t segment, struct vtd_dmar_scope *scopes,
 			for (uint8_t h = 0; h + 1U < sc->path_hops; h++) {
 				uint8_t sec = 0, sub = 0;
 				if (!lookup(ctx, segment, cur_bus, sc->hops[h].dev,
-					sc->hops[h].func, &sec, &sub) || sec == 0U || sec <= cur_bus) {
+					sc->hops[h].func, &sec, &sub) || sec == 0U
+					|| sec <= cur_bus) {
 					ok = false;
 					break;
 				}
 				cur_bus = sec;
 			}
 			if (ok) {
-				const struct vtd_dmar_scope_hop *last = &sc->hops[sc->path_hops - 1U];
+				const struct vtd_dmar_scope_hop *last
+					= &sc->hops[sc->path_hops - 1U];
 				sc->resolved = true;
 				sc->resolved_bus = cur_bus;
 				sc->resolved_dev = last->dev;
@@ -440,23 +436,25 @@ vtd_resolve_scope_list(uint16_t segment, struct vtd_dmar_scope *scopes,
 			}
 		} else if (sc->type == VTD_SCOPE_PCI_SUBHIER) {
 			bool ok = true;
-			uint8_t sec = 0, sub = 0;
+			uint8_t sec = 0, sub = 0, bridge_bus = cur_bus;
 			for (uint8_t h = 0; h < sc->path_hops; h++) {
 				if (!lookup(ctx, segment, cur_bus, sc->hops[h].dev,
-					sc->hops[h].func, &sec, &sub) || sec == 0U || sub < sec) {
+					sc->hops[h].func, &sec, &sub) || sec == 0U
+					|| sec <= cur_bus || sub < sec) {
 					ok = false;
 					break;
 				}
-				if (h + 1U < sc->path_hops) {
-					if (sec <= cur_bus) {
-						ok = false;
-						break;
-					}
+				bridge_bus = cur_bus;
+				if (h + 1U < sc->path_hops)
 					cur_bus = sec;
-				}
 			}
 			if (ok) {
+				const struct vtd_dmar_scope_hop *last
+					= &sc->hops[sc->path_hops - 1U];
 				sc->resolved = true;
+				sc->bus = bridge_bus;
+				sc->resolved_dev = last->dev;
+				sc->resolved_func = last->func;
 				sc->resolved_bus = sec;
 				sc->sub_bus_end = sub;
 			}
@@ -565,7 +563,9 @@ vtd_scope_matches_device(const struct vtd_dmar_scope *sc, uint8_t bus,
 			&& sc->resolved_func == func;
 	}
 	if (sc->type == VTD_SCOPE_PCI_SUBHIER) {
-		return bus >= sc->resolved_bus && bus <= sc->sub_bus_end;
+		return (bus == sc->bus && dev == sc->resolved_dev
+			&& func == sc->resolved_func)
+			|| (bus >= sc->resolved_bus && bus <= sc->sub_bus_end);
 	}
 	return false;
 }
@@ -638,8 +638,8 @@ vtd_drhd_is_dedicated_device(const struct vtd_dmar_drhd *d, uint16_t segment,
 	if (d->scope_count != 1U)
 		return false;
 	const struct vtd_dmar_scope *sc = &d->scopes[0];
-	return sc->type == VTD_SCOPE_PCI_ENDPOINT &&
-		vtd_scope_matches_device(sc, bus, dev, func);
+	return sc->type == VTD_SCOPE_PCI_ENDPOINT
+		&& vtd_scope_matches_device(sc, bus, dev, func);
 }
 
 /*
@@ -670,8 +670,6 @@ vtd_device_has_rmrr(const struct vtd_dmar_info *dmar, uint16_t segment,
 	}
 	return false;
 }
-
-/* -------------------------------------------------------------------------- */
 
 #ifdef __cplusplus
 }
