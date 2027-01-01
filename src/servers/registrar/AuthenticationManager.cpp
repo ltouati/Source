@@ -362,7 +362,7 @@ public:
 		fPassword(password),
 		fMembers()
 	{
-		for (int i = 0; i < memberCount; i++)
+		for (int i = 0; i < memberCount && (int)fMembers.size() < MAX_GROUP_MEMBER_COUNT; i++)
 			fMembers.insert(members[i]);
 	}
 
@@ -403,7 +403,8 @@ public:
 		if (message.FindString("members", &stringValue) == B_OK) {
 			fMembers.clear();
 			for (int32 i = 0;
-				(stringValue = message.GetString("members", i, NULL)) != NULL;
+				(int32)fMembers.size() < MAX_GROUP_MEMBER_COUNT
+				&& (stringValue = message.GetString("members", i, NULL)) != NULL;
 				i++) {
 				if (stringValue != NULL && *stringValue != '\0')
 					fMembers.insert(stringValue);
@@ -418,7 +419,7 @@ public:
 		char* members[MAX_GROUP_MEMBER_COUNT + 1];
 		int32 count = 0;
 		for (StringSet::const_iterator it = fMembers.begin();
-			it != fMembers.end(); ++it) {
+			it != fMembers.end() && count < MAX_GROUP_MEMBER_COUNT; ++it) {
 			members[count++] = store.AppendString(it->c_str());
 		}
 		members[count] = (char*)-1;
