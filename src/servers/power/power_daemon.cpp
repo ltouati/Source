@@ -31,7 +31,9 @@ extern "C" status_t _kern_generic_syscall(const char* subsystem,
 
 
 static const bigtime_t kSleepCooldownUs = 2000000;
-static const bigtime_t kResumeFinalHoldUs = 120000;
+static const bigtime_t kResumeDisplayWakeDelayUs = 350000;
+static const bigtime_t kResumeStagePaceUs = 250000;
+static const bigtime_t kResumeFinalHoldUs = 450000;
 
 
 struct DaemonSleepContext {
@@ -150,7 +152,12 @@ daemon_show_progress(void* cookie)
 {
 	DaemonSleepContext* ctx = static_cast<DaemonSleepContext*>(cookie);
 	ctx->progressWindow = ResumeProgressWindow::ShowOverlay();
-	return ctx->progressWindow != NULL;
+	if (ctx->progressWindow != NULL) {
+		ctx->progressWindow->UpdateProgress(15, "Waking system");
+		snooze(kResumeDisplayWakeDelayUs);
+		return true;
+	}
+	return false;
 }
 
 
@@ -158,8 +165,10 @@ static void
 daemon_update_progress(void* cookie, uint32 percent, const char* stage)
 {
 	DaemonSleepContext* ctx = static_cast<DaemonSleepContext*>(cookie);
-	if (ctx->progressWindow != NULL)
+	if (ctx->progressWindow != NULL) {
 		ctx->progressWindow->UpdateProgress(percent, stage);
+		snooze(kResumeStagePaceUs);
+	}
 }
 
 
