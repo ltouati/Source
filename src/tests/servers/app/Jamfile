@@ -26,6 +26,10 @@ SimpleTest WindowTransformSolverTest :
 	WindowTransformSolverTest.cpp
 ;
 
+SimpleTest WindowTransformSolverTest :
+	WindowTransformSolverTest.cpp
+;
+
 SetSubDirSupportedPlatforms libbe_test ;
 
 # No need to define any of those targets, when not building for libbe_test
