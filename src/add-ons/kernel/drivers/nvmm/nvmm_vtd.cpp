@@ -301,6 +301,40 @@ vtd_ensure_bus_context_table(struct vtd_unit *u, uint8_t bus)
 }
 
 
+static int
+vtd_program_and_enable_unit(struct vtd_unit *u)
+{
+	/* Program Root Table Pointer & issue SRTP */
+	vtd_mmio_write64(u, VTD_REG_RTADDR, (uint64_t)u->root_pa);
+	uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GSTS_PRESERVE_MASK;
+	vtd_mmio_write32(u, VTD_REG_GCMD, gsts | VTD_GCMD_SRTP);
+	int err = vtd_wait_gsts(u, VTD_GCMD_SRTP, VTD_GCMD_SRTP);
+	if (err != 0) {
+		u->faulted = true;
+		return err;
+	}
+
+	/* Global Context-Cache & IOTLB flush per VT-d spec before TE=1 */
+	err = vtd_invalidate_context_cache(u, VTD_CCMD_CIRG_GLOBAL);
+	if (err == 0)
+		err = vtd_invalidate_iotlb(u, VTD_IOTLB_IIRG_GLOBAL);
+	if (err != 0)
+		return err;
+
+	/* Enable DMA Remapping (TE=1) */
+	gsts = vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GSTS_PRESERVE_MASK;
+	vtd_mmio_write32(u, VTD_REG_GCMD, gsts | VTD_GCMD_TE);
+	err = vtd_wait_gsts(u, VTD_GCMD_TE, VTD_GCMD_TE);
+	if (err != 0) {
+		u->faulted = true;
+		return err;
+	}
+
+	u->translation_enabled = true;
+	return 0;
+}
+
+
 int
 vtd_enable_unit_translation(struct vtd_unit *u, bool dedicated_single_device)
 {
@@ -329,34 +363,10 @@ vtd_enable_unit_translation(struct vtd_unit *u, bool dedicated_single_device)
 		return EBUSY;
 	}
 
-
-	/* Program Root Table Pointer & issue SRTP */
-	vtd_mmio_write64(u, VTD_REG_RTADDR, (uint64_t)u->root_pa);
-	uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GSTS_PRESERVE_MASK;
-	vtd_mmio_write32(u, VTD_REG_GCMD, gsts | VTD_GCMD_SRTP);
-	int err = vtd_wait_gsts(u, VTD_GCMD_SRTP, VTD_GCMD_SRTP);
-	if (err != 0) {
-		u->faulted = true;
-		return err;
-	}
-
-	/* Global Context-Cache & IOTLB flush per VT-d spec before TE=1 */
-	err = vtd_invalidate_context_cache(u, VTD_CCMD_CIRG_GLOBAL);
-	if (err == 0)
-		err = vtd_invalidate_iotlb(u, VTD_IOTLB_IIRG_GLOBAL);
+	int err = vtd_program_and_enable_unit(u);
 	if (err != 0)
 		return err;
 
-	/* Enable DMA Remapping (TE=1) */
-	gsts = vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GSTS_PRESERVE_MASK;
-	vtd_mmio_write32(u, VTD_REG_GCMD, gsts | VTD_GCMD_TE);
-	err = vtd_wait_gsts(u, VTD_GCMD_TE, VTD_GCMD_TE);
-	if (err != 0) {
-		u->faulted = true;
-		return err;
-	}
-
-	u->translation_enabled = true;
 	dprintf("nvmm_vtd: enabled DMA remapping on DRHD pa=%#" B_PRIxPHYSADDR
 		" (levels=%u, PT=%d, coherent=%d)\n",
 		u->reg_pa, u->caps.levels, u->caps.passthrough ? 1 : 0,
@@ -592,6 +602,56 @@ nvmm_vtd_init(void)
 	}
 	mutex_unlock(&sVtdInitLock);
 	return 0;
+}
+
+
+extern "C" void
+nvmm_vtd_suspend(void)
+{
+	mutex_lock(&gVtdLock);
+	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
+		struct vtd_unit *u = &gVtdUnits[i];
+		if (!u->present || !u->translation_enabled)
+			continue;
+		(void)vtd_write_buffer_flush(u);
+		uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS)
+			& VTD_GSTS_PRESERVE_MASK;
+		vtd_mmio_write32(u, VTD_REG_GCMD, gsts & ~VTD_GCMD_TE);
+		if (vtd_wait_gsts(u, VTD_GCMD_TE, 0) == 0) {
+			u->translation_enabled = false;
+			u->suspended_translation = true;
+			dprintf("nvmm_vtd: suspended DMA remapping on DRHD pa=%#"
+				B_PRIxPHYSADDR "\n", u->reg_pa);
+		} else {
+			dprintf("nvmm_vtd: failed to disable TE on DRHD pa=%#"
+				B_PRIxPHYSADDR " before suspend\n", u->reg_pa);
+		}
+	}
+	mutex_unlock(&gVtdLock);
+}
+
+
+extern "C" void
+nvmm_vtd_resume(void)
+{
+	mutex_lock(&gVtdLock);
+	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
+		struct vtd_unit *u = &gVtdUnits[i];
+		if (!u->present || !u->suspended_translation)
+			continue;
+		u->suspended_translation = false;
+		if (!u->caps.coherent && u->root_va != NULL)
+			vtd_clflush_range(u->root_va, B_PAGE_SIZE);
+		int err = vtd_program_and_enable_unit(u);
+		if (err == 0) {
+			dprintf("nvmm_vtd: resumed DMA remapping on DRHD pa=%#"
+				B_PRIxPHYSADDR "\n", u->reg_pa);
+		} else {
+			dprintf("nvmm_vtd: failed to resume DRHD pa=%#"
+				B_PRIxPHYSADDR ": err=%d\n", u->reg_pa, err);
+		}
+	}
+	mutex_unlock(&gVtdLock);
 }
 
 

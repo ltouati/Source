@@ -31,6 +31,7 @@ struct vtd_page_pool {
 struct vtd_unit {
 	bool present;
 	bool translation_enabled;
+	bool suspended_translation;
 	bool faulted;
 	uint16_t segment;
 	uint8_t flags;
