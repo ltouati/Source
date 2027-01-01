@@ -40,6 +40,7 @@
 #include <arch/timer.h>
 #include <cpu.h>
 #include <debug.h>
+#include <drivers/smbios.h>
 #include <generic_syscall.h>
 #include <kdevice_manager.h>
 #include <kernel.h>
@@ -195,6 +196,45 @@ restore_cpus_and_scheduler(Thread* thread, int32 oldMode, bool keepCPUs,
 }
 
 
+static const uint32 kValidS3Flags = SYSTEM_SUSPEND_S3_TEST_DEVICES
+	| SYSTEM_SUSPEND_S3_TEST_PLATFORM | SYSTEM_SUSPEND_S3_FORCE;
+
+
+static bool
+is_apple_s3_quirked_hardware()
+{
+#ifdef __x86_64__
+	static const char* const kQuirkedProducts[] = {
+		"MacBookPro11,1",
+		"MacBookPro11,2",
+		"MacBookPro11,3",
+		"MacBookPro11,4",
+		"MacBookPro11,5",
+	};
+	smbios_module_info* smbios = NULL;
+	status_t status = get_module(SMBIOS_MODULE_NAME, (module_info**)&smbios);
+	if (status != B_OK) {
+		dprintf("s2idle: SMBIOS unavailable for S3 quirk check: %s\n",
+			strerror(status));
+		return false;
+	}
+	bool matched = false;
+	for (size_t i = 0; i < B_COUNT_OF(kQuirkedProducts); i++) {
+		if (smbios->match_vendor_product("Apple Inc.", kQuirkedProducts[i])
+			|| smbios->match_vendor_product("Apple Computer, Inc.",
+				kQuirkedProducts[i])) {
+			matched = true;
+			break;
+		}
+	}
+	put_module(SMBIOS_MODULE_NAME);
+	return matched;
+#else
+	return false;
+#endif
+}
+
+
 static status_t
 enter_s3(system_suspend_s2idle_args* args)
 {
@@ -210,6 +250,14 @@ enter_s3(system_suspend_s2idle_args* args)
 		return B_BAD_VALUE;
 	if (timeoutSeconds == 0 && !can_wake())
 		return B_NOT_SUPPORTED;
+#ifdef __x86_64__
+	if ((args->flags & kValidS3Flags) == 0
+		&& s3_should_block_quirked_hardware(is_apple_s3_quirked_hardware(),
+			args->flags, kValidS3Flags)) {
+		INFO("S3 blocked by Apple MacBookPro11 EFI S3 quirk\n");
+		return B_NOT_SUPPORTED;
+	}
+#endif
 
 	bigtime_t callStart = system_time();
 	uint64 wallStart = arch_rtc_get_hw_time();
@@ -261,7 +309,8 @@ enter_s3(system_suspend_s2idle_args* args)
 		status = B_OK;
 		rtcWoke = true;
 	} else {
-		status = arch_system_suspend_s3(timeoutSeconds, &rtcWoke, apOnline);
+		status = arch_system_suspend_s3(timeoutSeconds, args->flags, &rtcWoke,
+			apOnline);
 	}
 	bigtime_t afterSleep = system_time();
 
@@ -543,7 +592,11 @@ suspend_syscall(const char* subsystem, uint32 function, void* buffer,
 				|| user_memcpy(&args, buffer, sizeof(args)) != B_OK) {
 				return B_BAD_VALUE;
 			}
-			if ((args.flags & ~SYSTEM_SUSPEND_S3_TEST_DEVICES) != 0)
+#ifdef __x86_64__
+			if (!s3_validate_flags(args.flags, kValidS3Flags))
+#else
+			if ((args.flags & ~kValidS3Flags) != 0)
+#endif
 				return B_BAD_VALUE;
 			status_t status = enter_s3(&args);
 			if (status == B_OK

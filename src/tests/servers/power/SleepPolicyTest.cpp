@@ -29,6 +29,7 @@ struct TraceLog {
 	int count;
 	int progressCount;
 	bool gpuPaused;
+	bool gpuS3Quiesced;
 	status_t s3Result;
 	status_t s2idleResult;
 	bool showProgressOk;
@@ -39,6 +40,7 @@ struct TraceLog {
 		count(0),
 		progressCount(0),
 		gpuPaused(true),
+		gpuS3Quiesced(false),
 		s3Result(B_OK),
 		s2idleResult(B_OK),
 		showProgressOk(true),
@@ -70,6 +72,13 @@ struct TraceLog {
 static void trace_suspend_display(void* ctx)
 {
 	static_cast<TraceLog*>(ctx)->Add("suspend_display");
+}
+
+static bool trace_suspend_gpu_s3(void* ctx)
+{
+	TraceLog* log = static_cast<TraceLog*>(ctx);
+	log->Add("suspend_gpu_s3");
+	return log->gpuS3Quiesced;
 }
 
 static bool trace_pause_gpu(void* ctx)
@@ -142,6 +151,7 @@ make_ops(TraceLog* log)
 	SleepCoordinatorOps ops;
 	ops.context = log;
 	ops.suspend_display = trace_suspend_display;
+	ops.suspend_gpu_microvm_s3 = trace_suspend_gpu_s3;
 	ops.pause_gpu_microvm = trace_pause_gpu;
 	ops.disable_wifi = trace_disable_wifi;
 	ops.enter_s3 = trace_enter_s3;
@@ -289,6 +299,45 @@ test_auto_vfio_gpu_uses_s2idle()
 	CHECK(log.IndexOf("resume_gpu") < log.IndexOf("restore_display"),
 		"gpu resumed before display on");
 	CHECK(log.Has("hide_progress"), "progress hidden");
+}
+
+
+static void
+test_auto_vfio_gpu_s3_quiesced_uses_s3()
+{
+	TraceLog log;
+	log.gpuS3Quiesced = true;
+	log.gpuPaused = true;
+	SleepCoordinatorOps ops = make_ops(&log);
+	SleepResult result = power_execute_sleep_sequence(kSleepModeAuto, 5000,
+		&ops);
+
+	CHECK(result.status == B_OK, "quiesced vfio auto s3 succeeds");
+	CHECK(result.used_s3, "used_s3 true when guest i915 quiesced");
+	CHECK(!result.fallback_s2idle, "no fallback when guest i915 quiesced");
+	CHECK(log.Has("suspend_gpu_s3"), "suspend_gpu_s3 called");
+	CHECK(!log.Has("pause_gpu"), "pause_gpu skipped when s3 quiesce succeeded");
+	CHECK(log.Has("enter_s3"), "enter_s3 called");
+	CHECK(!log.Has("enter_s2idle"), "enter_s2idle skipped");
+	CHECK(log.IndexOf("suspend_gpu_s3") < log.IndexOf("enter_s3"),
+		"guest s3 quiesce before host s3");
+	CHECK(log.IndexOf("enter_s3") < log.IndexOf("resume_gpu"),
+		"host s3 before guest resume");
+	CHECK(log.IndexOf("resume_gpu") < log.IndexOf("restore_display"),
+		"guest resume before display on");
+
+	// When s3 quiesce fails, falls back cleanly to pause + s2idle.
+	TraceLog fbLog;
+	fbLog.gpuS3Quiesced = false;
+	fbLog.gpuPaused = true;
+	SleepCoordinatorOps fbOps = make_ops(&fbLog);
+	SleepResult fbRes = power_execute_sleep_sequence(kSleepModeAuto, 5000,
+		&fbOps);
+	CHECK(fbRes.status == B_OK && !fbRes.used_s3 && fbRes.fallback_s2idle,
+		"failed s3 quiesce falls back to s2idle");
+	CHECK(fbLog.Has("suspend_gpu_s3") && fbLog.Has("pause_gpu")
+		&& fbLog.Has("enter_s2idle") && fbLog.Has("resume_gpu"),
+		"fallback sequence runs pause + s2idle + resume");
 }
 
 
@@ -491,6 +540,7 @@ main()
 	test_should_fallback();
 	test_s3_happy_path_order();
 	test_auto_vfio_gpu_uses_s2idle();
+	test_auto_vfio_gpu_s3_quiesced_uses_s3();
 	test_auto_fallback_variants();
 	test_s3_only_failure_unwinds();
 	test_s2idle_direct_and_no_gpu_microvm();
@@ -502,6 +552,6 @@ main()
 		fprintf(stderr, "SleepPolicyTest: FAIL (%d failures)\n", sFailures);
 		return 1;
 	}
-	printf("SleepPolicyTest: PASS (11/11 suites)\n");
+	printf("SleepPolicyTest: PASS (12/12 suites)\n");
 	return 0;
 }

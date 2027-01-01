@@ -605,9 +605,10 @@ nvmm_vtd_init(void)
 }
 
 
-extern "C" void
+extern "C" int
 nvmm_vtd_suspend(void)
 {
+	int rc = 0;
 	mutex_lock(&gVtdLock);
 	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
 		struct vtd_unit *u = &gVtdUnits[i];
@@ -625,15 +626,18 @@ nvmm_vtd_suspend(void)
 		} else {
 			dprintf("nvmm_vtd: failed to disable TE on DRHD pa=%#"
 				B_PRIxPHYSADDR " before suspend\n", u->reg_pa);
+			rc = EIO;
 		}
 	}
 	mutex_unlock(&gVtdLock);
+	return rc;
 }
 
 
-extern "C" void
+extern "C" int
 nvmm_vtd_resume(void)
 {
+	int rc = 0;
 	mutex_lock(&gVtdLock);
 	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
 		struct vtd_unit *u = &gVtdUnits[i];
@@ -649,9 +653,11 @@ nvmm_vtd_resume(void)
 		} else {
 			dprintf("nvmm_vtd: failed to resume DRHD pa=%#"
 				B_PRIxPHYSADDR ": err=%d\n", u->reg_pa, err);
+			rc = EIO;
 		}
 	}
 	mutex_unlock(&gVtdLock);
+	return rc;
 }
 
 

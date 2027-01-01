@@ -91,9 +91,107 @@ struct S3TrampolineHeader {
 	uint64	gdt[4];
 } __attribute__((packed));
 
-static const uint64 kS3MinTrampolinePhys = 0x4000ULL;
+static const uint64 kS3MinTrampolinePhys = 0x10000ULL;
 static const uint64 kS3MaxTrampolinePhys = 0x90000ULL;
+static const uint64 kS3TrampolineBytes = (uint64)S3_TRAMPOLINE_PAGES * 0x1000ULL;
+static const uint64 kS3DefaultFallbackTrampolinePhys = 0x80000ULL;
+static const uint32 kS3NoSafeTrampolinePhys = 0xffffffffU;
+static const uint64 kS3EfiSmpTrampolineStart = 0x8000ULL;
+static const uint64 kS3EfiSmpTrampolineEnd = 0xa000ULL;
 static const uint64 kS3TssBusyBit = 0x0000020000000000ULL;
+
+struct S3PhysRange {
+	uint64	start;
+	uint64	end;
+};
+
+static inline bool
+s3_ranges_overlap(uint64 aStart, uint64 aEnd, uint64 bStart, uint64 bEnd)
+{
+	return aStart < bEnd && bStart < aEnd;
+}
+
+static inline bool
+s3_is_valid_trampoline_phys(uint64 phys)
+{
+	if ((phys & 0xfffULL) != 0)
+		return false;
+	if (phys < kS3MinTrampolinePhys
+		|| phys > kS3MaxTrampolinePhys - kS3TrampolineBytes) {
+		return false;
+	}
+	if (s3_ranges_overlap(phys, phys + kS3TrampolineBytes,
+			kS3EfiSmpTrampolineStart, kS3EfiSmpTrampolineEnd)) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+s3_trampoline_candidate_valid(uint64 cand, const S3PhysRange* usable,
+	size_t usableCount, const S3PhysRange* reserved, size_t reservedCount)
+{
+	if (!s3_is_valid_trampoline_phys(cand))
+		return false;
+	const uint64 candEnd = cand + kS3TrampolineBytes;
+
+	bool inUsable = false;
+	for (size_t i = 0; i < usableCount; i++) {
+		if (usable[i].start <= usable[i].end
+			&& usable[i].start <= cand && candEnd <= usable[i].end) {
+			inUsable = true;
+			break;
+		}
+	}
+	if (!inUsable)
+		return false;
+
+	for (size_t i = 0; i < reservedCount; i++) {
+		if (reserved[i].start < reserved[i].end
+			&& s3_ranges_overlap(cand, candEnd, reserved[i].start,
+				reserved[i].end)) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+static inline uint64
+s3_select_low_trampoline_phys(const S3PhysRange* usable, size_t usableCount,
+	const S3PhysRange* reserved, size_t reservedCount)
+{
+	if (usable == NULL || usableCount == 0)
+		return 0;
+	if (reservedCount > 0 && reserved == NULL)
+		return 0;
+
+	/* Pass 1: highest 64 KiB-aligned address in [0x20000, 0x80000]. */
+	for (uint64 cand = 0x80000ULL; cand >= 0x20000ULL; cand -= 0x10000ULL) {
+		if (s3_trampoline_candidate_valid(cand, usable, usableCount,
+				reserved, reservedCount)) {
+			return cand;
+		}
+	}
+
+	/* Pass 2: highest 4 KiB-aligned address in [0x20000, 0x8c000]. */
+	for (uint64 cand = 0x8c000ULL; cand >= 0x20000ULL; cand -= 0x1000ULL) {
+		if (s3_trampoline_candidate_valid(cand, usable, usableCount,
+				reserved, reservedCount)) {
+			return cand;
+		}
+	}
+
+	/* Pass 3: highest 4 KiB-aligned address in [0x10000, 0x1c000]. */
+	for (uint64 cand = 0x1c000ULL; cand >= 0x10000ULL; cand -= 0x1000ULL) {
+		if (s3_trampoline_candidate_valid(cand, usable, usableCount,
+				reserved, reservedCount)) {
+			return cand;
+		}
+	}
+
+	return 0;
+}
 
 static inline void
 s3_clear_tss_busy_bit(uint64* gdtEntry)
@@ -114,15 +212,10 @@ static inline bool
 s3_build_temp_page_tables(uint64* pml4, uint64* pdpt, uint64* pd,
 	const uint64* kernelPml4, uint64 trampolinePhys)
 {
-	const uint64 totalBytes = (uint64)S3_TRAMPOLINE_PAGES * 0x1000ULL;
 	if (pml4 == NULL || pdpt == NULL || pd == NULL || kernelPml4 == NULL)
 		return false;
-	if ((trampolinePhys & 0xfffULL) != 0)
+	if (!s3_is_valid_trampoline_phys(trampolinePhys))
 		return false;
-	if (trampolinePhys < kS3MinTrampolinePhys
-		|| trampolinePhys > kS3MaxTrampolinePhys - totalBytes) {
-		return false;
-	}
 
 	memset(pml4, 0, 512 * sizeof(uint64));
 	memset(pdpt, 0, 512 * sizeof(uint64));
@@ -143,6 +236,13 @@ static inline bool
 s3_validate_flags(uint32 flags, uint32 validMask)
 {
 	return (flags & ~validMask) == 0;
+}
+
+static inline bool
+s3_should_block_quirked_hardware(bool isQuirked, uint32 flags,
+	uint32 bypassMask)
+{
+	return isQuirked && (flags & bypassMask) == 0;
 }
 
 static inline uint32

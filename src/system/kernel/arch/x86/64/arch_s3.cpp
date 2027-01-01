@@ -10,6 +10,7 @@
 
 #include <ACPI.h>
 #include <KernelExport.h>
+#include <system_suspend_defs.h>
 
 #include <arch/cpu.h>
 #include <arch/real_time_clock.h>
@@ -19,6 +20,7 @@
 #include <arch/x86/arch_kernel.h>
 #include <arch/x86/arch_smp.h>
 #include <arch/x86/ioapic.h>
+#include <boot/kernel_args.h>
 #include <cpu.h>
 #include <kdevice_manager.h>
 #include <module.h>
@@ -71,6 +73,28 @@ static mutex sS3AllocLock = MUTEX_INITIALIZER("x86_64_s3_alloc");
 static area_id sTrampolineArea = -1;
 static uint8* sTrampolineVirt = NULL;
 static phys_addr_t sTrampolinePhys = 0;
+static phys_addr_t sBootTrampolinePhys = 0;
+static bool sBootTrampolineUnavailable = false;
+
+
+void
+arch_s3_init(kernel_args* args)
+{
+	if (args == NULL)
+		return;
+	uint32 raw = args->arch_args.s3_trampoline_phys;
+	if (raw == 0)
+		return;
+	if (raw == kS3NoSafeTrampolinePhys || !s3_is_valid_trampoline_phys(raw)) {
+		sBootTrampolineUnavailable = true;
+		dprintf("s3: rejecting unsafe/unavailable bootloader trampoline "
+			"phys=0x%" B_PRIx32 "\n", raw);
+		return;
+	}
+	sBootTrampolinePhys = (phys_addr_t)raw;
+	dprintf("s3: bootloader selected trampoline phys=0x%" B_PRIxPHYSADDR "\n",
+		sBootTrampolinePhys);
+}
 
 static S3PerCpuState sCpuState[SMP_MAX_CPUS];
 static int32 sApParked[SMP_MAX_CPUS];
@@ -313,8 +337,11 @@ ensure_trampoline_area()
 		}
 		phys = entry.address;
 	} else {
-		/* Haiku bootloaders typically exclude < 1 MiB from vm_page. */
-		phys = 0x10000ULL;
+		if (sBootTrampolineUnavailable)
+			return B_NO_MEMORY;
+		/* Legacy bootloaders leave s3_trampoline_phys == 0. */
+		phys = (sBootTrampolinePhys != 0)
+			? sBootTrampolinePhys : kS3DefaultFallbackTrampolinePhys;
 		area = map_physical_memory("s3_trampoline", phys,
 			S3_TRAMPOLINE_PAGES * B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
 			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
@@ -454,7 +481,8 @@ unwind_acpi_prepare(acpi_module_info* acpi)
 }
 
 status_t
-arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
+arch_system_suspend_s3(uint32 timeoutSeconds, uint32 flags, bool* _rtcWoke,
+	bool* _apOnline)
 {
 	if (_rtcWoke != NULL)
 		*_rtcWoke = false;
@@ -477,8 +505,12 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 		return status != B_OK ? status : B_ERROR;
 	}
 
+	device_manager_suspend_trace("s3: calling acpi->prepare_sleep_state(S3) "
+		"cpus=%" B_PRId32 " flags=%#" B_PRIx32, cpuCount, flags);
 	status = acpi->prepare_sleep_state(ACPI_POWER_STATE_SLEEP_S3,
 		(void (*)(void))sTrampolineVirt, B_PAGE_SIZE);
+	device_manager_suspend_trace("s3: acpi->prepare_sleep_state returned %s",
+		strerror(status));
 	if (status != B_OK) {
 		scrub_trampoline();
 		put_module(B_ACPI_MODULE_NAME);
@@ -486,7 +518,11 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 	}
 
 	if (timeoutSeconds > 0) {
+		device_manager_suspend_trace("s3: setting RTC wake alarm %" B_PRIu32
+			" s", timeoutSeconds);
 		status = arch_rtc_set_wake_alarm(timeoutSeconds);
+		device_manager_suspend_trace("s3: arch_rtc_set_wake_alarm returned %s",
+			strerror(status));
 		if (status != B_OK) {
 			unwind_acpi_prepare(acpi);
 			put_module(B_ACPI_MODULE_NAME);
@@ -496,6 +532,7 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 
 	bool parked[SMP_MAX_CPUS] = {};
 	bool allParked = true;
+	int32 parkedCount = 0;
 	for (int32 cpu = 1; cpu < cpuCount; cpu++) {
 		atomic_set(&sApParked[cpu], 0);
 		atomic_set(&sApOnline[cpu], 0);
@@ -506,9 +543,14 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 		for (int i = 0; i < 1000 && atomic_get(&sApParked[cpu]) == 0; i++)
 			spin(1000);
 		parked[cpu] = (atomic_get(&sApParked[cpu]) != 0);
-		if (!parked[cpu])
+		if (parked[cpu])
+			parkedCount++;
+		else
 			allParked = false;
 	}
+	device_manager_suspend_trace("s3: AP park done allParked=%d "
+		"parked=%" B_PRId32 "/%" B_PRId32,
+		allParked ? 1 : 0, parkedCount, cpuCount > 1 ? cpuCount - 1 : 0);
 
 	if (!allParked) {
 		for (int32 cpu = 1; cpu < cpuCount; cpu++) {
@@ -538,10 +580,19 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 	status_t ioapicStatus = ioapic_suspend();
 	apic_suspend();
 
-	status = x86_64_s3_save_and_sleep(&sCpuState[0].ctx, enter_acpi_s3, acpi);
-	bool wokeFromS3 = (status == B_OK);
-	if (!wokeFromS3)
-		s3_set_tss_busy_bit(tss_gdt_entry(&sCpuState[0].ctx));
+	bool wokeFromS3 = false;
+	if ((flags & SYSTEM_SUSPEND_S3_TEST_PLATFORM) != 0) {
+		device_manager_suspend_trace(
+			"s3: test-platform: skipping AcpiEnterSleepState(3)");
+		status = B_OK;
+		wokeFromS3 = true;
+	} else {
+		status = x86_64_s3_save_and_sleep(&sCpuState[0].ctx, enter_acpi_s3,
+			acpi);
+		wokeFromS3 = (status == B_OK);
+		if (!wokeFromS3)
+			s3_set_tss_busy_bit(tss_gdt_entry(&sCpuState[0].ctx));
+	}
 	if (wokeFromS3) {
 		restore_intel_lpc_acpi_if_needed();
 		uint64 nowTsc = x86_read_msr(IA32_MSR_TSC);
@@ -557,6 +608,7 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 		ioapic_resume();
 	apic_resume();
 
+	int32 wokenCount = 0;
 	for (int32 cpu = 1; cpu < cpuCount; cpu++) {
 		if (!parked[cpu])
 			continue;
@@ -570,14 +622,22 @@ arch_system_suspend_s3(uint32 timeoutSeconds, bool* _rtcWoke, bool* _apOnline)
 			}
 			break;
 		}
+		wokenCount++;
 	}
+	device_manager_suspend_trace("s3: wake_ap done woken=%" B_PRId32
+		"/%" B_PRId32 " ioapic=%s",
+		wokenCount, parkedCount, strerror(ioapicStatus));
 
 	scrub_trampoline();
 	arch_timer_set_hardware_timer(1000);
 	restore_interrupts(irqs);
 
-	if (acpi->leave_sleep_state != NULL)
-		acpi->leave_sleep_state(ACPI_POWER_STATE_SLEEP_S3);
+	if (acpi->leave_sleep_state != NULL) {
+		status_t leaveStatus = acpi->leave_sleep_state(
+			ACPI_POWER_STATE_SLEEP_S3);
+		device_manager_suspend_trace("s3: acpi->leave_sleep_state returned %s",
+			strerror(leaveStatus));
+	}
 	if (timeoutSeconds > 0) {
 		bool alarmFired = arch_rtc_clear_wake_alarm();
 		if (_rtcWoke != NULL)

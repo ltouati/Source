@@ -64,6 +64,10 @@ enum {
 		// interrupt, never by the clock
 	SYSTEM_SUSPEND_S3_TEST_DEVICES		= 0x04,
 		// test: run S3 device suspend/resume without entering ACPI S3
+	SYSTEM_SUSPEND_S3_TEST_PLATFORM		= 0x08,
+		// test: run S3 platform/ACPI-prep/AP-park+wake trampoline without entering ACPI S3
+	SYSTEM_SUSPEND_S3_FORCE				= 0x10,
+		// override firmware S3 quirk blocklist for explicit testing
 };
 
 // wake_reason

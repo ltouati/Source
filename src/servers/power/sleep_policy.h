@@ -51,6 +51,7 @@ struct SleepResult {
 struct SleepCoordinatorOps {
 	void*		context;
 	void		(*suspend_display)(void* context);
+	bool		(*suspend_gpu_microvm_s3)(void* context);
 	bool		(*pause_gpu_microvm)(void* context);
 	void		(*disable_wifi)(void* context);
 	status_t	(*enter_s3)(void* context, uint32 timeoutMs);
@@ -175,8 +176,12 @@ power_execute_sleep_sequence(SleepMode mode, uint32 timeoutMs,
 	if (ops->suspend_display != NULL)
 		ops->suspend_display(ops->context);
 
+	bool gpuS3Quiesced = false;
+	if (mode != kSleepModeS2Idle && ops->suspend_gpu_microvm_s3 != NULL)
+		gpuS3Quiesced = ops->suspend_gpu_microvm_s3(ops->context);
+
 	bool gpuPaused = false;
-	if (ops->pause_gpu_microvm != NULL)
+	if (!gpuS3Quiesced && ops->pause_gpu_microvm != NULL)
 		gpuPaused = ops->pause_gpu_microvm(ops->context);
 
 	if (ops->disable_wifi != NULL)
@@ -185,7 +190,7 @@ power_execute_sleep_sequence(SleepMode mode, uint32 timeoutMs,
 	if (mode == kSleepModeS2Idle) {
 		result.status = ops->enter_s2idle != NULL
 			? ops->enter_s2idle(ops->context, timeoutMs) : B_NOT_SUPPORTED;
-	} else if (mode == kSleepModeAuto && gpuPaused) {
+	} else if (mode == kSleepModeAuto && gpuPaused && !gpuS3Quiesced) {
 		// Active VFIO GPU (gpu_microvm) retains display scanout through VT-d
 		// while the guest i915 driver is still live; use s2idle safely.
 		result.status = ops->enter_s2idle != NULL
@@ -206,7 +211,7 @@ power_execute_sleep_sequence(SleepMode mode, uint32 timeoutMs,
 		}
 	}
 
-	if (gpuPaused && ops->resume_gpu_microvm != NULL)
+	if ((gpuS3Quiesced || gpuPaused) && ops->resume_gpu_microvm != NULL)
 		ops->resume_gpu_microvm(ops->context);
 
 	if (ops->restore_display != NULL)

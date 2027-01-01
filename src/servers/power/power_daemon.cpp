@@ -89,6 +89,14 @@ daemon_suspend_display(void*)
 
 
 static bool
+daemon_suspend_gpu_s3(void* cookie)
+{
+	DaemonSleepContext* ctx = static_cast<DaemonSleepContext*>(cookie);
+	return power_suspend_gpu_microvm_s3(&ctx->gpu);
+}
+
+
+static bool
 daemon_pause_gpu(void* cookie)
 {
 	DaemonSleepContext* ctx = static_cast<DaemonSleepContext*>(cookie);
@@ -239,8 +247,10 @@ sleep_worker_entry(void* cookie)
 	bool toggleWifi = should_disable_wifi_for_sleep();
 	DaemonSleepContext ctx;
 	SleepCoordinatorOps ops;
+	memset(&ops, 0, sizeof(ops));
 	ops.context = &ctx;
 	ops.suspend_display = daemon_suspend_display;
+	ops.suspend_gpu_microvm_s3 = daemon_suspend_gpu_s3;
 	ops.pause_gpu_microvm = daemon_pause_gpu;
 	ops.disable_wifi = toggleWifi ? daemon_disable_wifi : NULL;
 	ops.enter_s3 = daemon_enter_s3;
@@ -326,17 +336,13 @@ PowerManagementDaemon::PowerManagementDaemon()
 		fPowerMonitors[fMonitorCount++] = lidMonitor;
 	} else {
 		delete lidMonitor;
-		lidMonitor = NULL;
 	}
 
-	ACMonitor* acMonitor = new ACMonitor(fBatteryMonitor, lidMonitor);
-	if (acMonitor->FDs().size() > 0) {
+	PowerMonitor* acMonitor = new ACMonitor(fBatteryMonitor);
+	if (acMonitor->FDs().size() > 0)
 		fPowerMonitors[fMonitorCount++] = acMonitor;
-		if (lidMonitor != NULL)
-			lidMonitor->SetACMonitor(acMonitor);
-	} else {
+	else
 		delete acMonitor;
-	}
 
 	fBatteryMonitor->Start();
 
