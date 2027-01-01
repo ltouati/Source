@@ -50,10 +50,6 @@ socket_shutdown_impl = extract_function(
     socket_src,
     'size_t\n',
     'socket_shutdown_connections(')
-shutdown_ns_impl = extract_block(
-    shutdown_src,
-    'namespace {',
-    '}	// namespace')
 # Avoid nested slice stopping early on helper '\n}': grab up to '}	// namespace'
 ns_start = shutdown_src.index('namespace {')
 ns_end = shutdown_src.index('}\t// namespace', ns_start) + len('}\t// namespace')
@@ -84,6 +80,7 @@ typedef int32 (*thread_func)(void*);
 #define B_ERROR (-1)
 #define B_NO_MEMORY (-2)
 #define B_TIMED_OUT (-3)
+#define B_BUSY (-4)
 #define B_SYSTEM_TEAM 1
 #define B_NORMAL_PRIORITY 10
 #define B_RELATIVE_TIMEOUT 1
@@ -145,6 +142,24 @@ static int32 atomic_add(int32* value, int32 delta)
     int32 old = *value; *value += delta; assert(*value >= 0); return old;
 }
 static int32 atomic_get(int32* value) { return *value; }
+static void atomic_set(int32* value, int32 newValue) { *value = newValue; }
+static int32 atomic_test_and_set(int32* value, int32 newValue, int32 testAgainst)
+{
+    int32 old = *value;
+    if (old == testAgainst)
+        *value = newValue;
+    return old;
+}
+static void memory_write_barrier() {}
+
+struct spinlock { bool locked; };
+struct InterruptsSpinLocker {
+    spinlock& fLock;
+    InterruptsSpinLocker(spinlock& lock) : fLock(lock) {
+        assert(!fLock.locked); fLock.locked = true;
+    }
+    ~InterruptsSpinLocker() { assert(fLock.locked); fLock.locked = false; }
+};
 
 static bool sFailMalloc = false;
 static void* test_malloc(size_t size) { return sFailMalloc ? NULL : ::malloc(size); }
@@ -223,14 +238,20 @@ static status_t put_module(const char*) { sModuleUnloads++; return B_OK; }
 
 // shutdown.cpp hooks & worker simulation
 static bool gKernelShutdown = false;
+static spinlock sShutdownHooksLock = { false };
+static int32 sShutdownInProgress = 0;
 static bigtime_t sNow = 1000000, sSnoozed = 0, sWorkerDelay = 0;
 static bool sWorkerTimedOut = false, sSecondSyncTimedOut = false;
 static int sSyncCalls = 0, sArchShutdownCalls = 0, sKillTeamCalls = 0;
-static int sEventOrder = 0, sSocketShutdownOrder = 0, sSyncOrder = 0, sArchShutdownOrder = 0;
+static int sShutdownHooksCalls = 0, sAbortHooksCalls = 0;
+static int sEventOrder = 0, sSocketShutdownOrder = 0, sSyncOrder = 0, sShutdownHooksOrder = 0, sArchShutdownOrder = 0;
 static int sLiveSemCount = 0;
 static thread_func sPendingFn = NULL;
 static void* sPendingArg = NULL;
 static bool sWorkerDone = false;
+
+static void run_shutdown_hooks(bool) { sShutdownHooksCalls++; sShutdownHooksOrder = ++sEventOrder; }
+static void abort_shutdown_hooks(bool) { sAbortHooksCalls++; }
 
 struct team_info { team_id team; };
 static status_t get_next_team_info(int32* cookie, team_info* info) {
@@ -253,10 +274,6 @@ static status_t resume_thread(thread_id) {
     return B_OK;
 }
 static status_t acquire_sem_etc(sem_id, int32, uint32, bigtime_t timeout) {
-    if (sWorkerTimedOut && sSyncCalls == 1 && sSocketShutdownOrder > 0 && sSecondSyncTimedOut && sSyncCalls >= 2) {
-        sNow += timeout;
-        return B_TIMED_OUT;
-    }
     if (sSecondSyncTimedOut && sSyncCalls >= 2) {
         sNow += timeout;
         return B_TIMED_OUT;
@@ -364,9 +381,10 @@ static size_t mock_stack_shutdown() {
 }
 
 static void reset_sd() {
-    gKernelShutdown = false; sNow = 1000000; sSnoozed = 0; sWorkerDelay = 0;
+    gKernelShutdown = false; sShutdownInProgress = 0; sNow = 1000000; sSnoozed = 0; sWorkerDelay = 0;
     sWorkerTimedOut = false; sSecondSyncTimedOut = false; sSyncCalls = 0; sArchShutdownCalls = 0; sKillTeamCalls = 0;
-    sEventOrder = 0; sSocketShutdownOrder = 0; sSyncOrder = 0; sArchShutdownOrder = 0;
+    sShutdownHooksCalls = 0; sAbortHooksCalls = 0;
+    sEventOrder = 0; sSocketShutdownOrder = 0; sSyncOrder = 0; sShutdownHooksOrder = 0; sArchShutdownOrder = 0;
     sMockCalls = 0; sLiveSemCount = 0;
 }
 
@@ -378,20 +396,23 @@ static void test_shutdown_order_and_worker()
     net_stack_interface_module_info mod = { {}, mock_stack_shutdown };
     sStackInterface = &mod; sStackInterfaceConsumers = 1;
 
-    // 0 sockets -> no extra snooze and no second sync; sync() strictly before TCP teardown
+    // 0 sockets -> no extra snooze and no second sync; sync() strictly before TCP teardown before driver shutdown hooks
     reset_sd(); sMockClosed = 0;
-    assert(system_shutdown(false) == B_OK && sLiveSemCount == 0 && sSyncCalls == 1);
-    assert(sSyncOrder < sSocketShutdownOrder && sSocketShutdownOrder < sArchShutdownOrder && sSnoozed == 0);
+    assert(system_shutdown(false) == B_OK && sLiveSemCount == 0 && sSyncCalls == 1 && sShutdownInProgress == 0);
+    assert(sSyncOrder < sSocketShutdownOrder && sSocketShutdownOrder < sShutdownHooksOrder
+        && sShutdownHooksOrder < sArchShutdownOrder && sSnoozed == 0);
 
     // Reboot with closed sockets + 40 ms worker -> kills user teams first, drains remaining 160 ms, no 2nd sync needed
     reset_sd(); sMockClosed = 2; sWorkerDelay = 40000;
-    assert(system_shutdown(true) == B_OK && sLiveSemCount == 0 && sSyncCalls == 1);
-    assert(sKillTeamCalls == 1 && sSyncOrder < sSocketShutdownOrder && sSnoozed == 160000);
+    assert(system_shutdown(true) == B_OK && sLiveSemCount == 0 && sSyncCalls == 1 && sShutdownInProgress == 0);
+    assert(sKillTeamCalls == 1 && sSyncOrder < sSocketShutdownOrder && sSocketShutdownOrder < sShutdownHooksOrder
+        && sShutdownHooksOrder < sArchShutdownOrder && sSnoozed == 160000);
 
-    // Power-off with closed sockets -> 200 ms drain plus bounded second sync() before arch_cpu_shutdown()
+    // Power-off with closed sockets -> 200 ms drain plus bounded second sync() before driver shutdown hooks and arch_cpu_shutdown()
     reset_sd(); sMockClosed = 2; sWorkerDelay = 40000;
-    assert(system_shutdown(false) == B_OK && sLiveSemCount == 0 && sSyncCalls == 2);
-    assert(sKillTeamCalls == 0 && sSocketShutdownOrder < sSyncOrder && sSyncOrder < sArchShutdownOrder);
+    assert(system_shutdown(false) == B_OK && sLiveSemCount == 0 && sSyncCalls == 2 && sShutdownInProgress == 0);
+    assert(sKillTeamCalls == 0 && sSocketShutdownOrder < sSyncOrder && sSyncOrder < sShutdownHooksOrder
+        && sShutdownHooksOrder < sArchShutdownOrder);
 
     // Stalled NIC driver hits 200 ms timeout and stalled 2nd sync() hits 200 ms timeout cleanly without hanging power-off
     reset_sd(); sMockClosed = 2; sWorkerTimedOut = true; sSecondSyncTimedOut = true;
