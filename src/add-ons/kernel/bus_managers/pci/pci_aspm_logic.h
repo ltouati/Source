@@ -44,18 +44,24 @@ enum {
 typedef struct pci_aspm_link_plan {
 	bool		enable_l1;
 	bool		enable_clkpm;
-	bool		preserve_l0s;
+	bool		supports_l0s;
 	uint16_t	parent_lnkctl;
 	uint16_t	child_lnkctl;
 } pci_aspm_link_plan;
 
 
-bool	pci_aspm_device_has_quirk(uint16_t vendorId, uint16_t deviceId);
+bool		pci_aspm_device_has_quirk(uint16_t vendorId, uint16_t deviceId);
 
-bool	pci_aspm_compute_link(uint16_t parentPcieCaps, uint32_t parentLnkCap,
-			uint16_t parentLnkCtl, uint16_t childPcieCaps,
-			uint32_t childDevCap, uint32_t childLnkCap, uint16_t childLnkCtl,
-			pci_aspm_link_plan* out);
+uint16_t	pci_aspm_apply_parent_ctl(uint16_t parentLnkCtl, bool enableL1,
+				bool allowL0s);
+uint16_t	pci_aspm_apply_child_ctl(uint16_t childLnkCtl, bool enableL1,
+				bool allowL0s, bool enableClkpm);
+
+bool		pci_aspm_compute_link(uint16_t parentPcieCaps,
+				uint32_t parentLnkCap, uint16_t parentLnkCtl,
+				uint16_t childPcieCaps, uint32_t childDevCap,
+				uint32_t childLnkCap, uint16_t childLnkCtl, bool allowL1,
+				pci_aspm_link_plan* out);
 
 
 #endif // _PCI_ASPM_LOGIC_H

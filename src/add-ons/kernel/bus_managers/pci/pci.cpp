@@ -1351,6 +1351,8 @@ PCI::_ConfigureASPM(PCIBus *bus)
 	if (bus->parent == NULL && !pci_is_aspm_allowed())
 		return;
 
+	bool allowL1 = get_safemode_boolean(B_SAFEMODE_ENABLE_ASPM_L1, false);
+
 	for (PCIDev *dev = bus->child; dev != NULL; dev = dev->next) {
 		if (dev->child == NULL)
 			continue;
@@ -1367,11 +1369,11 @@ PCI::_ConfigureASPM(PCIBus *bus)
 				parentCap + PCIE_CAP_REG_LNKCTL, 2);
 
 			// Per PCIe Base Spec §5.4.1.2, multi-function links require all
-			// downstream functions to agree on ASPM L1, L0s preservation, and
+			// downstream functions to agree on ASPM L1, L0s support, and
 			// CLKPM. Any function with a no-ASPM quirk disables both on the
 			// link.
-			bool allSupportL1 = true;
-			bool allPreserveL0s = true;
+			bool allSupportL1 = allowL1;
+			bool allSupportL0s = true;
 			bool allSupportClkpm = true;
 			bool hasAnyPcieChild = false;
 			for (PCIDev *child = dev->child->child; child != NULL;
@@ -1379,7 +1381,7 @@ PCI::_ConfigureASPM(PCIBus *bus)
 				if (pci_aspm_device_has_quirk(child->info.vendor_id,
 						child->info.device_id)) {
 					allSupportL1 = false;
-					allPreserveL0s = false;
+					allSupportL0s = false;
 					allSupportClkpm = false;
 					continue;
 				}
@@ -1387,7 +1389,7 @@ PCI::_ConfigureASPM(PCIBus *bus)
 				if (FindCapability(child, PCI_cap_id_pcie, &childCap) != B_OK
 					|| childCap > PCIE_CAP_MAX_OFFSET) {
 					allSupportL1 = false;
-					allPreserveL0s = false;
+					allSupportL0s = false;
 					allSupportClkpm = false;
 					continue;
 				}
@@ -1404,23 +1406,18 @@ PCI::_ConfigureASPM(PCIBus *bus)
 				pci_aspm_link_plan plan;
 				pci_aspm_compute_link(parentPcieCaps, parentLnkCap,
 					parentLnkCtl, childPcieCaps, childDevCap,
-					childLnkCap, childLnkCtl, &plan);
+					childLnkCap, childLnkCtl, allowL1, &plan);
 				if (!plan.enable_l1)
 					allSupportL1 = false;
-				if (!plan.preserve_l0s)
-					allPreserveL0s = false;
+				if (!plan.supports_l0s)
+					allSupportL0s = false;
 				if (!plan.enable_clkpm)
 					allSupportClkpm = false;
 			}
 
 			if (hasAnyPcieChild && (allSupportL1 || allSupportClkpm)) {
-				uint16 newParentCtl = parentLnkCtl;
-				if (allSupportL1) {
-					newParentCtl = (uint16)((parentLnkCtl
-						& ~PCIE_LNKCTL_ASPM_MASK)
-						| (allPreserveL0s ? PCIE_LNKCTL_ASPM_L0S : 0u)
-						| PCIE_LNKCTL_ASPM_L1_BIT);
-				}
+				uint16 newParentCtl = pci_aspm_apply_parent_ctl(parentLnkCtl,
+					allSupportL1, allSupportL0s);
 				if (newParentCtl != parentLnkCtl) {
 					// PCIe Base Spec §5.4.1.2: enable upstream port first
 					WriteConfig(dev, parentCap + PCIE_CAP_REG_LNKCTL, 2,
@@ -1434,31 +1431,10 @@ PCI::_ConfigureASPM(PCIBus *bus)
 						!= B_OK || childCap > PCIE_CAP_MAX_OFFSET) {
 						continue;
 					}
-					uint16 childPcieCaps = ReadConfig(child,
-						childCap + PCIE_CAP_REG_FLAGS, 2);
-					uint32 childDevCap = ReadConfig(child,
-						childCap + PCIE_CAP_REG_DEVCAP, 4);
-					uint32 childLnkCap = ReadConfig(child,
-						childCap + PCIE_CAP_REG_LNKCAP, 4);
 					uint16 childLnkCtl = ReadConfig(child,
 						childCap + PCIE_CAP_REG_LNKCTL, 2);
-
-					pci_aspm_link_plan plan;
-					pci_aspm_compute_link(parentPcieCaps, parentLnkCap,
-						parentLnkCtl, childPcieCaps, childDevCap,
-						childLnkCap, childLnkCtl, &plan);
-
-					uint16 newChildCtl = childLnkCtl;
-					if (allSupportL1 && plan.enable_l1) {
-						uint16 childL0s = (allPreserveL0s
-							&& (childLnkCtl & PCIE_LNKCTL_ASPM_L0S) != 0)
-							? (uint16)PCIE_LNKCTL_ASPM_L0S : (uint16)0u;
-						newChildCtl = (uint16)((newChildCtl
-							& ~PCIE_LNKCTL_ASPM_MASK)
-							| childL0s | PCIE_LNKCTL_ASPM_L1_BIT);
-					}
-					if (allSupportClkpm && plan.enable_clkpm)
-						newChildCtl |= PCIE_LNKCTL_CLKPM_BIT;
+					uint16 newChildCtl = pci_aspm_apply_child_ctl(childLnkCtl,
+						allSupportL1, allSupportL0s, allSupportClkpm);
 
 					if (newChildCtl != childLnkCtl) {
 						WriteConfig(child, childCap + PCIE_CAP_REG_LNKCTL, 2,

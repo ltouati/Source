@@ -1378,11 +1378,19 @@ add_safe_mode_menu()
 	item->SetType(MENU_ITEM_MARKABLE);
 	item->SetHelpText("Disables SATA Aggressive Link Power Management, "
 		"increasing AHCI compatibility at the expense of power usage.");
+
 	safeMenu->AddItem(item = new(nothrow) MenuItem("Disable PCIe ASPM"));
 	item->SetData(B_SAFEMODE_DISABLE_ASPM);
 	item->SetType(MENU_ITEM_MARKABLE);
-	item->SetHelpText("Disables PCIe Active State Power Management, "
-		"increasing PCIe device compatibility at the expense of power usage.");
+	item->SetHelpText("Disables PCIe Active State Power Management and "
+		"Clock Power Management, increasing PCIe device compatibility at "
+		"the expense of power usage.");
+
+	safeMenu->AddItem(item = new(nothrow) MenuItem("Enable PCIe ASPM L1"));
+	item->SetData(B_SAFEMODE_ENABLE_ASPM_L1);
+	item->SetType(MENU_ITEM_MARKABLE);
+	item->SetHelpText("Opt-in to PCIe ASPM L1 link power saving on "
+		"supported root-port links.");
 
 #if B_HAIKU_PHYSICAL_BITS > 32
 	// check whether we have memory beyond 4 GB

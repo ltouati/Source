@@ -15,14 +15,34 @@
 #include <stddef.h>
 
 
-static uint16_t
-apply_aspm_l1(uint16_t lnkCtl, bool bothSupportL0s)
+uint16_t
+pci_aspm_apply_parent_ctl(uint16_t parentLnkCtl, bool enableL1, bool allowL0s)
 {
-	uint16_t preserveL0s = (bothSupportL0s
-		&& (lnkCtl & PCIE_LNKCTL_ASPM_L0S) != 0)
+	if (!enableL1)
+		return parentLnkCtl;
+	uint16_t preserveL0s = (allowL0s
+		&& (parentLnkCtl & PCIE_LNKCTL_ASPM_L0S) != 0)
 		? (uint16_t)PCIE_LNKCTL_ASPM_L0S : (uint16_t)0u;
-	return (uint16_t)((lnkCtl & ~PCIE_LNKCTL_ASPM_MASK)
+	return (uint16_t)((parentLnkCtl & ~PCIE_LNKCTL_ASPM_MASK)
 		| preserveL0s | PCIE_LNKCTL_ASPM_L1_BIT);
+}
+
+
+uint16_t
+pci_aspm_apply_child_ctl(uint16_t childLnkCtl, bool enableL1, bool allowL0s,
+	bool enableClkpm)
+{
+	uint16_t result = childLnkCtl;
+	if (enableL1) {
+		uint16_t preserveL0s = (allowL0s
+			&& (childLnkCtl & PCIE_LNKCTL_ASPM_L0S) != 0)
+			? (uint16_t)PCIE_LNKCTL_ASPM_L0S : (uint16_t)0u;
+		result = (uint16_t)((result & ~PCIE_LNKCTL_ASPM_MASK)
+			| preserveL0s | PCIE_LNKCTL_ASPM_L1_BIT);
+	}
+	if (enableClkpm)
+		result = (uint16_t)(result | PCIE_LNKCTL_CLKPM_BIT);
+	return result;
 }
 
 
@@ -51,14 +71,15 @@ pci_aspm_device_has_quirk(uint16_t vendorId, uint16_t deviceId)
 bool
 pci_aspm_compute_link(uint16_t parentPcieCaps, uint32_t parentLnkCap,
 	uint16_t parentLnkCtl, uint16_t childPcieCaps, uint32_t childDevCap,
-	uint32_t childLnkCap, uint16_t childLnkCtl, pci_aspm_link_plan* out)
+	uint32_t childLnkCap, uint16_t childLnkCtl, bool allowL1,
+	pci_aspm_link_plan* out)
 {
 	if (out == NULL)
 		return false;
 
 	out->enable_l1 = false;
 	out->enable_clkpm = false;
-	out->preserve_l0s = false;
+	out->supports_l0s = false;
 	out->parent_lnkctl = parentLnkCtl;
 	out->child_lnkctl = childLnkCtl;
 
@@ -95,7 +116,7 @@ pci_aspm_compute_link(uint16_t parentPcieCaps, uint32_t parentLnkCap,
 		&& (childLnkCtl & PCIE_LNKCTL_CCC_BIT) != 0;
 	bool hasRber = (childDevCap & PCIE_DEVCAP_RBER_BIT) != 0;
 
-	bool enableL1 = bothSupportL1 && commonClock && hasRber;
+	bool enableL1 = allowL1 && bothSupportL1 && commonClock && hasRber;
 	if (enableL1) {
 		uint8_t parentL1Exit = (uint8_t)((parentLnkCap >> 15) & 0x7u);
 		uint8_t childL1Exit = (uint8_t)((childLnkCap >> 15) & 0x7u);
@@ -111,17 +132,13 @@ pci_aspm_compute_link(uint16_t parentPcieCaps, uint32_t parentLnkCap,
 	if (!enableL1 && !enableClkpm)
 		return false;
 
-	if (enableL1) {
-		out->enable_l1 = true;
-		out->preserve_l0s = bothSupportL0s
-			&& (parentLnkCtl & PCIE_LNKCTL_ASPM_L0S) != 0;
-		out->parent_lnkctl = apply_aspm_l1(parentLnkCtl, bothSupportL0s);
-		out->child_lnkctl = apply_aspm_l1(childLnkCtl, bothSupportL0s);
-	}
-	if (enableClkpm) {
-		out->enable_clkpm = true;
-		out->child_lnkctl = (uint16_t)(out->child_lnkctl | PCIE_LNKCTL_CLKPM_BIT);
-	}
+	out->enable_l1 = enableL1;
+	out->enable_clkpm = enableClkpm;
+	out->supports_l0s = bothSupportL0s;
+	out->parent_lnkctl = pci_aspm_apply_parent_ctl(parentLnkCtl, enableL1,
+		bothSupportL0s);
+	out->child_lnkctl = pci_aspm_apply_child_ctl(childLnkCtl, enableL1,
+		bothSupportL0s, enableClkpm);
 
 	return true;
 }
