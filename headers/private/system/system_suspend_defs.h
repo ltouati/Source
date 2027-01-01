@@ -62,6 +62,8 @@ enum {
 	SYSTEM_SUSPEND_NO_POLL				= 0x02,
 		// test: the platform's wake sources are looked at only after an
 		// interrupt, never by the clock
+	SYSTEM_SUSPEND_S3_TEST_DEVICES		= 0x04,
+		// test: run S3 device suspend/resume without entering ACPI S3
 };
 
 // wake_reason

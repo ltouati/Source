@@ -255,7 +255,14 @@ enter_s3(system_suspend_s2idle_args* args)
 
 	bigtime_t beforeSleep = system_time();
 	bool rtcWoke = false;
-	status = arch_system_suspend_s3(timeoutSeconds, &rtcWoke, apOnline);
+	if ((args->flags & SYSTEM_SUSPEND_S3_TEST_DEVICES) != 0) {
+		INFO("S3 test-devices: skipping ACPI S3 entry\n");
+		snooze(1000000);
+		status = B_OK;
+		rtcWoke = true;
+	} else {
+		status = arch_system_suspend_s3(timeoutSeconds, &rtcWoke, apOnline);
+	}
 	bigtime_t afterSleep = system_time();
 
 	sWatchdogPhase = "s3 resume";
@@ -536,7 +543,7 @@ suspend_syscall(const char* subsystem, uint32 function, void* buffer,
 				|| user_memcpy(&args, buffer, sizeof(args)) != B_OK) {
 				return B_BAD_VALUE;
 			}
-			if (args.flags != 0)
+			if ((args.flags & ~SYSTEM_SUSPEND_S3_TEST_DEVICES) != 0)
 				return B_BAD_VALUE;
 			status_t status = enter_s3(&args);
 			if (status == B_OK
