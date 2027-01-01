@@ -324,9 +324,10 @@ public:
 									ServerBitmap* bitmap, uint32 flags,
 									BRect& used);
 			status_t			SetWindowTransforms(team_id ownerTeam,
-									const BPrivate::window_transform_spec* specs,
-									int32 count, uint32 durationMs);
-			void				ClearWindowTransformsForTeam(team_id ownerTeam);
+									const BPrivate::window_transform_spec*
+										specs,
+									int32 count, uint32 durationMs,
+									int32* outAppliedCount = NULL);
 
 			//! The window lock must be held when accessing a window list!
 			WindowList&			CurrentWindows();

@@ -3584,8 +3584,10 @@ Desktop::KeepWindowPreviews(bool keep)
 status_t
 Desktop::SetWindowTransforms(team_id ownerTeam,
 	const BPrivate::window_transform_spec* specs, int32 count,
-	uint32 durationMs)
+	uint32 durationMs, int32* outAppliedCount)
 {
+	if (outAppliedCount != NULL)
+		*outAppliedCount = 0;
 	if (!fCompositor.IsSet())
 		return B_NOT_SUPPORTED;
 	if (count < 0 || count > BPrivate::kMaxWindowTransforms
@@ -3624,17 +3626,9 @@ Desktop::SetWindowTransforms(team_id ownerTeam,
 		durationMs = BPrivate::kMaxWindowTransformDurationMs;
 	fCompositor->SetWindowTransforms(ownerTeam, resolved, validCount,
 		durationMs);
+	if (outAppliedCount != NULL)
+		*outAppliedCount = validCount;
 	return B_OK;
-}
-
-
-void
-Desktop::ClearWindowTransformsForTeam(team_id ownerTeam)
-{
-	if (!fCompositor.IsSet())
-		return;
-	AutoReadLocker locker(fWindowLock);
-	fCompositor->ClearWindowTransformsForTeam(ownerTeam);
 }
 
 

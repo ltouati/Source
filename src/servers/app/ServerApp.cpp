@@ -186,7 +186,7 @@ ServerApp::~ServerApp()
 	if (fKeepsWindowPreviews)
 		fDesktop->KeepWindowPreviews(false);
 	if (fHasWindowTransforms)
-		fDesktop->ClearWindowTransformsForTeam(fClientTeam);
+		fDesktop->SetWindowTransforms(fClientTeam, NULL, 0, 0);
 
 	_StopScreenObserver();
 
@@ -4178,10 +4178,15 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 						&& link.Read<int32>(&specs[i].z_order) == B_OK;
 				}
 				if (readOk) {
+					int32 appliedCount = 0;
 					status = fDesktop->SetWindowTransforms(fClientTeam, specs,
-						count, durationMs);
-					if (status == B_OK && (count > 0 || durationMs == 0))
-						fHasWindowTransforms = (count > 0);
+						count, durationMs, &appliedCount);
+					if (status == B_OK) {
+						if (appliedCount > 0)
+							fHasWindowTransforms = true;
+						else if (durationMs == 0)
+							fHasWindowTransforms = false;
+					}
 				}
 			}
 			fLink.StartMessage(status);
